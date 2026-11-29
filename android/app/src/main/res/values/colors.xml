@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Obsidian Studio palette -->
+    <color name="grock_bg">#09090B</color>
+    <color name="grock_bg_deep">#09090B</color>
+    <color name="grock_surface">#131317</color>
+    <color name="grock_surface_high">#1B1B22</color>
+    <color name="grock_line">#27272F</color>
+    <color name="grock_accent">#FAFAFA</color>
+    <color name="grock_accent_dim">#A1A1AA</color>
+    <color name="grock_on_accent">#09090B</color>
+    <color name="grock_text">#F4F4F5</color>
+    <color name="grock_text_muted">#A1A1AA</color>
+    <color name="grock_text_faint">#71717A</color>
+    <color name="grock_ok">#10B981</color>
+    <color name="grock_warn">#F59E0B</color>
+    <color name="grock_error">#F43F5E</color>
+</resources>

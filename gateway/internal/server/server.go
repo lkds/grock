@@ -1,0 +1,320 @@
+// Package server implements the Grock gateway HTTP API and WebSocket hub.
+//
+// M1 keeps session/event/permission state behind the store.Store interface so
+// M2 can swap in SQLite without changing handlers.
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"grock/gateway/internal/driver"
+	"grock/gateway/internal/permission"
+	"grock/gateway/internal/store"
+	"grock/gateway/web"
+)
+
+// Version is reported by /api/health.
+const Version = "2.2.0"
+
+// Config configures the HTTP/WebSocket server.
+type Config struct {
+	Addr        string
+	Version     string
+	Token       string
+	AllowedRoot string
+	APKPath     string
+	DataDir     string
+	Registry    *driver.Registry
+	Store       store.Store
+	Logger      *log.Logger
+
+	// PermissionTimeout is the approval lifetime (default 10 minutes).
+	PermissionTimeout time.Duration
+	// PermissionScanInterval is how often expired approvals are swept.
+	PermissionScanInterval time.Duration
+}
+
+// Server is the gateway HTTP/WebSocket front end.
+type Server struct {
+	cfg      Config
+	registry *driver.Registry
+	store    store.Store
+	hub      *Hub
+	mux      *http.ServeMux
+	log      *log.Logger
+
+	permHub  *permission.Hub
+	notifier *permission.Notifier
+
+	permMu   sync.Mutex // serializes permission decisions and expiry
+	promptMu sync.Mutex // guards closing + promptWG Add
+	promptWG sync.WaitGroup
+	notifyWG sync.WaitGroup
+
+	loadedMu     sync.RWMutex
+	loadedNative map[string]bool
+
+	// usage caches the last live quota snapshot shared by every client.
+	usage usageState
+
+	// quotaProvidersOverride replaces external-provider auto-discovery when
+	// non-nil. Tests use an empty slice to keep quota queries hermetic.
+	quotaProvidersOverride []quotaProviderSource
+
+	startedAt  time.Time
+	closing    atomic.Bool
+	closeOnce  sync.Once
+	shutdownCh chan struct{}
+}
+
+// New creates a server. Registry/Store/Logger default to empty implementations.
+func New(cfg Config) *Server {
+	if cfg.Registry == nil {
+		cfg.Registry = driver.NewRegistry()
+	}
+	if cfg.Store == nil {
+		cfg.Store = store.NewMemory()
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = log.New(io.Discard, "", 0)
+	}
+	if cfg.Version == "" {
+		cfg.Version = Version
+	}
+	if cfg.Addr == "" {
+		cfg.Addr = "0.0.0.0:8787"
+	}
+	s := &Server{
+		cfg:          cfg,
+		registry:     cfg.Registry,
+		store:        cfg.Store,
+		hub:          NewHub(),
+		mux:          http.NewServeMux(),
+		log:          cfg.Logger,
+		startedAt:    time.Now().UTC(),
+		loadedNative: make(map[string]bool),
+		shutdownCh:   make(chan struct{}),
+	}
+	s.notifier = permission.NewNotifier(cfg.Store, nil, cfg.Logger)
+	s.permHub = permission.NewHub(permission.Config{
+		Store:      cfg.Store,
+		Registry:   cfg.Registry,
+		Timeout:    cfg.PermissionTimeout,
+		Interval:   cfg.PermissionScanInterval,
+		Logger:     cfg.Logger,
+		ExpireFunc: s.expirePermissionFromHub,
+	})
+	s.routes()
+	return s
+}
+
+// Registry exposes the driver registry (used by main for shutdown).
+func (s *Server) Registry() *driver.Registry { return s.registry }
+
+// Store exposes the backing store (used by tests and M2 wiring).
+func (s *Server) Store() store.Store { return s.store }
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/auth/verify", s.handleAuthVerify)
+	s.mux.HandleFunc("GET /api/drivers", s.handleDrivers)
+	s.mux.HandleFunc("GET /api/drivers/{id}/config-options", s.handleDriverConfigOptions)
+	s.mux.HandleFunc("GET /api/drivers/{id}/native-sessions", s.handleDriverNativeSessions)
+	s.mux.HandleFunc("POST /api/sessions/import", s.handleImportSession)
+	s.mux.HandleFunc("GET /api/workspaces", s.handleWorkspaces)
+	s.mux.HandleFunc("GET /api/sessions", s.handleListSessions)
+	s.mux.HandleFunc("POST /api/sessions", s.handleCreateSession)
+	s.mux.HandleFunc("GET /api/sessions/{id}", s.handleGetSession)
+	s.mux.HandleFunc("PATCH /api/sessions/{id}", s.handleUpdateSession)
+	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.handleDeleteSession)
+	s.mux.HandleFunc("GET /api/sessions/{id}/events", s.handleListEvents)
+	s.mux.HandleFunc("POST /api/sessions/{id}/uploads", s.handleUpload)
+	s.mux.HandleFunc("POST /api/sessions/{id}/prompt", s.handlePrompt)
+	s.mux.HandleFunc("POST /api/sessions/{id}/cancel", s.handleCancel)
+	s.mux.HandleFunc("POST /api/sessions/{id}/config", s.handleConfig)
+	s.mux.HandleFunc("GET /api/permissions", s.handleListPermissions)
+	s.mux.HandleFunc("POST /api/permissions/{reqId}/decide", s.handlePermissionDecide)
+	s.mux.HandleFunc("GET /api/usage", s.handleUsage)
+	s.mux.HandleFunc("GET /api/settings/push", s.handleGetPushSettings)
+	s.mux.HandleFunc("PUT /api/settings/push", s.handlePutPushSettings)
+	s.mux.HandleFunc("POST /api/settings/push/test", s.handleTestPush)
+	s.mux.HandleFunc("GET /ws", s.handleWS)
+	s.mux.HandleFunc("GET /download/grock.apk", s.handleAPK)
+	s.mux.HandleFunc("GET /api/files/raw", s.handleFileRaw)
+	s.mux.HandleFunc("GET /api/files/git", s.handleFileGit)
+	s.mux.HandleFunc("GET /api/files/preview", s.handleFilePreview)
+	s.mux.HandleFunc("GET /api/files/tree", s.handleFileTree)
+	// The embedded mobile-first PWA. ServeMux prefers the more specific
+	// /api, /ws and /download patterns above, so this only sees static paths.
+	s.mux.Handle("/", web.Handler())
+}
+
+// Handler returns the fully wrapped HTTP handler (CORS + optional auth).
+func (s *Server) Handler() http.Handler {
+	return s.withCORS(s.withAuth(s.mux))
+}
+
+// StartBackground starts the permission expiry sweeper. It is idempotent and
+// safe to call from tests that do not use ListenAndServe.
+func (s *Server) StartBackground() { s.permHub.Start() }
+
+// PermissionHub exposes the approval expiry hub for diagnostics/tests.
+func (s *Server) PermissionHub() *permission.Hub { return s.permHub }
+
+// Notifier exposes the push notifier for diagnostics/tests.
+func (s *Server) Notifier() *permission.Notifier { return s.notifier }
+
+// ListenAndServe starts the HTTP server and shuts it down when ctx is done.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	s.StartBackground()
+	httpSrv := &http.Server{
+		Addr:              s.cfg.Addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		s.log.Printf("grock-gateway listening on %s", s.cfg.Addr)
+		errCh <- httpSrv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			s.log.Printf("http shutdown: %v", err)
+		}
+		_ = s.Shutdown(shutdownCtx)
+		err := <-errCh
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
+}
+
+// Shutdown closes WebSockets and waits for in-flight prompt goroutines.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.closeOnce.Do(func() {
+		s.promptMu.Lock()
+		s.closing.Store(true)
+		s.promptMu.Unlock()
+		close(s.shutdownCh)
+		s.permHub.Stop()
+		s.hub.CloseAll()
+	})
+	done := make(chan struct{})
+	go func() {
+		s.promptWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	notifyDone := make(chan struct{})
+	go func() {
+		s.notifyWG.Wait()
+		close(notifyDone)
+	}()
+	select {
+	case <-notifyDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+		h.Set("Access-Control-Max-Age", "86400")
+		h.Set("Vary", "Origin")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withAuth(next http.Handler) http.Handler {
+	if s.cfg.Token == "" {
+		return next
+	}
+	token := []byte(s.cfg.Token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/verify" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/ws" && !strings.HasPrefix(r.URL.Path, "/download/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := bearerToken(r)
+		if subtle.ConstantTimeCompare([]byte(got), token) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func bearerToken(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if auth != "" {
+		const prefix = "bearer "
+		if len(auth) >= len(prefix) && strings.EqualFold(auth[:len(prefix)], prefix) {
+			return strings.TrimSpace(auth[len(prefix):])
+		}
+		return strings.TrimSpace(auth)
+	}
+	return strings.TrimSpace(r.URL.Query().Get("token"))
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if v == nil {
+		return
+	}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	limited := io.LimitReader(r.Body, 4<<20)
+	dec := json.NewDecoder(limited)
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	return nil
+}

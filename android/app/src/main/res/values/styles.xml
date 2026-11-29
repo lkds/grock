@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="Theme.Grock" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/grock_bg</item>
+        <item name="android:colorBackground">@color/grock_bg</item>
+        <item name="android:colorAccent">@color/grock_accent</item>
+        <item name="android:colorPrimary">@color/grock_bg</item>
+        <item name="android:colorPrimaryDark">@color/grock_bg_deep</item>
+        <item name="android:statusBarColor">@color/grock_bg</item>
+        <item name="android:navigationBarColor">@color/grock_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/grock_text</item>
+        <item name="android:textColorSecondary">@color/grock_text_muted</item>
+        <item name="android:textColorHint">@color/grock_text_faint</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+
+    <style name="GrockLabel">
+        <item name="android:textColor">@color/grock_text_muted</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:letterSpacing">0.08</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:layout_marginBottom">8dp</item>
+    </style>
+
+    <style name="GrockButton">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:paddingLeft">18dp</item>
+        <item name="android:paddingRight">18dp</item>
+        <item name="android:stateListAnimator">@null</item>
+        <item name="android:background">@drawable/bg_button_secondary</item>
+        <item name="android:textColor">@color/grock_accent</item>
+    </style>
+
+    <style name="GrockButton.Primary" parent="GrockButton">
+        <item name="android:background">@drawable/bg_button_primary</item>
+        <item name="android:textColor">@color/grock_on_accent</item>
+    </style>
+
+</resources>

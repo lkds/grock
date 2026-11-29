@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#09090B" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Grock" />
+  <meta name="description" content="Grock — Obsidian Studio 移动端多智能体控制台。" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/app.css" />
+  <title>Grock</title>
+</head>
+<body>
+  <div class="app" id="app">
+    <div class="scrim" id="scrim" hidden></div>
+
+    <aside class="drawer" id="drawer" aria-label="会话列表">
+      <div class="drawer-head">
+        <div class="brand">
+          <img class="brand-mark" src="/icon.svg" alt="" width="34" height="34" />
+          <div class="brand-text">
+            <strong>Grock</strong>
+            <small id="versionLine">Obsidian Studio</small>
+          </div>
+        </div>
+        <div class="drawer-actions">
+          <button class="drawer-new" id="drawerNewBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+            新建对话
+          </button>
+          <button class="drawer-import" id="drawerImportBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10m0 0 4-4m-4 4-4-4M4 17v3h16v-3" /></svg>
+            导入会话
+          </button>
+        </div>
+      </div>
+      <div class="session-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></svg>
+        <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
+      </div>
+      <div class="session-list" id="sessionList">
+        <div class="session-empty">正在加载会话…</div>
+      </div>
+      <div class="drawer-foot">
+        <button class="foot-btn" id="drawerUsageBtn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M9 20V4M14 20v-7M19 20V7" /></svg>
+          用量与余量
+        </button>
+        <button class="foot-btn" id="drawerPushBtn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8M10.3 21a1.9 1.9 0 0 0 3.4 0" /></svg>
+          推送设置
+        </button>
+        <button class="foot-btn" id="drawerNativeBtn" type="button" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" /></svg>
+          服务器设置
+        </button>
+        <a class="foot-btn" id="drawerApkBtn" href="/download/grock.apk" download>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16" /></svg>
+          下载 Android APK
+        </a>
+        <div class="drawer-note" id="drawerNote">Grock · v2.1.0</div>
+      </div>
+    </aside>
+
+    <main class="main" id="main" data-driver="agy">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="打开会话列表">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h16M4 15h16" /></svg>
+          <span class="badge-dot" id="menuDot" hidden></span>
+        </button>
+        <button class="title-block" id="titleBtn" type="button" aria-label="打开配置面板">
+          <span class="title-line"><h1 id="sessionTitle">Grock</h1></span>
+          <span class="sub-line">
+            <span class="agent-badge" id="agentBadge" hidden>AGY</span>
+            <span class="model-summary" id="modelSummary">Obsidian Studio</span>
+            <span class="conn-dot" id="connDot" data-state="offline" title="离线"></span>
+          </span>
+        </button>
+        <div class="top-actions">
+          <button class="icon-btn" id="filesBtn" type="button" aria-label="浏览工作区文件">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h6L11 10h10v9.5H3z" /></svg>
+          </button>
+          <button class="icon-btn" id="newChatBtn" type="button" aria-label="新建对话">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+          </button>
+          <button class="icon-btn" id="moreBtn" type="button" aria-label="更多操作">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="banner" id="banner" hidden></div>
+
+      <section class="messages" id="messages" aria-live="polite"></section>
+
+      <section class="welcome" id="welcome" hidden>
+        <div class="welcome-inner">
+          <img class="welcome-mark" src="/icon.svg" alt="" width="56" height="56" />
+          <h2>今夜，从一句话开始</h2>
+          <p class="welcome-sub">选择 Agent 与项目目录，直接在下方输入即可开聊。</p>
+          <div class="driver-switch" id="welcomeDrivers" role="tablist"></div>
+          <button class="dir-bar" id="welcomeDirBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h6L11 10h10v9.5H3z" /></svg>
+            <span class="dir-path" id="welcomeDir">默认工作区</span>
+            <span class="dir-hint">切换</span>
+          </button>
+          <div class="prompt-list" id="welcomePrompts"></div>
+          <p class="welcome-tip">直接输入并发送，会自动创建会话</p>
+        </div>
+      </section>
+
+      <footer class="composer-wrap">
+        <div class="composer-bar">
+          <div class="chips" id="chips">
+            <button class="chip" id="modelChip" type="button">
+              <svg class="chip-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l1.6 4.4L18 10l-4.4 1.6L12 16l-1.6-4.4L6 10l4.4-1.6z" /></svg>
+              <span class="chip-label" id="modelChipValue">模型</span>
+              <svg class="chip-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4" /></svg>
+            </button>
+            <button class="chip" id="thoughtChip" type="button">
+              <span class="chip-label" id="thoughtChipValue">思考: 默认</span>
+              <svg class="chip-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4" /></svg>
+            </button>
+            <button class="chip" id="modeChip" type="button">
+              <span class="chip-label" id="modeChipValue">模式: 默认</span>
+              <svg class="chip-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4" /></svg>
+            </button>
+          </div>
+        </div>
+        <div class="composer" id="composer">
+          <div class="attachments" id="attachments" hidden></div>
+          <div class="input-row">
+            <textarea id="promptInput" rows="1" placeholder="输入消息，或输入 / 查看指令…" autocomplete="off" enterkeyhint="enter"></textarea>
+          </div>
+          <div class="controls">
+            <div class="control-left">
+              <button class="icon-btn" id="attachBtn" type="button" aria-label="添加附件">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 12.5V8a3 3 0 0 1 6 0v8.5a5 5 0 0 1-10 0V7" /></svg>
+              </button>
+              <button class="icon-btn slash-btn" id="slashBtn" type="button" aria-label="快捷指令">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4" /><path d="M14 8.5 10 15.5" /></svg>
+              </button>
+            </div>
+            <div class="control-right">
+              <button class="ctx-meter" id="contextMeter" type="button" aria-label="上下文占用详情" hidden>
+                <svg class="ctx-ring" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle class="ctx-track" cx="12" cy="12" r="8.5" />
+                  <circle class="ctx-fill" id="contextFill" cx="12" cy="12" r="8.5" />
+                </svg>
+              </button>
+              <button class="icon-btn" id="voiceBtn" type="button" aria-label="语音输入">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
+              </button>
+              <button class="send-btn" id="sendBtn" type="button" aria-label="发送">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" /></svg>
+              </button>
+              <button class="stop-btn" id="stopBtn" type="button" aria-label="停止" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none" /></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- generic bottom sheet -->
+    <div class="sheet" id="sheet" hidden>
+      <div class="sheet-backdrop" data-close-sheet></div>
+      <div class="sheet-card" role="dialog" aria-modal="true">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2 id="sheetTitle">配置</h2>
+          <button class="icon-btn small" type="button" data-close-sheet aria-label="关闭">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <div class="sheet-body" id="sheetBody"></div>
+      </div>
+    </div>
+
+    <!-- rename -->
+    <div class="modal" id="renameModal" hidden>
+      <div class="modal-card">
+        <div class="modal-head"><h2>重命名会话</h2>
+          <button class="icon-btn small" type="button" data-close aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
+        </div>
+        <div class="modal-body">
+          <input class="text-input" id="renameInput" maxlength="200" placeholder="会话标题" />
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" type="button" data-close>取消</button>
+          <button class="btn primary" id="renameSaveBtn" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- push settings -->
+    <div class="modal" id="pushModal" hidden>
+      <div class="modal-card">
+        <div class="modal-head"><h2>推送设置</h2>
+          <button class="icon-btn small" type="button" data-close aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
+        </div>
+        <div class="modal-body">
+          <label class="switch-row"><span>启用离线推送</span><input type="checkbox" id="pushEnabled" /></label>
+          <label class="field-label" for="pushBark">Bark URL</label>
+          <input class="text-input" id="pushBark" placeholder="https://api.day.app/your-key" inputmode="url" />
+          <label class="field-label" for="pushNtfy">ntfy URL</label>
+          <input class="text-input" id="pushNtfy" placeholder="https://ntfy.sh/your-topic" inputmode="url" />
+          <label class="field-label" for="pushWebhook">Webhook URL</label>
+          <input class="text-input" id="pushWebhook" placeholder="https://example.com/grock-hook" inputmode="url" />
+          <div class="settings-grid">
+            <label class="switch-row compact"><span>待审批</span><input type="checkbox" id="pushOnPermission" /></label>
+            <label class="switch-row compact"><span>回合完成</span><input type="checkbox" id="pushOnTurnDone" /></label>
+          </div>
+          <label class="field-label" for="pushDelay">在线等待秒数（超时后补推）</label>
+          <input class="text-input" id="pushDelay" type="number" min="0" max="3600" step="1" />
+          <p class="hint">在线盯着聊天窗时不会推送回合完成，只有离线才会收到。</p>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="pushTestBtn" type="button">发送测试推送</button>
+          <button class="btn primary" id="pushSaveBtn" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- directory picker -->
+    <div class="modal" id="dirModal" hidden>
+      <div class="modal-card">
+        <div class="modal-head"><h2>选择项目目录</h2>
+          <button class="icon-btn small" type="button" data-close aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
+        </div>
+        <div class="modal-body">
+          <div class="dir-row">
+            <button class="icon-btn small" id="dirUp" type="button" aria-label="上一级">↑</button>
+            <input class="text-input" id="dirInput" placeholder="/root" />
+            <button class="btn ghost sm" id="dirGo" type="button">前往</button>
+          </div>
+          <div class="dir-list" id="dirList"></div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" type="button" data-close>取消</button>
+          <button class="btn primary" id="dirChooseBtn" type="button">使用此目录</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- token unlock -->
+    <div class="modal unlock" id="unlockModal" hidden>
+      <div class="modal-card narrow">
+        <div class="unlock-mark"><img src="/icon.svg" alt="" width="44" height="44" /></div>
+        <h2 class="unlock-title">解锁 Grock</h2>
+        <p class="unlock-sub">输入服务器访问 Token 以继续</p>
+        <input class="text-input" id="unlockInput" type="password" placeholder="访问 Token" autocomplete="current-password" />
+        <p class="unlock-error" id="unlockError" hidden></p>
+        <button class="btn primary wide" id="unlockBtn" type="button">解锁连接</button>
+      </div>
+    </div>
+
+    <!-- confirm -->
+    <div class="modal" id="confirmModal" hidden>
+      <div class="modal-card narrow">
+        <div class="modal-head"><h2 id="confirmTitle">确认</h2>
+          <button class="icon-btn small" type="button" data-close aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
+        </div>
+        <div class="modal-body"><p class="confirm-text" id="confirmText"></p></div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="confirmCancel" type="button">取消</button>
+          <button class="btn danger" id="confirmOk" type="button">删除</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- full-screen image lightbox -->
+    <div class="lightbox" id="lightbox" hidden>
+      <div class="lightbox-stage" id="lightboxStage">
+        <img id="lightboxImg" alt="" />
+      </div>
+      <div class="lightbox-bar">
+        <div class="lightbox-info">
+          <strong id="lightboxName">图片</strong>
+          <span id="lightboxPath"></span>
+        </div>
+        <div class="lightbox-actions">
+          <a class="btn ghost sm" id="lightboxDownload" href="#" download aria-label="保存原图（下载）" title="保存原图（下载）">保存原图</a>
+          <button class="btn primary sm" id="lightboxCloseBtn" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- file preview drawer -->
+    <div class="file-modal" id="filePreviewModal" hidden>
+      <div class="file-panel" role="dialog" aria-modal="true" aria-label="文件预览">
+        <div class="file-head">
+          <div class="file-head-main">
+            <div class="file-title" id="filePreviewName">文件</div>
+            <div class="file-sub" id="filePreviewPath"></div>
+          </div>
+          <div class="file-actions">
+            <button class="btn ghost sm" id="filePreviewModeBtn" type="button" hidden>源码</button>
+            <button class="icon-btn small" id="filePreviewCopyBtn" type="button" aria-label="复制" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9h9v11H9zM6 15H4V4h9v2" /></svg>
+            </button>
+            <a class="icon-btn small" id="filePreviewDownloadBtn" href="#" download aria-label="下载">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16" /></svg>
+            </a>
+            <button class="icon-btn small" id="filePreviewCloseBtn" type="button" aria-label="关闭">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+            </button>
+          </div>
+        </div>
+        <div class="file-body" id="filePreviewBody"></div>
+      </div>
+    </div>
+
+    <!-- workspace file browser -->
+    <div class="files-sheet" id="filesSheet" hidden>
+      <div class="sheet-backdrop" data-close-files></div>
+      <div class="files-card" role="dialog" aria-modal="true" aria-label="工作区文件">
+        <div class="sheet-handle"></div>
+        <div class="files-head">
+          <div>
+            <h2>工作区文件</h2>
+            <div class="files-dir" id="filesDirLabel"></div>
+          </div>
+          <button class="icon-btn small" id="filesCloseBtn" type="button" aria-label="关闭">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <div class="files-tabs" role="tablist" aria-label="工作区视图">
+          <button class="files-tab active" id="filesTabFiles" type="button" data-files-tab="files" role="tab" aria-selected="true">文件</button>
+          <button class="files-tab" id="filesTabGit" type="button" data-files-tab="git" role="tab" aria-selected="false">Git 改动</button>
+        </div>
+        <div class="files-nav" id="filesNav">
+          <button class="icon-btn small" id="filesUpBtn" type="button" aria-label="上一级">↑</button>
+          <div class="files-crumbs" id="filesCrumbs"></div>
+        </div>
+        <div class="files-list" id="filesList"></div>
+        <div class="git-view" id="gitView" hidden>
+          <div class="git-summary" id="gitSummary"></div>
+          <div class="git-list" id="gitList"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+    <input type="file" id="fileInput" multiple hidden />
+  </div>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

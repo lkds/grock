@@ -1,0 +1,5 @@
+// Grock Android — top-level build script.
+// Pure Java + Android Framework (no Kotlin, no AndroidX) for fast, stable builds.
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

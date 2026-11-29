@@ -1,0 +1,551 @@
+package web
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestAssetsAreEmbedded(t *testing.T) {
+	for name, want := range map[string]string{
+		"index.html":    "<title>Grock</title>",
+		"app.css":       "--bg: #09090B",
+		"app.js":        "window.__grockHandleBack",
+		"manifest.json": `"display": "standalone"`,
+		"icon.svg":      "<svg",
+	} {
+		data, err := Asset(name)
+		if err != nil {
+			t.Fatalf("Asset(%q): %v", name, err)
+		}
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("Asset(%q) missing %q", name, want)
+		}
+	}
+}
+
+func TestHandlerRoutesAnd404(t *testing.T) {
+	h := Handler()
+	cases := []struct {
+		path  string
+		code  int
+		ctype string
+	}{
+		{"/", http.StatusOK, "text/html"},
+		{"/app.js", http.StatusOK, "text/javascript"},
+		{"/manifest.json", http.StatusOK, "application/manifest+json"},
+		{"/icon.svg", http.StatusOK, "image/svg+xml"},
+		{"/nope", http.StatusNotFound, ""},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.code {
+			t.Fatalf("%s code = %d, want %d", tc.path, rec.Code, tc.code)
+		}
+		if tc.ctype != "" && !strings.HasPrefix(rec.Header().Get("Content-Type"), tc.ctype) {
+			t.Fatalf("%s content-type = %q", tc.path, rec.Header().Get("Content-Type"))
+		}
+	}
+}
+
+// TestV22FrontendFeatures keeps the v2.2 UI contract visible to static
+// resource tests: the new drawers, API calls and diff/context renderers must
+// stay inside the embedded PWA assets.
+func TestV22FrontendFeatures(t *testing.T) {
+	checks := map[string][]string{
+		"index.html": {
+			`id="sessionSearch"`,
+			`id="drawerImportBtn"`,
+			`id="contextMeter"`,
+			`id="filesTabGit"`,
+			`id="gitView"`,
+		},
+		"app.css": {
+			`--bg: #09090B`,
+			`.ctx-meter`,
+			`.git-badge`,
+			`.diff-line.add`,
+		},
+		"app.js": {
+			`/config-options`,
+			`probe=1`,
+			`/native-sessions`,
+			`/api/sessions/import`,
+			`/api/files/git`,
+			`beforeSeq=`,
+			`cached_input_tokens`,
+			`formatToolOutput`,
+			`window.__grockHandleBack`,
+		},
+	}
+	for name, needles := range checks {
+		data, err := Asset(name)
+		if err != nil {
+			t.Fatalf("Asset(%q): %v", name, err)
+		}
+		body := string(data)
+		for _, want := range needles {
+			if !strings.Contains(body, want) {
+				t.Fatalf("Asset(%q) missing %q", name, want)
+			}
+		}
+	}
+}
+
+// TestComposerLayoutContract pins the mobile composer structure: the config
+// chips + compact context pill live in their own bar above the input card,
+// and the card's controls are split into left/right touch clusters.
+func TestComposerLayoutContract(t *testing.T) {
+	htmlAsset, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlAsset)
+
+	bar := strings.Index(html, `class="composer-bar"`)
+	chips := strings.Index(html, `id="chips"`)
+	card := strings.Index(html, `class="composer" id="composer"`)
+	right := strings.Index(html, `class="control-right"`)
+	meter := strings.Index(html, `id="contextMeter"`)
+	voice := strings.Index(html, `id="voiceBtn"`)
+	if bar < 0 || chips < 0 || card < 0 || right < 0 || meter < 0 || voice < 0 {
+		t.Fatalf("composer markup missing: bar=%d chips=%d card=%d right=%d meter=%d voice=%d", bar, chips, card, right, meter, voice)
+	}
+	// #chips must stay alone in .composer-bar above the composer card.
+	if !(bar < chips && chips < card) {
+		t.Fatalf("chips must sit in composer-bar above composer card: bar=%d chips=%d card=%d", bar, chips, card)
+	}
+	if inBar := html[bar:card]; strings.Contains(inBar, `id="contextMeter"`) {
+		t.Fatalf("contextMeter must not live in composer-bar")
+	}
+	// The ring must sit inside .control-right immediately before the mic.
+	if !(card < right && right < meter && meter < voice) {
+		t.Fatalf("contextMeter must sit in control-right before voiceBtn: card=%d right=%d meter=%d voice=%d", card, right, meter, voice)
+	}
+	if !strings.Contains(html, `class="ctx-ring"`) || !strings.Contains(html, `id="contextFill"`) {
+		t.Fatalf("context ring svg markup missing")
+	}
+	// The context meter is a bare ring: no percentage text in the center.
+	meterStart := strings.Index(html, `id="contextMeter"`)
+	if meterStart < 0 {
+		t.Fatal("context meter markup missing")
+	}
+	meterEnd := strings.Index(html[meterStart:], `</button>`)
+	if meterEnd < 0 {
+		t.Fatal("context meter markup unterminated")
+	}
+	meterMarkup := html[meterStart : meterStart+meterEnd]
+	if strings.Contains(meterMarkup, `id="contextText"`) {
+		t.Fatalf("contextMeter must not contain center text; got:\n%s", meterMarkup)
+	}
+	if !strings.Contains(meterMarkup, `class="ctx-ring"`) {
+		t.Fatalf("contextMeter missing .ctx-ring svg; got:\n%s", meterMarkup)
+	}
+	for _, want := range []string{
+		`class="control-left"`,
+		`class="control-right"`,
+		`id="attachBtn"`,
+		`id="slashBtn"`,
+		`id="voiceBtn"`,
+		`id="sendBtn"`,
+		`id="stopBtn"`,
+		`enterkeyhint="enter"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("composer markup missing %q", want)
+		}
+	}
+
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`.composer-bar`,
+		`.chip {`,
+		`height: 28px`,
+		`padding: 0 9px`,
+		`font-size: 11.5px`,
+		`#modelChip { max-width: 142px; }`,
+		`border-radius: 20px`,
+		`min-height: 40px`,
+		`max-height: 168px`,
+		`justify-content: space-between`,
+		`.control-left { gap: 4px; }`,
+		`.control-right { gap: 6px; }`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("composer css missing %q", want)
+		}
+	}
+
+	// The ring svg must render at the same 18x18 optical size as the sibling
+	// composer icons, inside a 36x36 button.
+	ringStart := strings.Index(css, `.ctx-ring {`)
+	if ringStart < 0 {
+		t.Fatal("app.css missing .ctx-ring block")
+	}
+	ringEnd := strings.Index(css[ringStart:], "}")
+	if ringEnd < 0 {
+		t.Fatal("app.css has unterminated .ctx-ring block")
+	}
+	ringRule := css[ringStart : ringStart+ringEnd]
+	for _, want := range []string{`width: 18px;`, `height: 18px;`} {
+		if !strings.Contains(ringRule, want) {
+			t.Fatalf(".ctx-ring must declare %q; got:\n%s", want, ringRule)
+		}
+	}
+
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, want := range []string{
+		`(pointer: coarse)`,
+		`isMobileComposer()`,
+		`enterkeyhint`,
+		`Math.min(el.scrollHeight || 40, 168)`,
+		`上下文占用 `,
+		`strokeDasharray`,
+		`strokeDashoffset`,
+		`Math.PI * CTX_RING_R`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("composer js missing %q", want)
+		}
+	}
+}
+
+// TestMessagesRowsDoNotShrink pins the flex-shrink behaviour of the message
+// list: every direct child of .messages must keep its natural height, and
+// .tool-card must opt out of flex shrinking explicitly. Without this, a long
+// session squashes cards that clip with overflow: hidden into hairlines.
+func TestMessagesRowsDoNotShrink(t *testing.T) {
+	data, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(data)
+
+	for _, want := range []string{
+		`.messages > * { flex-shrink: 0; }`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing %q", want)
+		}
+	}
+
+	start := strings.Index(css, ".tool-card {")
+	if start < 0 {
+		t.Fatal("app.css missing .tool-card block")
+	}
+	end := strings.Index(css[start:], "}")
+	if end < 0 {
+		t.Fatal("app.css has unterminated .tool-card block")
+	}
+	if card := css[start : start+end]; !strings.Contains(card, "flex-shrink: 0;") {
+		t.Fatalf(".tool-card must declare flex-shrink: 0; got:\n%s", card)
+	}
+}
+
+// TestQoderFrontendFeatures pins the Qoder driver surface added with native
+// ACP support: sky-blue badges, driver labels, native modes and the
+// multi-driver native-session import sheet.
+func TestQoderFrontendFeatures(t *testing.T) {
+	checks := map[string][]string{
+		"app.css": {
+			`--qoder: #38BDF8;`,
+			`.s-agent.qoder`,
+			`.agent-badge.qoder`,
+			`.driver-option.qoder .dot`,
+			`.import-tabs`,
+			`.import-tab`,
+		},
+		"app.js": {
+			`QODER`,
+			`QODER_MODES`,
+			`acceptedits`,
+			`dontask`,
+			`acceptEdits`,
+			`dontAsk`,
+			`IMPORT_DRIVERS`,
+			`openImportSessions(initialDriverId)`,
+			`loadImportSessions`,
+			`dom.thoughtChip.hidden = !tg || !Array.isArray(tg.choices) || !tg.choices.length`,
+		},
+	}
+	for name, needles := range checks {
+		data, err := Asset(name)
+		if err != nil {
+			t.Fatalf("Asset(%q): %v", name, err)
+		}
+		body := string(data)
+		for _, want := range needles {
+			if !strings.Contains(body, want) {
+				t.Fatalf("Asset(%q) missing %q", name, want)
+			}
+		}
+	}
+}
+
+// TestObsidianGlassCraft pins the v2.3 Obsidian Glass refinements: agent-tinted
+// ambient lighting, frosted glass chrome, the compact drawer action row, the
+// time-grouped session list, readable option tags and the SVG slash keycap.
+func TestObsidianGlassCraft(t *testing.T) {
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`--agent-rgb: 16, 185, 129;`,
+		`.main[data-driver="agy"]`,
+		`.main[data-driver="codex"]`,
+		`.main[data-driver="qoder"]`,
+		`.main::before`,
+		`backdrop-filter: blur(20px) saturate(160%)`,
+		`-webkit-backdrop-filter: blur(20px) saturate(160%)`,
+		`.drawer-actions`,
+		`.session-group-label`,
+		`.session-row.active::before`,
+		`.opt-tags`,
+		`.opt-tag {`,
+		`.chip.yolo::before`,
+		`@keyframes shimmer`,
+		`prefers-reduced-motion: reduce`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing v2.3 refinement %q", want)
+		}
+	}
+
+	htmlAsset, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlAsset)
+	for _, want := range []string{
+		`class="drawer-actions"`,
+		`id="drawerNewBtn"`,
+		`id="drawerImportBtn"`,
+		`id="main" data-driver="agy"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing v2.3 refinement %q", want)
+		}
+	}
+	slash := strings.Index(html, `id="slashBtn"`)
+	if slash < 0 {
+		t.Fatal("index.html missing #slashBtn")
+	}
+	end := strings.Index(html[slash:], "</button>")
+	if end < 0 {
+		t.Fatal("index.html has unterminated #slashBtn")
+	}
+	button := html[slash : slash+end]
+	if !strings.Contains(button, "<svg") {
+		t.Fatalf("#slashBtn must contain a harmonized SVG keycap icon, got:\n%s", button)
+	}
+	if strings.Contains(button, ">/<") || strings.Contains(button, ">\n              /") {
+		t.Fatalf("#slashBtn still contains a raw slash glyph:\n%s", button)
+	}
+
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, want := range []string{
+		`function applyAgentTint(driverId)`,
+		`dom.main.dataset.driver = target`,
+		`row.dataset.driver =`,
+		`sessionGroupLabel`,
+		`'今天'`,
+		`'昨天'`,
+		`'近 7 天'`,
+		`'更早'`,
+		`session-group-label`,
+		`opt-tags`,
+		`opt-tag`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing v2.3 refinement %q", want)
+		}
+	}
+}
+
+// TestRecentSessionsInstantScrollAndDrafts pins the mobile UX pass:
+// the welcome screen surfaces recent sessions (falling back to import),
+// session open jumps to the latest message without an animated glide, and
+// unsent composer text persists per-session across navigation and reloads.
+func TestRecentSessionsInstantScrollAndDrafts(t *testing.T) {
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`.welcome-recent-head`,
+		`.recent-session`,
+		`.recent-dot`,
+		`.recent-dot.agy`,
+		`.recent-dot.codex`,
+		`.recent-dot.qoder`,
+		`.recent-main`,
+		`.recent-title`,
+		`.recent-meta`,
+		`.draft-tag`,
+		`color: #FCD34D;`,
+		`letter-spacing: 0.4px;`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing recent-session/draft rule %q", want)
+		}
+	}
+	if strings.Contains(css, `scroll-behavior: smooth`) {
+		t.Fatalf("app.css must not animate .messages with scroll-behavior: smooth")
+	}
+	msgStart := strings.Index(css, `.messages {`)
+	if msgStart < 0 {
+		t.Fatal("app.css missing .messages block")
+	}
+	msgEnd := strings.Index(css[msgStart:], "}")
+	if msgEnd < 0 {
+		t.Fatal("app.css has unterminated .messages block")
+	}
+	if block := css[msgStart : msgStart+msgEnd]; !strings.Contains(block, `scroll-behavior: auto;`) {
+		t.Fatalf(".messages must use instant scroll-behavior: auto; got:\n%s", block)
+	}
+
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, want := range []string{
+		`state.sessions.slice(0, 4)`,
+		`welcome-recent-head`,
+		`prompt-item recent-session`,
+		`recent-dot `,
+		`recent-main`,
+		`recent-title`,
+		`recent-meta`,
+		`draft-tag`,
+		`'[草稿]'`,
+		`openImportSessions()`,
+		`function jumpToBottom(initial)`,
+		`jumpToBottom(true)`,
+		`'grock_drafts_v1'`,
+		`'__new__'`,
+		`function draftKey(sessionId)`,
+		`function loadDrafts()`,
+		`function getDraft(sessionId)`,
+		`function saveDraft(sessionId, value)`,
+		`function clearDraft(sessionId)`,
+		`function saveCurrentDraft()`,
+		`function restoreDraft(sessionId)`,
+		`saveCurrentDraft();`,
+		`restoreDraft(null)`,
+		`restoreDraft(id)`,
+		`clearDraft(sentSessionId)`,
+		`clearDraft(null)`,
+		`clearDraft(id)`,
+		`'pagehide'`,
+		`'beforeunload'`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing recent-session/instant-scroll/draft feature %q", want)
+		}
+	}
+}
+
+// TestUsageAndQuotaFrontend pins the unified 「用量与余量」 entry points and
+// sheet structure to the embedded PWA assets.
+func TestUsageAndQuotaFrontend(t *testing.T) {
+	htmlAsset, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlAsset)
+	if !strings.Contains(html, `id="drawerUsageBtn"`) {
+		t.Fatal("index.html missing #drawerUsageBtn")
+	}
+	usageBtn := strings.Index(html, `id="drawerUsageBtn"`)
+	pushBtn := strings.Index(html, `id="drawerPushBtn"`)
+	if usageBtn < 0 || pushBtn < 0 || usageBtn > pushBtn {
+		t.Fatalf("#drawerUsageBtn must sit above #drawerPushBtn: usage=%d push=%d", usageBtn, pushBtn)
+	}
+	usageMarkup := html[usageBtn:]
+	if end := strings.Index(usageMarkup, "</button>"); end > 0 {
+		usageMarkup = usageMarkup[:end]
+	}
+	if !strings.Contains(usageMarkup, "<svg") || !strings.Contains(usageMarkup, "用量与余量") {
+		t.Fatalf("#drawerUsageBtn must contain a bar-chart SVG + label: %s", usageMarkup)
+	}
+
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, want := range []string{
+		`/api/usage?quota=cached`,
+		`/api/usage?refresh=1`,
+		`function openUsageSheet()`,
+		`openUsageSheet()`,
+		`quota-card`,
+		`usage-tabs`,
+		`usage-grid`,
+		`usage-chart`,
+		`usage-sessions`,
+		`formatResetCountdown`,
+		`usageRefreshBtn`,
+		`linkedDrivers`,
+		`extraBuckets`,
+		`quota-linked`,
+		`quota-extra`,
+		`quota-extra-row`,
+		`provider-badge`,
+		`附赠 MCP 工具权益`,
+		`You have used `,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing usage/quota feature %q", want)
+		}
+	}
+	if !strings.Contains(js, `'用量与余量'`) {
+		t.Fatal("app.js more menu missing 用量与余量 row")
+	}
+
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`.quota-card`,
+		`.quota-bar`,
+		`.quota-fill`,
+		`.usage-tabs`,
+		`.usage-grid`,
+		`.usage-stat`,
+		`.usage-chart`,
+		`.usage-bar`,
+		`.usage-drivers`,
+		`.usage-sessions`,
+		`--provider: #FB923C`,
+		`.quota-card[data-kind="provider"]`,
+		`.quota-linked`,
+		`.quota-extra`,
+		`.quota-extra-row`,
+		`.quota-extra-bar`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing usage/quota rule %q", want)
+		}
+	}
+}

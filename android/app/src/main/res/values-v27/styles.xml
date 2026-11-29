@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Grock" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/grock_bg</item>
+        <item name="android:colorBackground">@color/grock_bg</item>
+        <item name="android:colorAccent">@color/grock_accent</item>
+        <item name="android:colorPrimary">@color/grock_bg</item>
+        <item name="android:colorPrimaryDark">@color/grock_bg_deep</item>
+        <item name="android:statusBarColor">@color/grock_bg</item>
+        <item name="android:navigationBarColor">@color/grock_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:textColorPrimary">@color/grock_text</item>
+        <item name="android:textColorSecondary">@color/grock_text_muted</item>
+        <item name="android:textColorHint">@color/grock_text_faint</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

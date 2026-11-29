@@ -1,0 +1,4891 @@
+/* Grock PWA — Obsidian Studio (v2.2)
+ *
+ * Wire contract with the native Android shell (MainActivity.java):
+ *   window.GrockNative.getToken() / openSettings() / startVoiceInput()
+ *   window.GrockNative.vibrate(ms) / copyText(text)
+ *   window.__grockOnVoiceResult(text)
+ *   window.__grockOpenSession(sessionId)
+ *   window.__grockHandleBack() -> boolean
+ *   window.__grockCloseDrawer() -> boolean  (legacy fallback)
+ *
+ * Streaming contract: `delta` frames render immediately; `seq_sync` only
+ * advances lastSeq so coalesced text is never rendered twice. A reconnect
+ * passes lastSeq to /ws and the server backfills from that cursor.
+ */
+'use strict';
+
+/* ------------------------------------------------------------------ */
+/* tiny DOM helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+const $ = (id) => document.getElementById(id);
+const isNative = () => !!window.GrockNative;
+const OPEN = 1;
+
+function mk(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function svg(paths, cls) {
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + paths + '</svg>';
+  return span;
+}
+
+const ICONS = {
+  copy: '<path d="M9 9h9v11H9zM6 15H4V4h9v2"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+  terminal: '<path d="m5 8 4 4-4 4M12 16h7"/>',
+  edit: '<path d="M4 20h4L20 8l-4-4L4 16z"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  folder: '<path d="M3 7.5h6L11 10h10v9.5H3z"/>',
+  check: '<path d="m5 12 4.5 4.5L19 7"/>',
+  chevronRight: '<path d="m9 6 6 6-6 6"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  dot: '<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>'
+};
+
+/* ------------------------------------------------------------------ */
+/* state                                                               */
+/* ------------------------------------------------------------------ */
+
+const state = {
+  token: '',
+  native: false,
+  health: null,
+  sessions: [],
+  drivers: [],
+  driverConfigs: {},
+  driverConfigLoading: {},
+  sessionId: null,
+  session: null,
+  newDriver: 'agy',
+  newCwd: '',
+  newPrefs: { model: '', thought_level: '', mode: '' },
+  creating: null,
+  dirCurrent: '',
+  dirParent: '',
+  attachments: [],
+  lastSeq: 0,
+  ws: null,
+  wsState: 'offline',
+  lastFrameAt: 0,
+  reconnectAttempt: 0,
+  reconnectTimer: null,
+  pingTimer: null,
+  refreshTimer: null,
+  busy: false,
+  usageSinceTurn: false,
+  hydrateUntil: 0,
+  authoritativeStatus: '',
+  queuedPerms: [],
+  hydrateTimer: null,
+  streamBubbles: { text: null, thought: null },
+  toolCards: new Map(),
+  permCards: new Map(),
+  pendingPerms: new Map(),
+  codeStore: new Map(),
+  codeSeq: 0,
+  confirmResolve: null,
+  toastTimer: null,
+  sheetKind: '',
+  usageRange: 'today',
+  usageToken: 0,
+  sessionSearch: '',
+  contextUsage: null,
+  pendingPrompt: null,
+  historySessionId: '',
+  historyOldestSeq: 0,
+  historyHasMore: false,
+  historyLoading: false,
+  historyPrepend: false,
+  historyPrependKeys: null,
+  historicalRender: false,
+  suppressScroll: false,
+  filesDir: '',
+  filesParent: '',
+  filesRoot: '',
+  filesTab: 'files',
+  gitDir: '',
+  gitData: null,
+  filePreview: null
+};
+
+let dom = {};
+
+/* Mobile/native shells get soft-keyboard-friendly Enter semantics. */
+function isCoarsePointer() {
+  try { return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches); } catch (e) { return false; }
+}
+function isMobileComposer() { return !!state.native || isCoarsePointer(); }
+
+const THOUGHT = [
+  { value: 'low', name: 'Low', label: '低', desc: '快速响应，轻量推理' },
+  { value: 'medium', name: 'Medium', label: '中', desc: '速度与深度平衡' },
+  { value: 'high', name: 'High', label: '高', desc: '更深入的推理' },
+  { value: 'xhigh', name: 'Extra High', label: '极高', desc: '极致推理深度，适合难题' }
+];
+
+const MODE_META = {
+  'default': { label: '询问', desc: '每次修改前询问你' },
+  'accept-edits': { label: '改文件', desc: '自动接受文件编辑' },
+  'accept_edits': { label: '改文件', desc: '自动接受文件编辑' },
+  'acceptedits': { label: '改文件', desc: '自动批准编辑类工具' },
+  'dontask': { label: '拒绝', desc: '不询问，直接拒绝需审批操作' },
+  'auto': { label: '自动', desc: '自动执行命令与修改' },
+  'plan': { label: '仅规划', desc: '只规划步骤，不修改代码' },
+  'full-auto': { label: '自动', desc: '跳过审批与沙箱，完全自动执行' },
+  'full_auto': { label: '自动', desc: '跳过审批与沙箱，完全自动执行' },
+  'workspace-write': { label: '工作区', desc: '仅允许在当前工作目录写入' },
+  'workspace_write': { label: '工作区', desc: '仅允许在当前工作目录写入' },
+  'read-only': { label: '只读', desc: '只读模式，禁止修改文件' },
+  'read_only': { label: '只读', desc: '只读模式，禁止修改文件' },
+  'yolo': { label: 'YOLO', desc: '全自动免审批：自动放行所有工具与命令请求' }
+};
+
+const AGY_MODES = [
+  { value: 'default', name: 'Default', desc: '每次操作前询问你' },
+  { value: 'accept-edits', name: 'Accept Edits', desc: '自动修改文件，命令仍需确认' },
+  { value: 'auto', name: 'Auto', desc: '自动执行，尽量减少打断' },
+  { value: 'plan', name: 'Plan', desc: '仅规划步骤，不改动代码' },
+  { value: 'yolo', name: 'YOLO', desc: '全自动免审批：自动放行所有工具与命令请求' }
+];
+
+const QODER_MODES = [
+  { value: 'default', name: 'Default', desc: '每次操作前询问你' },
+  { value: 'acceptEdits', name: 'Accept Edits', desc: '自动批准编辑类工具' },
+  { value: 'auto', name: 'Auto', desc: '自动执行，尽量减少打断' },
+  { value: 'dontAsk', name: 'Don\'t Ask', desc: '不询问，直接拒绝需审批操作' },
+  { value: 'yolo', name: 'YOLO', desc: '全自动免审批：自动放行所有工具与命令请求' }
+];
+
+const CODEX_MODES = [
+  { value: 'full-auto', name: 'Full Auto', desc: '跳过审批与沙箱，完全自动执行' },
+  { value: 'workspace-write', name: 'Workspace Write', desc: '仅允许在当前工作目录写入' },
+  { value: 'read-only', name: 'Read Only', desc: '只读模式，禁止修改文件' }
+];
+
+/* ------------------------------------------------------------------ */
+/* token / api                                                         */
+/* ------------------------------------------------------------------ */
+
+const TOKEN_KEY = 'grock_token';
+
+function resolveToken() {
+  let fromUrl = '';
+  try { fromUrl = new URL(location.href).searchParams.get('token') || ''; } catch (e) { /* ignore */ }
+  let fromNative = '';
+  try {
+    if (window.GrockNative && typeof window.GrockNative.getToken === 'function') {
+      fromNative = String(window.GrockNative.getToken() || '');
+    }
+  } catch (e) { /* bridge may throw on old shells */ }
+  let stored = '';
+  try { stored = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { /* private mode */ }
+  const token = (fromUrl || fromNative || stored || '').trim();
+  state.token = token;
+  state.native = isNative();
+  if (token) {
+    try { localStorage.setItem(TOKEN_KEY, token); } catch (e) { /* ignore */ }
+  }
+}
+
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (state.token) headers.Authorization = 'Bearer ' + state.token;
+  let body = opts.body;
+  if (body !== undefined && body !== null && !(body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(body);
+  }
+  const res = await fetch(path, {
+    method: opts.method || 'GET',
+    headers,
+    body,
+    cache: 'no-store'
+  });
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch (e) { data = text; }
+  }
+  if (!res.ok) {
+    const msg = data && typeof data === 'object' && data.error ? data.error : (res.status + ' ' + res.statusText);
+    if (res.status === 401 && !opts.noUnlock) showUnlock('');
+    throw new ApiError(String(msg), res.status);
+  }
+  return data;
+}
+
+function setToken(value) {
+  state.token = String(value || '').trim();
+  try { localStorage.setItem(TOKEN_KEY, state.token); } catch (e) { /* ignore */ }
+  updateApkLink();
+}
+
+/* ------------------------------------------------------------------ */
+/* per-session composer drafts                                         */
+/* ------------------------------------------------------------------ */
+
+const DRAFTS_KEY = 'grock_drafts_v1';
+const DRAFTS_LIMIT = 50;
+
+function draftKey(sessionId) {
+  return sessionId || '__new__';
+}
+
+function loadDrafts() {
+  try {
+    const raw = localStorage.getItem(DRAFTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const key of Object.keys(parsed)) {
+      if (typeof parsed[key] === 'string') out[key] = parsed[key];
+    }
+    return out;
+  } catch (e) {
+    return {};
+  }
+}
+
+function persistDrafts(map) {
+  try {
+    const keys = Object.keys(map);
+    if (!keys.length) { localStorage.removeItem(DRAFTS_KEY); return; }
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(map));
+  } catch (e) { /* private mode / quota */ }
+}
+
+function getDraft(sessionId) {
+  const map = loadDrafts();
+  return map[draftKey(sessionId)] || '';
+}
+
+function saveDraft(sessionId, value) {
+  const key = draftKey(sessionId);
+  const text = String(value === undefined || value === null ? '' : value);
+  const map = loadDrafts();
+  // Re-insert on every write so the insertion order tracks recency.
+  delete map[key];
+  if (text.trim()) map[key] = text;
+  const keys = Object.keys(map);
+  if (keys.length > DRAFTS_LIMIT) {
+    for (const stale of keys.slice(0, keys.length - DRAFTS_LIMIT)) delete map[stale];
+  }
+  persistDrafts(map);
+}
+
+function clearDraft(sessionId) {
+  const key = draftKey(sessionId);
+  const map = loadDrafts();
+  if (!Object.prototype.hasOwnProperty.call(map, key)) return;
+  delete map[key];
+  persistDrafts(map);
+}
+
+function saveCurrentDraft() {
+  if (!dom.promptInput) return;
+  saveDraft(state.sessionId, dom.promptInput.value || '');
+}
+
+function restoreDraft(sessionId) {
+  if (!dom.promptInput) return;
+  dom.promptInput.value = getDraft(sessionId);
+  resizeInput();
+  updateSendEnabled();
+}
+
+/* ------------------------------------------------------------------ */
+/* feedback                                                            */
+/* ------------------------------------------------------------------ */
+
+function toast(message, kind) {
+  if (!dom.toast) return;
+  dom.toast.textContent = String(message || '');
+  dom.toast.className = 'toast' + (kind === 'error' ? ' error' : '');
+  dom.toast.hidden = false;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => { dom.toast.hidden = true; }, kind === 'error' ? 3600 : 2100);
+}
+
+function buzz(ms) {
+  try {
+    if (window.GrockNative && typeof window.GrockNative.vibrate === 'function') {
+      window.GrockNative.vibrate(Math.max(20, Math.min(35, ms || 24)));
+    }
+  } catch (e) { /* ignore */ }
+}
+
+async function copyText(text) {
+  const value = String(text === undefined || text === null ? '' : text);
+  buzz(20);
+  if (window.GrockNative && typeof window.GrockNative.copyText === 'function') {
+    try { window.GrockNative.copyText(value); toast('已复制'); return; } catch (e) { /* fall through */ }
+  }
+  try { await navigator.clipboard.writeText(value); toast('已复制'); return; } catch (e) { /* fall through */ }
+  const ta = mk('textarea');
+  ta.value = value;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); toast('已复制'); } catch (e) { toast('复制失败', 'error'); }
+  document.body.removeChild(ta);
+}
+
+function showBanner(text, error) {
+  if (!dom.banner) return;
+  dom.banner.textContent = String(text || '');
+  dom.banner.className = 'banner' + (error ? ' error' : '');
+  dom.banner.hidden = false;
+}
+
+function hideBanner() { if (dom.banner) dom.banner.hidden = true; }
+
+/* ------------------------------------------------------------------ */
+/* markdown (escape first, then a deliberately small subset)           */
+/* ------------------------------------------------------------------ */
+
+function escapeHtml(value) {
+  return String(value === undefined || value === null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|avif)$/i;
+const FILE_EXT_RE = /\.(md|markdown|txt|log|json|jsonl|ya?ml|toml|ini|conf|sh|bash|zsh|py|go|rs|c|h|cc|cpp|java|kt|ts|tsx|js|jsx|mjs|css|scss|html?|xml|svg|pdf|csv|tsv|sql|env)$/i;
+
+function baseName(p) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(p || '');
+}
+
+function sessionCwd() {
+  if (state.session && state.session.cwd) return state.session.cwd;
+  return state.newCwd || '';
+}
+
+function joinFsPath(base, rel) {
+  let r = String(rel || '').replace(/\\/g, '/');
+  if (!r) return '';
+  if (r.startsWith('/')) return r;
+  if (/^[A-Za-z]:\//.test(r)) return r;
+  const b = String(base || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  return b ? b + '/' + r.replace(/^\.\//, '') : '';
+}
+
+function fileUrlToPath(href) {
+  let s = String(href || '').trim();
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) s = s.slice(0, hashIdx);
+  const m = /^file:\/\/([^/]*)?(\/.*)$/i.exec(s);
+  if (!m) return '';
+  let p = m[2] || '';
+  try { p = decodeURIComponent(p); } catch (e) { /* keep raw */ }
+  if (/^\/[A-Za-z]:\//.test(p)) p = p.slice(1);
+  return p;
+}
+
+function parseLineRange(value) {
+  const m = /#?L(\d+)(?:-L?(\d+))?/.exec(String(value || ''));
+  if (!m) return null;
+  const start = Number(m[1]) || 0;
+  const end = Number(m[2] || m[1]) || start;
+  return start > 0 ? { start: start, end: Math.max(start, end) } : null;
+}
+
+// localPathFromRef maps a markdown link/image target to an absolute local
+// path. http(s), data and blob URLs deliberately return ''.
+function localPathFromRef(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^(https?:|data:|blob:|mailto:)/i.test(s)) return '';
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) s = s.slice(0, hashIdx);
+  if (/^file:/i.test(s)) return fileUrlToPath(s);
+  let path = s;
+  try { path = decodeURIComponent(s); } catch (e) { /* keep raw */ }
+  if (!path || path.startsWith('//')) return '';
+  if (path.startsWith('/')) return path;
+  if (!FILE_EXT_RE.test(path) && !IMAGE_EXT_RE.test(path)) return '';
+  return joinFsPath(sessionCwd(), path);
+}
+
+function isLocalFileRef(raw) {
+  const s = String(raw || '').trim();
+  if (/^file:/i.test(s)) return true;
+  if (/^(https?:|data:|blob:|mailto:)/i.test(s)) return false;
+  const p = s.split('#')[0];
+  if (!p || p.startsWith('//')) return false;
+  return FILE_EXT_RE.test(p) || IMAGE_EXT_RE.test(p);
+}
+
+function fileRawURL(path, download) {
+  const q = new URLSearchParams();
+  q.set('path', String(path || ''));
+  if (state.token) q.set('token', state.token);
+  if (download) q.set('download', '1');
+  return '/api/files/raw?' + q.toString();
+}
+
+function fileChipHtml(label, path, range) {
+  let attrs = ' href="#" class="file-chip" data-file-path="' + escapeHtml(path) + '"';
+  if (range) attrs += ' data-line-start="' + range.start + '" data-line-end="' + range.end + '"';
+  return '<a' + attrs + '>' + (label || escapeHtml(baseName(path))) + '</a>';
+}
+
+function renderInlineImage(alt, src) {
+  const safeAlt = escapeHtml(alt || '');
+  const raw = String(src || '').trim().replace(/&amp;/g, '&');
+  if (/^https?:\/\//i.test(raw)) {
+    const remoteName = baseName(raw.split('?')[0].split('#')[0]);
+    return '<img class="md-img" data-lightbox-path="' + escapeHtml(raw) + '" data-file-name="' +
+      escapeHtml(remoteName) + '" src="' + escapeHtml(raw) + '" alt="' + safeAlt + '" loading="lazy"/>';
+  }
+  if (/^(data:image\/|blob:)/i.test(raw)) {
+    return '<img class="md-img" src="' + escapeHtml(raw) + '" alt="' + safeAlt + '" loading="lazy"/>';
+  }
+  const path = localPathFromRef(raw);
+  if (!path) return escapeHtml(alt || raw);
+  return '<img class="md-img" data-lightbox-path="' + escapeHtml(path) +
+    '" data-file-name="' + escapeHtml(baseName(path)) + '" src="' + escapeHtml(fileRawURL(path)) +
+    '" alt="' + safeAlt + '" loading="lazy"/>';
+}
+
+function inlineFormat(text) {
+  const codes = [];
+  const images = [];
+  let s = String(text || '');
+  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt, src) => {
+    images.push({ alt: alt, src: src });
+    return '\u0001IM' + (images.length - 1) + '\u0001';
+  });
+  s = s.replace(/`([^`\n]+)`/g, (m, code) => {
+    codes.push(code);
+    return '\u0001IC' + (codes.length - 1) + '\u0001';
+  });
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[\s(（])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) => {
+    const raw = href.replace(/&amp;/g, '&');
+    if (isLocalFileRef(raw)) {
+      const path = localPathFromRef(raw);
+      if (!path) return label;
+      return fileChipHtml(label, path, parseLineRange(raw));
+    }
+    if (!/^(https?:\/\/|mailto:|\/|#)/i.test(raw)) return label;
+    return '<a href="' + escapeHtml(raw) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+  });
+  s = s.replace(/\u0001IM(\d+)\u0001/g, (m, i) => renderInlineImage(images[Number(i)].alt, images[Number(i)].src));
+  s = s.replace(/\u0001IC(\d+)\u0001/g, (m, i) => '<code>' + codes[Number(i)] + '</code>');
+  return s;
+}
+
+// decorateRendered turns bare absolute local paths in rendered markdown into
+// tappable file chips without ever touching code blocks or links.
+const PATH_CHIP_RE = /(^|[\s(（\[>"'`])((?:\/(?:[A-Za-z0-9._@+-]+\/)*[A-Za-z0-9._@+-]+\.[A-Za-z0-9]{1,8})(?::(\d+)(?:-(\d+))?)?)(?=$|[\s)）\]"'`.,;:!?，。；：])/g;
+
+function chipifyTextNode(node) {
+  const text = node.nodeValue || '';
+  if (text.length < 4) return;
+  PATH_CHIP_RE.lastIndex = 0;
+  if (!PATH_CHIP_RE.test(text)) return;
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  let m;
+  PATH_CHIP_RE.lastIndex = 0;
+  while ((m = PATH_CHIP_RE.exec(text))) {
+    const full = m[2];
+    const pathOnly = full.replace(/:\d+(?:-\d+)?$/, '');
+    if (!(FILE_EXT_RE.test(pathOnly) || IMAGE_EXT_RE.test(pathOnly))) continue;
+    if (/^\/(api|ws|download)\//.test(pathOnly)) continue;
+    const start = m.index + m[1].length;
+    if (start > last) frag.appendChild(document.createTextNode(text.slice(last, start)));
+    const a = document.createElement('a');
+    a.href = '#';
+    a.className = 'file-chip';
+    a.dataset.filePath = pathOnly;
+    if (m[3]) {
+      a.dataset.lineStart = m[3];
+      a.dataset.lineEnd = m[4] || m[3];
+    }
+    a.textContent = full;
+    frag.appendChild(a);
+    last = start + full.length;
+  }
+  if (last === 0) return;
+  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+  node.parentNode.replaceChild(frag, node);
+}
+
+function decorateRendered(root) {
+  if (!root) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const p = node.parentElement;
+      if (!p) return NodeFilter.FILTER_REJECT;
+      if (p.closest('a,code,pre,button,textarea')) return NodeFilter.FILTER_REJECT;
+      if (!node.nodeValue || node.nodeValue.indexOf('/') < 0) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach(chipifyTextNode);
+}
+
+function extractImagePaths(text) {
+  const src = String(text || '');
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const p = localPathFromRef(raw);
+    if (!p || !IMAGE_EXT_RE.test(p) || seen.has(p)) return;
+    seen.add(p);
+    out.push(p);
+  };
+  let m;
+  const mdRe = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+  while ((m = mdRe.exec(src))) push(m[1]);
+  const fileRe = /file:\/\/\/[^\s)'"<>]+?\.(?:png|jpe?g|webp|gif|svg|bmp|avif)(?:[?#][^\s)'"<>]*)?/gi;
+  while ((m = fileRe.exec(src))) push(m[0]);
+  const absRe = /(?:^|[\s(（\[>"'`])((?:\/(?:[A-Za-z0-9._@+-]+\/)*[A-Za-z0-9._@+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|avif)))(?=$|[\s)）\]"'`.,;:!?，。；：])/gi;
+  while ((m = absRe.exec(src))) push(m[1]);
+  const relRe = /(?:^|[\s(（\[>"'`])((?:\.{1,2}\/)?(?:[A-Za-z0-9._@+-]+\/)+[A-Za-z0-9._@+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|avif))(?=$|[\s)）\]"'`.,;:!?，。；：])/gi;
+  while ((m = relRe.exec(src))) push(m[1]);
+  return out;
+}
+
+function humanSize(n) {
+  let num = Number(n) || 0;
+  if (num < 1024) return num + ' B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let i = -1;
+  do { num /= 1024; i++; } while (num >= 1024 && i < units.length - 1);
+  return (num >= 10 ? num.toFixed(0) : num.toFixed(1)) + ' ' + units[i];
+}
+
+function formatWhen(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  try {
+    return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch (e) { return d.toISOString().slice(0, 16).replace('T', ' '); }
+}
+
+function renderFence(fence) {
+  const key = 'code' + (++state.codeSeq);
+  state.codeStore.set(key, fence.code);
+  if (state.codeStore.size > 800) {
+    const oldest = state.codeStore.keys().next().value;
+    state.codeStore.delete(oldest);
+  }
+  const lang = (fence.lang || '').trim();
+  let body = escapeHtml(fence.code);
+  if (/^(diff|patch)$/i.test(lang)) {
+    body = body.split('\n').map((line) => {
+      if (/^\+/.test(line) && !/^\+\+\+/.test(line)) return '<span class="diff-add">' + line + '</span>';
+      if (/^-/.test(line) && !/^---/.test(line)) return '<span class="diff-del">' + line + '</span>';
+      if (/^@@/.test(line)) return '<span class="diff-hunk">' + line + '</span>';
+      return line;
+    }).join('\n');
+  }
+  return '<div class="code-block"><div class="code-head"><span class="code-lang">' +
+    escapeHtml(lang || 'code') + '</span><button class="copy-code" type="button" data-code-key="' +
+    key + '">复制</button></div><pre><code>' + body + '</code></pre></div>';
+}
+
+function splitTableRow(line) {
+  let s = String(line).trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map((c) => c.trim());
+}
+
+function renderMarkdown(source) {
+  const text = String(source === undefined || source === null ? '' : source).replace(/\r\n?/g, '\n');
+  const fences = [];
+  const work = text.replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (m, lang, code) => {
+    fences.push({ lang: (lang || '').trim(), code: code.replace(/\n$/, '') });
+    return '\u0002FENCE' + (fences.length - 1) + '\u0002';
+  });
+
+  const lines = work.split('\n');
+  const fenceRe = /^\u0002FENCE(\d+)\u0002$/;
+  let html = '';
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    const fm = line.match(fenceRe);
+    if (fm) { html += renderFence(fences[Number(fm[1])]); i++; continue; }
+
+    const hm = line.match(/^(#{1,6})\s+(.*)$/);
+    if (hm) {
+      const level = Math.min(6, hm[1].length);
+      html += '<h' + level + '>' + inlineFormat(escapeHtml(hm[2])) + '</h' + level + '>';
+      i++;
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,})\s*$/.test(line)) { html += '<hr/>'; i++; continue; }
+
+    if (/^>\s?/.test(line)) {
+      const buf = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) { buf.push(lines[i].replace(/^>\s?/, '')); i++; }
+      html += '<blockquote>' + inlineFormat(escapeHtml(buf.join('\n'))).replace(/\n/g, '<br/>') + '</blockquote>';
+      continue;
+    }
+
+    if (line.includes('|') && i + 1 < lines.length &&
+        /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes('-')) {
+      const header = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) { rows.push(splitTableRow(lines[i])); i++; }
+      html += '<div class="table-wrap"><table><thead><tr>' +
+        header.map((c) => '<th>' + inlineFormat(escapeHtml(c)) + '</th>').join('') +
+        '</tr></thead><tbody>' +
+        rows.map((r) => '<tr>' + r.map((c) => '<td>' + inlineFormat(escapeHtml(c)) + '</td>').join('') + '</tr>').join('') +
+        '</tbody></table></div>';
+      continue;
+    }
+
+    if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
+      const ordered = /^\s*\d+\.\s+/.test(line);
+      const items = [];
+      while (i < lines.length && /^\s*([-*+]|\d+\.)\s+/.test(lines[i])) {
+        let item = lines[i].replace(/^\s*([-*+]|\d+\.)\s+/, '');
+        i++;
+        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*+]|\d+\.)\s+/.test(lines[i])) {
+          item += ' ' + lines[i].trim();
+          i++;
+        }
+        items.push(item);
+      }
+      const tag = ordered ? 'ol' : 'ul';
+      html += '<' + tag + '>' + items.map((it) => '<li>' + inlineFormat(escapeHtml(it)) + '</li>').join('') + '</' + tag + '>';
+      continue;
+    }
+
+    const buf = [line];
+    i++;
+    while (i < lines.length && lines[i].trim() && !fenceRe.test(lines[i]) &&
+           !/^(#{1,6})\s|^\s*([-*+]|\d+\.)\s+|^>|^\s*\|/.test(lines[i])) {
+      buf.push(lines[i]);
+      i++;
+    }
+    html += '<p>' + inlineFormat(escapeHtml(buf.join('\n'))).replace(/\n/g, '<br/>') + '</p>';
+  }
+  return html || '';
+}
+
+/* ------------------------------------------------------------------ */
+/* messages                                                            */
+/* ------------------------------------------------------------------ */
+
+function nearBottom() {
+  const el = dom.messages;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+}
+
+function scrollBottom(force) {
+  if (!dom.messages || state.suppressScroll) return;
+  if (force || nearBottom()) {
+    // .messages uses scroll-behavior: auto, so this is an instant jump (no glide).
+    dom.messages.scrollTop = dom.messages.scrollHeight;
+  }
+}
+
+function jumpToBottom(initial) {
+  if (!dom.messages) return;
+  dom.messages.scrollTop = dom.messages.scrollHeight;
+  // One follow-up snap lets late layout reflows (fonts/images/cards) stay
+  // pinned at the very latest message on initial session load.
+  requestAnimationFrame(() => {
+    if (!dom.messages) return;
+    if (initial || nearBottom()) dom.messages.scrollTop = dom.messages.scrollHeight;
+  });
+}
+
+function setWelcome(show) {
+  if (dom.welcome) dom.welcome.hidden = !show;
+  if (dom.messages) dom.messages.hidden = show;
+  if (show) renderWelcome();
+}
+
+function copyButton(getText) {
+  const btn = mk('button', 'meta-btn');
+  btn.type = 'button';
+  btn.appendChild(svg(ICONS.copy));
+  btn.appendChild(mk('span', null, '复制'));
+  btn.addEventListener('click', () => copyText(getText()));
+  return btn;
+}
+
+function createAssistantBlock() {
+  const root = mk('div', 'msg-assistant');
+  const md = mk('div', 'md');
+  const meta = mk('div', 'msg-meta');
+  const tokens = mk('span', 'tokens');
+  meta.appendChild(copyButton(() => md.dataset.raw || md.textContent || ''));
+  meta.appendChild(tokens);
+  root.appendChild(md);
+  root.appendChild(meta);
+  dom.messages.appendChild(root);
+  return { root, md, meta, tokens };
+}
+
+function messageRow(role) {
+  if (role === 'user') {
+    const row = mk('div', 'msg-user');
+    const bubble = mk('div', 'bubble');
+    row.appendChild(bubble);
+    dom.messages.appendChild(row);
+    return { row, bubble };
+  }
+  return createAssistantBlock();
+}
+
+function addTextMessage(role, text) {
+  if (role === 'user') {
+    const { bubble } = messageRow('user');
+    bubble.innerHTML = renderMarkdown(text || '');
+    decorateRendered(bubble);
+    scrollBottom(true);
+    return;
+  }
+  // Persisted text can be split into several adjacent `text` events when the
+  // stream flushes a partial delta. Merge them so a replayed turn renders as
+  // one uninterrupted markdown block (never duplicated, never broken).
+  const last = dom.messages.lastElementChild;
+  if (last && last.classList.contains('msg-assistant')) {
+    const md = last.querySelector('.md');
+    if (md) {
+      const raw = String(md.dataset.raw || '') + String(text || '');
+      md.dataset.raw = raw;
+      md.innerHTML = renderMarkdown(raw);
+      decorateRendered(md);
+      attachInlineGallery(last, raw);
+      scrollBottom(true);
+      return;
+    }
+  }
+  const rec = createAssistantBlock();
+  rec.md.dataset.raw = String(text || '');
+  rec.md.innerHTML = renderMarkdown(text || '');
+  decorateRendered(rec.md);
+  attachInlineGallery(rec.root, rec.md.dataset.raw);
+  scrollBottom(true);
+}
+
+function addError(message) {
+  const card = mk('div', 'error-card', message || '发生错误');
+  dom.messages.appendChild(card);
+  scrollBottom(true);
+}
+
+// attachInlineGallery scans a completed assistant message for local image
+// paths mentioned in prose/inline code and renders a gallery below the body.
+// Missing paths disappear silently (the <img> error handler removes them).
+function attachInlineGallery(root, raw) {
+  if (!root || !raw) return;
+  if (!root.__galleryPaths) root.__galleryPaths = new Set();
+  const rendered = new Set();
+  root.querySelectorAll('.md-img[data-lightbox-path]').forEach((img) => {
+    rendered.add(img.getAttribute('data-lightbox-path'));
+  });
+  const paths = extractImagePaths(raw).filter((p) => !rendered.has(p) && !root.__galleryPaths.has(p));
+  if (!paths.length) return;
+  let gallery = root.querySelector('.inline-gallery');
+  if (!gallery) {
+    gallery = mk('div', 'inline-gallery');
+    const meta = root.querySelector('.msg-meta');
+    if (meta) root.insertBefore(gallery, meta);
+    else root.appendChild(gallery);
+  }
+  paths.forEach((path) => {
+    root.__galleryPaths.add(path);
+    const btn = mk('button', 'gallery-item');
+    btn.type = 'button';
+    btn.dataset.lightboxPath = path;
+    btn.dataset.fileName = baseName(path);
+    const img = mk('img');
+    img.loading = 'lazy';
+    img.alt = baseName(path);
+    img.src = fileRawURL(path);
+    img.addEventListener('error', () => {
+      btn.remove();
+      if (gallery && !gallery.children.length) gallery.remove();
+    }, { once: true });
+    btn.appendChild(img);
+    btn.appendChild(mk('span', 'gallery-cap', baseName(path)));
+    gallery.appendChild(btn);
+  });
+}
+
+// streaming=true is reserved for a live thought_delta stream. Historical
+// replay (streaming omitted/false) must never render the blinking dots.
+function createThoughtBlock(text, streaming) {
+  const block = mk('div', 'thought-block' + (streaming === true ? '' : ' done collapsed'));
+  const head = mk('button', 'thought-head');
+  head.type = 'button';
+  const titleEl = mk('span', 'thought-title', streaming === true ? '正在思考' : '思考过程');
+  head.appendChild(titleEl);
+  let dots = null;
+  if (streaming === true) {
+    dots = mk('span', 'thought-dots');
+    dots.innerHTML = '<i></i><i></i><i></i>';
+    head.appendChild(dots);
+  }
+  const chev = svg(ICONS.chevron, 'thought-chevron');
+  head.appendChild(chev);
+  const body = mk('div', 'thought-body', text || '');
+  head.addEventListener('click', () => block.classList.toggle('collapsed'));
+  block.appendChild(head);
+  block.appendChild(body);
+  dom.messages.appendChild(block);
+  return { block, body, head, dots, titleEl };
+}
+
+function addThought(text) {
+  const chunk = String(text === undefined || text === null ? '' : text);
+  const last = dom.messages.lastElementChild;
+  // SQLite flushes long thoughts as multiple adjacent `thought` events.
+  // Merge them into the existing block instead of stacking duplicate titles.
+  if (last && last.classList.contains('thought-block')) {
+    if (state.streamBubbles.thought && state.streamBubbles.thought.el === last) {
+      // Deltas already rendered this chunk live; do not duplicate it.
+      return;
+    }
+    const body = last.querySelector('.thought-body');
+    if (body) {
+      body.textContent = String(body.textContent || '') + chunk;
+      scrollBottom();
+      return;
+    }
+  }
+  createThoughtBlock(chunk, false);
+  scrollBottom();
+}
+
+function streamBubble(kind) {
+  const key = kind === 'thought' ? 'thought' : 'text';
+  let rec = state.streamBubbles[key];
+  if (rec && rec.el && rec.el.isConnected) return rec;
+  if (key === 'thought') {
+    const t = createThoughtBlock('', true);
+    rec = { kind: key, el: t.block, body: t.body, head: t.head, dots: t.dots, titleEl: t.titleEl, raw: '', timer: null };
+  } else {
+    const a = createAssistantBlock();
+    rec = { kind: key, el: a.root, body: a.md, md: a.md, meta: a.meta, tokens: a.tokens, raw: '', timer: null };
+  }
+  state.streamBubbles[key] = rec;
+  return rec;
+}
+
+function renderStream(rec) {
+  if (!rec || !rec.el || !rec.el.isConnected) return;
+  rec.body.innerHTML = renderMarkdown(rec.raw);
+  rec.body.dataset.raw = rec.raw;
+  decorateRendered(rec.body);
+  scrollBottom();
+}
+
+function appendDelta(kind, text) {
+  const chunk = String(text === undefined || text === null ? '' : text);
+  if (!chunk) return;
+  const rec = streamBubble(kind);
+  rec.raw += chunk;
+  if (kind === 'thought') {
+    rec.body.textContent = rec.raw;
+    scrollBottom();
+    return;
+  }
+  rec.body.dataset.raw = rec.raw;
+  if (!rec.timer) {
+    rec.timer = setTimeout(() => {
+      rec.timer = null;
+      renderStream(rec);
+    }, 45);
+  }
+  scrollBottom();
+}
+
+function finalizeStream(kind) {
+  const key = kind === 'thought' ? 'thought' : 'text';
+  const rec = state.streamBubbles[key];
+  if (!rec) return;
+  if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+  if (key === 'text') {
+    renderStream(rec);
+    rec.el.classList.remove('streaming');
+    attachInlineGallery(rec.el, rec.raw);
+  } else {
+    rec.body.textContent = rec.raw;
+    if (rec.titleEl) rec.titleEl.textContent = '思考过程';
+    if (rec.dots) { rec.dots.remove(); rec.dots = null; }
+    rec.el.classList.add('done', 'collapsed');
+  }
+  state.streamBubbles[key] = null;
+}
+
+function finalizeStreams() {
+  finalizeStream('text');
+  finalizeStream('thought');
+}
+
+/* usage */
+function formatTokens(n) {
+  const num = Number(n) || 0;
+  if (num >= 1000000) return (num / 1000000).toFixed(1).replace(/\.0$/, '') + 'm tokens';
+  if (num >= 1000) return (num / 1000).toFixed(1).replace(/\.0$/, '') + 'k tokens';
+  return num + ' tokens';
+}
+
+function numValue(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function usageTotal(usage) {
+  if (!usage || typeof usage !== 'object') return 0;
+  const u = usage.usage && typeof usage.usage === 'object' ? usage.usage : usage;
+  const total = numValue(u.totalTokens !== undefined ? u.totalTokens : u.total_tokens);
+  if (total > 0) return total;
+  let sum = 0;
+  for (const key of [
+    'inputTokens', 'input_tokens',
+    'outputTokens', 'output_tokens',
+    'cachedReadTokens', 'cached_input_tokens',
+    'thoughtTokens', 'reasoning_output_tokens'
+  ]) {
+    if (u[key] !== undefined && u[key] !== null) sum += numValue(u[key]);
+  }
+  return sum;
+}
+
+function contextUsageFrom(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const u = usage.usage && typeof usage.usage === 'object' ? usage.usage : usage;
+  const used = numValue(u.used !== undefined ? u.used : (u.usedTokens !== undefined ? u.usedTokens : u.contextUsed));
+  const size = numValue(u.size !== undefined ? u.size : (u.contextSize !== undefined ? u.contextSize : u.maxTokens));
+  if (used > 0 && size > 0) return { used: used, size: size };
+  return null;
+}
+
+function formatCtxTokens(n) {
+  const num = Number(n) || 0;
+  const compact = (value, suffix) => {
+    if (value >= 100) return String(Math.round(value)) + suffix;
+    return value.toFixed(1).replace(/\.0$/, '') + suffix;
+  };
+  if (num >= 1000000) return compact(num / 1000000, 'M');
+  if (num >= 1000) return compact(num / 1000, 'k');
+  return String(Math.round(num));
+}
+
+function contextPctText(pct) {
+  const safe = Math.max(0, Math.min(100, Number(pct) || 0));
+  return safe >= 10 ? Math.round(safe) + '%' : safe.toFixed(1).replace(/\.0$/, '') + '%';
+}
+
+function contextUsageDetail() {
+  const cu = state.contextUsage;
+  if (!cu || !(cu.used > 0) || !(cu.size > 0)) return '';
+  return '上下文占用 ' + contextPctText((cu.used / cu.size) * 100) + ' · ' +
+    formatCtxTokens(cu.used) + ' / ' + formatCtxTokens(cu.size);
+}
+
+const CTX_RING_R = 8.5;
+const CTX_RING_C = 2 * Math.PI * CTX_RING_R;
+
+function renderContextUsage() {
+  const meter = dom.contextMeter;
+  const fill = dom.contextFill;
+  if (!meter || !fill) return;
+  const cu = state.contextUsage;
+  if (!cu || !(cu.used > 0) || !(cu.size > 0)) {
+    meter.hidden = true;
+    meter.removeAttribute('data-level');
+    meter.removeAttribute('title');
+    fill.style.strokeDasharray = String(CTX_RING_C);
+    fill.style.strokeDashoffset = String(CTX_RING_C);
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, (cu.used / cu.size) * 100));
+  meter.hidden = false;
+  meter.dataset.level = pct > 90 ? 'danger' : (pct > 75 ? 'warn' : 'ok');
+  const detail = contextUsageDetail();
+  meter.title = detail;
+  meter.setAttribute('aria-label', detail || '上下文占用详情');
+  fill.style.strokeDasharray = String(CTX_RING_C);
+  fill.style.strokeDashoffset = String(CTX_RING_C * (1 - Math.max(2, pct) / 100));
+}
+
+function renderUsage(usage) {
+  const cu = contextUsageFrom(usage);
+  if (cu && !state.historyPrepend) {
+    state.contextUsage = cu;
+    renderContextUsage();
+  }
+  const total = usageTotal(usage);
+  if (!total) return total;
+  const blocks = dom.messages.querySelectorAll('.msg-assistant');
+  if (blocks.length) {
+    const last = blocks[blocks.length - 1];
+    const tokens = last.querySelector('.tokens');
+    if (tokens) { tokens.textContent = formatTokens(total); return total; }
+  }
+  dom.messages.appendChild(mk('div', 'usage-line', formatTokens(total)));
+  scrollBottom();
+  return total;
+}
+
+/* ------------------------------------------------------------------ */
+/* tool cards                                                          */
+/* ------------------------------------------------------------------ */
+
+function pretty(value) {
+  if (typeof value === 'string') return value;
+  try { return JSON.stringify(value, null, 2); } catch (e) { return String(value); }
+}
+
+function shortCommand(cmd) {
+  const first = String(cmd || '').split('\n')[0].trim();
+  return first.length > 68 ? first.slice(0, 67) + '…' : first;
+}
+
+function formatToolOutput(output) {
+  if (output === undefined || output === null) return '';
+  if (typeof output === 'string') return output;
+  if (typeof output === 'number' || typeof output === 'boolean') return String(output);
+  const readBlock = (item) => {
+    if (item === undefined || item === null) return '';
+    if (typeof item === 'string') return item;
+    if (typeof item === 'number' || typeof item === 'boolean') return String(item);
+    if (Array.isArray(item)) return formatToolOutput(item);
+    if (typeof item === 'object') {
+      if (typeof item.text === 'string') return item.text;
+      if (typeof item.content === 'string') return item.content;
+      if (item.content && typeof item.content === 'object' && typeof item.content.text === 'string') return item.content.text;
+      if (typeof item.stdout === 'string') return item.stdout;
+      if (typeof item.stderr === 'string') return item.stderr;
+      if (typeof item.output === 'string') return item.output;
+    }
+    return pretty(item);
+  };
+  if (Array.isArray(output)) {
+    const parts = [];
+    for (const item of output) {
+      const text = readBlock(item);
+      if (text !== '') parts.push(text);
+    }
+    return parts.join('\n');
+  }
+  if (typeof output === 'object') {
+    for (const key of ['stdout', 'stderr', 'text', 'output', 'content']) {
+      const value = output[key];
+      if (typeof value === 'string' && value !== '') return value;
+      if (value !== undefined && value !== null && typeof value === 'object') return readBlock(value);
+    }
+    return pretty(output);
+  }
+  return String(output);
+}
+
+function toText(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return formatToolOutput(value);
+}
+
+function toolData(p) {
+  const name = toText(p.name || p.kind || p.type || 'tool');
+  const command = toText(p.command || p.cmd || '');
+  const path = toText(p.path || p.file || '');
+  return {
+    id: String(p.toolCallId || p.id || p.toolCallID || ''),
+    name,
+    kind: String(p.kind || ''),
+    command,
+    path,
+    title: toText(p.title || command || path || p.name || p.kind || ''),
+    status: String(p.status || '').toLowerCase()
+  };
+}
+
+function toolVerb(info) {
+  const name = info.name.toLowerCase();
+  const kind = String(info.kind || '').toLowerCase();
+  if (info.command) return { verb: '运行', detail: shortCommand(info.command), icon: 'terminal' };
+  if (info.path) return { verb: '编辑', detail: info.path.split('/').pop() || info.path, icon: 'edit' };
+  if (name.includes('command') || name.includes('shell') || kind === 'execute') {
+    return { verb: '运行', detail: shortCommand(info.title) || '命令', icon: 'terminal' };
+  }
+  if (name.includes('file') || kind === 'edit') {
+    return { verb: '编辑', detail: info.title.split('/').pop() || info.title || '文件', icon: 'edit' };
+  }
+  if (name.includes('mcp') || kind === 'mcp') return { verb: '调用', detail: info.title || info.name, icon: 'terminal' };
+  if (name.includes('read')) return { verb: '读取', detail: info.title || info.name, icon: 'terminal' };
+  return { verb: '调用', detail: info.title || info.name, icon: 'terminal' };
+}
+
+function statusIcon(status) {
+  if (status === 'completed' || status === 'success' || status === 'done') {
+    const s = svg(ICONS.check, 'tool-icon ok'); return s;
+  }
+  if (status === 'failed' || status === 'error' || status === 'cancelled' || status === 'denied') {
+    return svg(ICONS.x, 'tool-icon fail');
+  }
+  if (status === 'pending' || status === 'waiting' || status === 'waiting_permission') {
+    return svg(ICONS.dot, 'tool-icon wait');
+  }
+  const s = mk('span', 'tool-icon');
+  s.appendChild(mk('span', 'spin'));
+  return s;
+}
+
+function fillDiff(pre, text) {
+  const value = String(text === undefined || text === null ? '' : text);
+  if (/^(diff|patch|---|\+\+\+|@@)/m.test(value) && /^[+-]/m.test(value)) {
+    pre.innerHTML = escapeHtml(value).split('\n').map((line) => {
+      if (/^\+/.test(line) && !/^\+\+\+/.test(line)) return '<span class="diff-add">' + line + '</span>';
+      if (/^-/.test(line) && !/^---/.test(line)) return '<span class="diff-del">' + line + '</span>';
+      if (/^@@/.test(line)) return '<span class="diff-hunk">' + line + '</span>';
+      return line;
+    }).join('\n');
+  } else {
+    pre.textContent = value;
+  }
+}
+
+function renderToolBody(rec) {
+  const p = rec.data;
+  const body = rec.bodyEl;
+  body.innerHTML = '';
+  let command = toText(p.command || p.cmd || '');
+  const nameKind = toText(p.name || p.kind || '').toLowerCase();
+  if (!command && p.title && /command|run|shell|execute|terminal/.test(nameKind)) {
+    command = toText(p.title);
+  }
+  const output = p.rawOutput !== undefined ? p.rawOutput : (p.output !== undefined ? p.output : (p.aggregatedOutput !== undefined ? p.aggregatedOutput : (p.result !== undefined ? p.result : p.content)));
+  if (command) {
+    const sec = mk('div', 'tool-section');
+    sec.appendChild(mk('div', 'tool-label', '命令'));
+    const pre = mk('pre', 'cmd-line');
+    pre.textContent = '$ ' + command;
+    sec.appendChild(pre);
+    body.appendChild(sec);
+  }
+  if (Array.isArray(p.changes) && p.changes.length) {
+    const sec = mk('div', 'tool-section');
+    sec.appendChild(mk('div', 'tool-label', '变更'));
+    p.changes.forEach((c) => {
+      if (!c || typeof c !== 'object') { sec.appendChild(mk('pre', null, String(c))); return; }
+      const path = toText(c.path || c.file || '');
+      if (path) sec.appendChild(mk('div', 'tool-label', path));
+      const pre = mk('pre');
+      const changeBody = c.diff !== undefined ? c.diff : (c.patch !== undefined ? c.patch : c);
+      fillDiff(pre, formatToolOutput(changeBody) || pretty(c));
+      sec.appendChild(pre);
+    });
+    body.appendChild(sec);
+  }
+  if (output !== undefined && output !== null && output !== '') {
+    const textOutput = formatToolOutput(output);
+    if (textOutput !== '') {
+      const sec = mk('div', 'tool-section');
+      sec.appendChild(mk('div', 'tool-label', '输出'));
+      const pre = mk('pre');
+      fillDiff(pre, textOutput);
+      sec.appendChild(pre);
+      body.appendChild(sec);
+    }
+  }
+  if (!command && !(Array.isArray(p.changes) && p.changes.length) && (output === undefined || output === null || output === '')) {
+    const sec = mk('div', 'tool-section');
+    sec.appendChild(mk('div', 'tool-label', '详情'));
+    const pre = mk('pre', null, pretty(p));
+    sec.appendChild(pre);
+    body.appendChild(sec);
+  }
+  const args = p.rawInput !== undefined ? p.rawInput : (p.args !== undefined ? p.args : (p.input !== undefined ? p.input : p.arguments));
+  if (args !== undefined && args !== null && typeof args !== 'string') {
+    const details = mk('details');
+    details.appendChild(mk('summary', null, '原始参数'));
+    const pre = mk('pre', null, pretty(args));
+    details.appendChild(pre);
+    body.appendChild(details);
+  }
+}
+
+function createToolCard(payload) {
+  const card = mk('div', 'tool-card');
+  const head = mk('button', 'tool-head');
+  head.type = 'button';
+  const icon = mk('span', 'tool-icon');
+  const verb = mk('span', 'tool-verb');
+  const chev = svg(ICONS.chevron, 'tool-chevron');
+  head.appendChild(icon);
+  head.appendChild(verb);
+  head.appendChild(chev);
+  const bodyEl = mk('div', 'tool-body');
+  card.appendChild(head);
+  card.appendChild(bodyEl);
+  dom.messages.appendChild(card);
+  const rec = { el: card, head, icon, verb, bodyEl, data: Object.assign({}, payload) };
+  updateToolCard(rec);
+  head.addEventListener('click', () => {
+    card.classList.toggle('expanded');
+    if (card.classList.contains('expanded')) renderToolBody(rec);
+  });
+  scrollBottom();
+  return rec;
+}
+
+function updateToolCard(rec) {
+  const info = toolData(rec.data);
+  const v = toolVerb(info);
+  rec.icon.replaceWith(statusIcon(info.status));
+  rec.icon = rec.el.querySelector('.tool-icon');
+  rec.verb.innerHTML = '';
+  rec.verb.appendChild(mk('b', null, v.verb));
+  rec.verb.appendChild(document.createTextNode(' ' + v.detail));
+  rec.head.title = v.verb + ' ' + v.detail;
+  if (rec.el.classList.contains('expanded')) renderToolBody(rec);
+}
+
+function mergeTool(rec, payload) {
+  const merged = Object.assign({}, rec.data);
+  for (const key of Object.keys(payload)) {
+    if (payload[key] !== undefined && payload[key] !== null && payload[key] !== '') merged[key] = payload[key];
+  }
+  rec.data = merged;
+  updateToolCard(rec);
+}
+
+function upsertTool(payload) {
+  const info = toolData(payload);
+  const key = info.id || 'tool-anon-' + (++state.codeSeq);
+  let rec = state.toolCards.get(key);
+  if (!rec) {
+    rec = createToolCard(payload);
+    state.toolCards.set(key, rec);
+  } else if (state.historyPrepend && state.historyPrependKeys && state.historyPrependKeys.has(key)) {
+    // An older page must not overwrite a newer tool card that is already on
+    // screen; the later tool_update carries the freshest state.
+  } else {
+    mergeTool(rec, payload);
+  }
+}
+
+/* plan */
+function planItems(payload) {
+  let list = payload.entries || payload.steps || payload.plan || payload.items || payload.todos;
+  if (!Array.isArray(list)) {
+    if (Array.isArray(payload)) list = payload;
+    else if (payload && (payload.content || payload.text || payload.title)) list = [payload];
+    else return [];
+  }
+  return list.map((it) => {
+    if (typeof it === 'string') return { text: it, status: '' };
+    if (!it || typeof it !== 'object') return { text: String(it), status: '' };
+    return {
+      text: String(it.content || it.text || it.title || it.step || it.description || ''),
+      status: String(it.status || '').toLowerCase()
+    };
+  }).filter((it) => it.text);
+}
+
+function renderPlan(payload) {
+  const items = planItems(payload);
+  if (!items.length) return;
+  const card = mk('div', 'plan-card');
+  card.appendChild(mk('div', 'plan-head', '执行计划'));
+  const ul = mk('ul');
+  items.forEach((item) => {
+    const li = mk('li');
+    if (item.status) li.classList.add(item.status.replace(/\s+/g, '_'));
+    li.appendChild(mk('span', 'plan-dot'));
+    li.appendChild(mk('span', null, item.text));
+    ul.appendChild(li);
+  });
+  card.appendChild(ul);
+  dom.messages.appendChild(card);
+  scrollBottom();
+}
+
+/* permissions */
+function parseOptions(raw) {
+  let value = raw;
+  if (typeof value === 'string') { try { value = JSON.parse(value); } catch (e) { return []; } }
+  if (!Array.isArray(value)) return [];
+  return value.map((o, i) => {
+    if (typeof o === 'string') return { optionId: o, name: o, kind: '' };
+    if (!o || typeof o !== 'object') return null;
+    const id = o.optionId || o.id || o.value || ('opt' + i);
+    return { optionId: String(id), name: String(o.name || o.label || id), kind: String(o.kind || '') };
+  }).filter(Boolean);
+}
+
+function permissionToolObject(tool) {
+  let t = tool;
+  if (typeof t === 'string') {
+    try { t = JSON.parse(t); } catch (e) { return { title: t }; }
+  }
+  if (!t || typeof t !== 'object') return {};
+  if (t.toolCall && typeof t.toolCall === 'object') t = t.toolCall;
+  return t;
+}
+
+function permissionCommand(tool) {
+  const t = permissionToolObject(tool);
+  const raw = t.rawInput !== undefined ? t.rawInput : (t.args !== undefined ? t.args : (t.input !== undefined ? t.input : t.arguments));
+  const fromRaw = (v) => {
+    if (!v || typeof v !== 'object') return '';
+    const cmd = v.command !== undefined ? v.command : (v.cmd !== undefined ? v.cmd : (v.script !== undefined ? v.script : (v.shell !== undefined ? v.shell : v.commandLine)));
+    if (typeof cmd === 'string') return cmd;
+    if (Array.isArray(cmd)) return cmd.map((x) => toText(x)).join(' ');
+    const p = v.path !== undefined ? v.path : (v.file !== undefined ? v.file : (v.filePath !== undefined ? v.filePath : (v.target_file !== undefined ? v.target_file : v.targetFile)));
+    return toText(p);
+  };
+  let command = toText(t.command || t.cmd || '');
+  if (!command) command = fromRaw(raw);
+  if (!command) {
+    const locs = Array.isArray(t.locations) ? t.locations : [];
+    for (const l of locs) {
+      if (l && (l.path || l.file)) { command = toText(l.path || l.file); break; }
+    }
+  }
+  if (!command) command = toText(t.path || t.file || '');
+  return command;
+}
+
+function permissionRawArgs(tool) {
+  const t = permissionToolObject(tool);
+  const raw = t.rawInput !== undefined ? t.rawInput : (t.args !== undefined ? t.args : (t.input !== undefined ? t.input : t.arguments));
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (e) { return null; }
+  }
+  return typeof raw === 'object' ? raw : null;
+}
+
+function permissionSummary(tool) {
+  const t = permissionToolObject(tool);
+  return permissionCommand(t) || toText(t.title || t.name || t.kind || t.toolCallId || '需要确认的操作');
+}
+
+function permissionOptionLabel(option) {
+  const name = String(option && option.name || '').trim();
+  if (name) return name;
+  const key = (String(option && option.kind || '') + ' ' + String(option && option.optionId || '')).toLowerCase();
+  if (/allow_always|always_allow|approve_always/.test(key)) return '始终允许';
+  if (/reject_always|deny_always/.test(key)) return '始终拒绝';
+  if (/allow|approve|accept/.test(key)) return '允许一次';
+  if (/reject|deny/.test(key)) return '拒绝';
+  return String(option && option.optionId || '选择');
+}
+
+function permissionOptionClass(option) {
+  const key = (String(option && option.kind || '') + ' ' + String(option && option.optionId || '') + ' ' + String(option && option.name || '')).toLowerCase();
+  if (/reject|deny/.test(key)) return 'deny';
+  if (/always/.test(key) && /allow|approve|accept/.test(key)) return 'always';
+  if (/allow|approve|accept/.test(key)) return 'allow';
+  return 'cancel';
+}
+
+function pickPermissionOption(options, allow) {
+  const list = options || [];
+  const match = list.find((o) => allow ? /allow|approve|accept/i.test(o.kind) : /reject|deny/i.test(o.kind));
+  if (match) return match;
+  return allow ? list[0] : (list[1] || list[0]);
+}
+
+function renderPermissionCard(reqId, tool, options, titleOverride) {
+  if (!reqId) return;
+  const existing = state.permCards.get(reqId);
+  if (existing && existing.el.isConnected) return;
+  const opts = parseOptions(options);
+  const toolObj = permissionToolObject(tool);
+  const command = permissionCommand(tool);
+  const toolName = toText(toolObj.name || toolObj.kind || 'tool');
+  const rawArgs = permissionRawArgs(tool);
+  const card = mk('div', 'perm-card');
+  const top = mk('div', 'perm-top');
+  top.appendChild(mk('span', 'perm-dot'));
+  top.appendChild(mk('span', 'perm-kicker', '需要审批'));
+  top.appendChild(mk('span', 'perm-tool', toolName));
+  const fallbackTitle = command ? '是否允许执行此操作？' : '需要确认的操作';
+  const ownTitle = toText(toolObj.title);
+  const titleText = titleOverride || ((ownTitle && ownTitle !== command) ? ownTitle : fallbackTitle);
+  const title = mk('p', 'perm-title', titleText);
+  card.appendChild(top);
+  card.appendChild(title);
+  if (command) {
+    const detail = mk('div', 'perm-detail');
+    const pre = mk('pre', 'perm-cmd');
+    pre.textContent = command;
+    detail.appendChild(pre);
+    card.appendChild(detail);
+  }
+  if (rawArgs) {
+    const details = mk('details', 'perm-raw');
+    details.appendChild(mk('summary', null, '参数详情'));
+    const pre = mk('pre', null, pretty(rawArgs));
+    details.appendChild(pre);
+    card.appendChild(details);
+  }
+  const actions = mk('div', 'perm-actions');
+  const buttons = [];
+  for (const o of opts) {
+    const btn = mk('button', 'perm-btn ' + permissionOptionClass(o), permissionOptionLabel(o));
+    btn.type = 'button';
+    btn.title = o.optionId + (o.kind ? ' · ' + o.kind : '');
+    const optId = o.optionId;
+    btn.addEventListener('click', () => decidePermission(rec, optId, false));
+    actions.appendChild(btn);
+    buttons.push(btn);
+  }
+  const cancelBtn = mk('button', 'perm-btn cancel', '取消');
+  cancelBtn.type = 'button';
+  actions.appendChild(cancelBtn);
+  buttons.push(cancelBtn);
+  card.appendChild(actions);
+  const status = mk('div', 'perm-status');
+  status.hidden = true;
+  card.appendChild(status);
+  dom.messages.appendChild(card);
+
+  const rec = {
+    el: card,
+    reqId,
+    submitted: false,
+    statusEl: status,
+    buttons,
+    options: opts
+  };
+  cancelBtn.addEventListener('click', () => decidePermission(rec, '', true));
+  state.permCards.set(reqId, rec);
+  state.pendingPerms.set(reqId, rec);
+  scrollBottom(true);
+}
+
+function lockPermissionCard(rec) {
+  rec.submitted = true;
+  rec.buttons.forEach((b) => { b.disabled = true; });
+  rec.statusEl.hidden = false;
+  rec.statusEl.textContent = '正在提交…';
+}
+
+function markPermissionResolved(reqId, statusText, decision) {
+  const rec = state.permCards.get(reqId);
+  if (!rec) return;
+  state.pendingPerms.delete(reqId);
+  rec.buttons.forEach((b) => { b.disabled = true; });
+  rec.statusEl.hidden = false;
+  const map = { approved: '已允许', denied: '已拒绝', cancelled: '已取消', expired: '已过期' };
+  rec.statusEl.textContent = map[statusText] || (decision ? '已处理：' + decision : '已处理');
+  rec.el.dataset.locked = '1';
+}
+
+async function decidePermission(rec, optionId, cancelled) {
+  if (!rec || rec.submitted) return;
+  lockPermissionCard(rec);
+  buzz(22);
+  try {
+    const res = await api('/api/permissions/' + encodeURIComponent(rec.reqId) + '/decide', {
+      method: 'POST',
+      body: { optionId: optionId, cancelled: cancelled }
+    });
+    const statusText = res && res.status ? String(res.status) : (cancelled ? 'cancelled' : '');
+    const decision = res && res.decision !== undefined && res.decision !== null ? String(res.decision) : '';
+    markPermissionResolved(rec.reqId, statusText, decision);
+  } catch (e) {
+    rec.submitted = false;
+    rec.buttons.forEach((b) => { b.disabled = false; });
+    rec.statusEl.hidden = true;
+    toast('审批失败：' + e.message, 'error');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* session list / header                                               */
+/* ------------------------------------------------------------------ */
+
+function agentLabel(driverId) {
+  const id = String(driverId || '').toLowerCase();
+  if (id === 'codex') return 'CODEX';
+  if (id === 'qoder') return 'QODER';
+  if (id === 'agy') return 'AGY';
+  return id ? id.toUpperCase() : 'AGY';
+}
+
+function timeAgo(value) {
+  const t = Date.parse(value || '');
+  if (!isFinite(t)) return '';
+  const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (sec < 60) return '刚刚';
+  const min = Math.round(sec / 60);
+  if (min < 60) return min + ' 分钟前';
+  const hr = Math.round(min / 60);
+  if (hr < 24) return hr + ' 小时前';
+  return Math.round(hr / 24) + ' 天前';
+}
+
+function sessionMatches(session, query) {
+  if (!query) return true;
+  const hay = [
+    session.title || '',
+    session.driverId || '',
+    agentLabel(session.driverId),
+    session.cwd || '',
+    session.nativeSessionId || ''
+  ].join(' ').toLowerCase();
+  return hay.includes(query);
+}
+
+function sessionGroupLabel(session) {
+  const t = Date.parse(session.updatedAt || session.createdAt || '');
+  if (!isFinite(t)) return '更早';
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (t >= startOfToday) return '今天';
+  if (t >= startOfToday - 86400000) return '昨天';
+  if (t >= startOfToday - 6 * 86400000) return '近 7 天';
+  return '更早';
+}
+
+function renderSessions() {
+  if (!dom.sessionList) return;
+  dom.sessionList.innerHTML = '';
+  const query = String(state.sessionSearch || '').trim().toLowerCase();
+  const visible = state.sessions.filter((s) => sessionMatches(s, query));
+  if (!state.sessions.length) {
+    dom.sessionList.appendChild(mk('div', 'session-empty', '还没有会话'));
+    updateMenuBadge();
+    return;
+  }
+  if (!visible.length) {
+    dom.sessionList.appendChild(mk('div', 'session-empty', '没有匹配的会话'));
+    updateMenuBadge();
+    return;
+  }
+  let lastGroup = '';
+  for (const s of visible) {
+    const group = sessionGroupLabel(s);
+    if (group !== lastGroup) {
+      dom.sessionList.appendChild(mk('div', 'session-group-label', group));
+      lastGroup = group;
+    }
+    const active = s.id === state.sessionId;
+    const driverId = String(s.driverId || 'agy').toLowerCase();
+    const row = mk('div', 'session-row' + (active ? ' active' : ''));
+    row.dataset.driver = driverId === 'codex' || driverId === 'qoder' ? driverId : 'agy';
+    const item = mk('button', 'session-item' + (active ? ' active' : ''));
+    item.type = 'button';
+    item.dataset.sessionId = s.id;
+    const title = mk('span', 's-title', s.title || '未命名会话');
+    const meta = mk('span', 's-meta');
+    const agent = mk('span', 's-agent ' + String(s.driverId || '').toLowerCase(), agentLabel(s.driverId));
+    meta.appendChild(agent);
+    const ago = timeAgo(s.updatedAt || s.createdAt);
+    if (ago) meta.appendChild(mk('span', null, '· ' + ago));
+    if (s.status === 'running') meta.appendChild(mk('span', null, '· 运行中'));
+    if (s.status === 'waiting_permission') meta.appendChild(mk('span', null, '· 待审批'));
+    if (!active && getDraft(s.id)) meta.appendChild(mk('span', 'draft-tag', '[草稿]'));
+    item.appendChild(title);
+    item.appendChild(meta);
+    const pending = Number(s.pendingPermissionCount || 0) > 0 || s.status === 'waiting_permission';
+    if (pending) item.appendChild(mk('span', 's-pending'));
+    item.addEventListener('click', () => openSession(s.id));
+    const del = mk('button', 's-delete');
+    del.type = 'button';
+    del.setAttribute('aria-label', '删除会话');
+    del.title = '删除会话';
+    del.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13M10 11v6M14 11v6"/></svg>';
+    del.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      deleteSession(s);
+    });
+    row.appendChild(item);
+    row.appendChild(del);
+    dom.sessionList.appendChild(row);
+  }
+  updateMenuBadge();
+}
+
+async function deleteSession(sessionOrId) {
+  const id = typeof sessionOrId === 'string' ? sessionOrId : (sessionOrId && sessionOrId.id);
+  if (!id) return;
+  const live = state.sessions.find((s) => s.id === id) || (state.session && state.session.id === id ? state.session : null);
+  const title = (live && live.title) || '当前会话';
+  const ok = await confirmAction('删除会话', '确定删除「' + title + '」？历史记录与上传附件将被永久清理。', '删除');
+  if (!ok) return;
+  try {
+    const res = await api('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' });
+    state.sessions = state.sessions.filter((s) => s.id !== id);
+    if (state.sessionId === id) {
+      startNewChat();
+      clearDraft(id);
+    } else {
+      clearDraft(id);
+      renderSessions();
+    }
+    if (dom.welcome && !dom.welcome.hidden) renderWelcome();
+    toast(res && res.cancelled ? '会话已删除（进行中的回合已取消）' : '会话已删除');
+  } catch (e) {
+    toast('删除失败：' + e.message, 'error');
+  }
+}
+
+function updateMenuBadge() {
+  if (!dom.menuDot) return;
+  const any = state.sessions.some((s) => Number(s.pendingPermissionCount || 0) > 0 || s.status === 'waiting_permission');
+  dom.menuDot.hidden = !any;
+}
+
+function parseMaybeJSON(value) {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try { return JSON.parse(trimmed); } catch (e) { return null; }
+}
+
+function normalizeDriverConfig(driverId, data) {
+  return {
+    driverId: driverId,
+    configOptions: data && data.configOptions !== undefined ? data.configOptions : [],
+    models: data && data.models !== undefined ? data.models : null,
+    modes: data && data.modes !== undefined ? data.modes : null,
+    source: (data && data.source) || 'none',
+    at: Date.now()
+  };
+}
+
+function ensureDriverConfig(driverId, opts) {
+  const key = String(driverId || '').toLowerCase();
+  if (!key) return Promise.resolve(null);
+  const o = opts || {};
+  if (!o.probe && !o.force && state.driverConfigs[key]) return Promise.resolve(state.driverConfigs[key]);
+  if (state.driverConfigLoading[key]) {
+    const inflight = state.driverConfigLoading[key];
+    if (!o.probe) return inflight;
+    return inflight.then(() => ensureDriverConfig(key, { probe: true, force: true, silent: o.silent })).catch(() => null);
+  }
+  const qs = o.probe ? '?probe=1' : '';
+  const task = api('/api/drivers/' + encodeURIComponent(key) + '/config-options' + qs)
+    .then((data) => {
+      const cfg = normalizeDriverConfig(key, data);
+      state.driverConfigs[key] = cfg;
+      return cfg;
+    })
+    .catch((e) => {
+      if (!o.silent) toast('读取 ' + agentLabel(key) + ' 配置失败：' + e.message, 'error');
+      return state.driverConfigs[key] || null;
+    })
+    .finally(() => { delete state.driverConfigLoading[key]; });
+  state.driverConfigLoading[key] = task;
+  return task;
+}
+
+function groupKindForId(id) {
+  const low = String(id || '').toLowerCase();
+  if (/thought|reason/.test(low)) return 'thought_level';
+  if (/model/.test(low)) return 'model';
+  if (/mode/.test(low)) return 'mode';
+  return '';
+}
+
+function modelsChoices(raw) {
+  const m = parseMaybeJSON(raw);
+  let list = [];
+  if (Array.isArray(m)) list = m;
+  else if (m && typeof m === 'object') list = m.availableModels || m.models || [];
+  if (!Array.isArray(list)) return [];
+  return list.map((x) => {
+    if (typeof x === 'string') return { value: x, name: x, desc: '' };
+    if (!x || typeof x !== 'object') return null;
+    const v = x.modelId || x.id || x.value;
+    if (!v) return null;
+    return { value: String(v), name: String(x.name || x.displayName || v), desc: String(x.description || x.desc || '') };
+  }).filter(Boolean);
+}
+
+function currentModelFrom(raw) {
+  const m = parseMaybeJSON(raw);
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return '';
+  return String(m.currentModelId || m.currentModel || m.current || '');
+}
+
+function modesChoices(raw) {
+  const m = parseMaybeJSON(raw);
+  let list = [];
+  if (Array.isArray(m)) list = m;
+  else if (m && typeof m === 'object') list = m.availableModes || m.modes || [];
+  if (!Array.isArray(list)) return [];
+  return list.map((x) => {
+    if (typeof x === 'string') return { value: x, name: x, desc: '' };
+    if (!x || typeof x !== 'object') return null;
+    const v = x.id || x.modeId || x.value;
+    if (!v) return null;
+    return { value: String(v), name: String(x.name || x.displayName || v), desc: String(x.description || x.desc || '') };
+  }).filter(Boolean);
+}
+
+function currentModeFrom(raw) {
+  const m = parseMaybeJSON(raw);
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return '';
+  return String(m.currentModeId || m.currentMode || m.current || '');
+}
+
+function groupsFromOptions(rawOptions, modelsRaw, modesRaw, prefs) {
+  const raw = parseMaybeJSON(rawOptions);
+  const list = Array.isArray(raw) ? raw : [];
+  const groups = list.map((o) => {
+    if (!o || typeof o !== 'object') return null;
+    const id = String(o.id || o.configId || o.configID || '');
+    if (!id) return null;
+    let choices = Array.isArray(o.options) ? o.options : (Array.isArray(o.choices) ? o.choices : []);
+    choices = choices.map((c) => {
+      if (typeof c === 'string') return { value: c, name: c, desc: '' };
+      if (!c || typeof c !== 'object') return null;
+      const value = c.value !== undefined ? c.value : (c.id !== undefined ? c.id : c.optionId);
+      if (value === undefined || value === null) return null;
+      return { value: String(value), name: String(c.name || c.label || c.title || value), desc: String(c.description || c.desc || '') };
+    }).filter(Boolean);
+    const kind = groupKindForId(id);
+    if (!choices.length) {
+      if (kind === 'model') choices = modelsChoices(modelsRaw);
+      else if (kind === 'mode') choices = modesChoices(modesRaw);
+    }
+    let current = String(o.currentValue !== undefined ? o.currentValue : (o.current !== undefined ? o.current : ''));
+    if (!current && kind === 'model') current = currentModelFrom(modelsRaw);
+    if (!current && kind === 'mode') current = currentModeFrom(modesRaw);
+    if (prefs && kind && prefs[kind]) current = String(prefs[kind]);
+    return {
+      id,
+      name: String(o.name || o.label || id),
+      category: String(o.category || id),
+      kind,
+      current,
+      choices
+    };
+  }).filter(Boolean);
+
+  const modelChoices = modelsChoices(modelsRaw);
+  if (modelChoices.length) {
+    let mg = groups.find((g) => groupKindForId(g.id) === 'model');
+    if (!mg) {
+      mg = { id: 'model', name: 'Model', category: 'model', kind: 'model', current: '', choices: [] };
+      groups.unshift(mg);
+    }
+    if (!mg.choices.length) mg.choices = modelChoices;
+    if (!mg.current) mg.current = (prefs && prefs.model) || currentModelFrom(modelsRaw);
+  }
+  const modeList = modesChoices(modesRaw);
+  if (modeList.length) {
+    let mg = groups.find((g) => groupKindForId(g.id) === 'mode');
+    if (!mg) {
+      mg = { id: 'mode', name: 'Mode', category: 'mode', kind: 'mode', current: '', choices: [] };
+      groups.push(mg);
+    }
+    if (!mg.choices.length) mg.choices = modeList;
+    if (!mg.current) mg.current = (prefs && prefs.mode) || currentModeFrom(modesRaw);
+  }
+  return groups;
+}
+
+function ensureYoloModeChoice(groups) {
+  const mg = groupFor('mode', groups);
+  if (!mg) return groups;
+  if (!Array.isArray(mg.choices)) mg.choices = [];
+  const hasYolo = mg.choices.some((c) => String(c.value).toLowerCase() === 'yolo');
+  if (!hasYolo) mg.choices.push({ value: 'yolo', name: 'YOLO', desc: '全自动免审批：自动放行所有工具与命令请求' });
+  return groups;
+}
+
+function configGroups() {
+  if (!state.session) return presetGroups();
+  let groups = groupsFromOptions(state.session.configOptions, state.session.models, state.session.modes, null);
+  if (!groups.length) {
+    const cache = state.driverConfigs[String(state.session.driverId || '').toLowerCase()];
+    if (cache) groups = groupsFromOptions(cache.configOptions, cache.models, cache.modes, null);
+  }
+  if (!groups.length) return presetGroups(state.session.driverId);
+  // AGY sessions can always switch into the gateway-side YOLO mode, even when
+  // their historical configOptions predate it. Qoder exposes native yolo and
+  // Codex has no AGY-style virtual mode.
+  if (String(state.session.driverId || '').toLowerCase() === 'agy') ensureYoloModeChoice(groups);
+  return groups;
+}
+
+function presetGroups(driverId) {
+  const driver = String(driverId || state.newDriver || '').toLowerCase();
+  const usePrefs = driver === String(state.newDriver || '').toLowerCase();
+  const cache = state.driverConfigs[driver];
+  if (cache) {
+    const dynamic = groupsFromOptions(cache.configOptions, cache.models, cache.modes, usePrefs ? state.newPrefs : null);
+    if (dynamic.length) return driver === 'agy' ? ensureYoloModeChoice(dynamic) : dynamic;
+  }
+  if (driver === 'qoder') {
+    // Qoder's first probe can take a moment; show its real native modes
+    // without inventing a thought_level group.
+    return [
+      { id: 'model', name: 'Model', category: 'model', kind: 'model', current: usePrefs ? (state.newPrefs.model || '') : '', choices: [] },
+      { id: 'mode', name: 'Mode', category: 'mode', kind: 'mode', current: usePrefs ? (state.newPrefs.mode || '') : '', choices: modeChoices('qoder') }
+    ];
+  }
+  return [
+    { id: 'model', name: 'Model', category: 'model', kind: 'model', current: usePrefs ? (state.newPrefs.model || '') : '', choices: [] },
+    { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', kind: 'thought_level', current: usePrefs ? (state.newPrefs.thought_level || '') : '', choices: thoughtChoices() },
+    { id: 'mode', name: 'Mode', category: 'mode', kind: 'mode', current: usePrefs ? (state.newPrefs.mode || '') : '', choices: modeChoices(driver) }
+  ];
+}
+
+function thoughtChoices() {
+  return THOUGHT.map((t) => ({ value: t.value, name: t.name, desc: t.desc }));
+}
+
+function modeChoices(driverId) {
+  const id = String(driverId || '').toLowerCase();
+  const list = id === 'codex' ? CODEX_MODES : (id === 'qoder' ? QODER_MODES : AGY_MODES);
+  return list.map((m) => ({ value: m.value, name: m.name, desc: m.desc }));
+}
+
+function groupFor(kind, groups) {
+  const list = groups || configGroups();
+  return list.find((g) => g.id === kind) ||
+    list.find((g) => g.kind === kind) ||
+    list.find((g) => groupKindForId(g.id) === kind) || null;
+}
+
+function choiceFor(group) {
+  if (!group) return null;
+  const cur = String(group.current || '').toLowerCase();
+  return group.choices.find((c) => String(c.value).toLowerCase() === cur) || null;
+}
+
+function thoughtLabel(value) {
+  const v = String(value || '').toLowerCase();
+  const hit = THOUGHT.find((t) => t.value === v);
+  return hit ? hit.label : (value || '默认');
+}
+
+function modeLabel(value) {
+  const v = String(value || '').toLowerCase();
+  const meta = MODE_META[v];
+  if (meta) return meta.label;
+  const hit = AGY_MODES.concat(QODER_MODES, CODEX_MODES).find((m) => m.value.toLowerCase() === v);
+  return hit ? hit.name : (value || '默认');
+}
+
+function modelLabel(session) {
+  if (!session) return String(state.newDriver).toLowerCase() === 'codex' ? '模型' : '默认模型';
+  const g = groupFor('model', configGroups());
+  const c = choiceFor(g);
+  if (c && c.name) return c.name;
+  if (g && g.current) return g.current;
+  const models = parseMaybeJSON(session.models);
+  if (models && models.currentModelId) return String(models.currentModelId);
+  return '模型';
+}
+
+function applyAgentTint(driverId) {
+  const d = String(driverId || '').toLowerCase();
+  const target = d === 'codex' || d === 'qoder' ? d : 'agy';
+  if (dom.main) dom.main.dataset.driver = target;
+  else {
+    const main = document.querySelector('.main');
+    if (main) main.dataset.driver = target;
+  }
+}
+
+function renderHeader() {
+  if (!dom.sessionTitle) return;
+  const s = state.session;
+  applyAgentTint(s ? s.driverId : state.newDriver);
+  dom.sessionTitle.textContent = s ? (s.title || '未命名会话') : 'Grock';
+  if (s) {
+    dom.agentBadge.hidden = false;
+    dom.agentBadge.textContent = agentLabel(s.driverId);
+    const d = String(s.driverId || '').toLowerCase();
+    dom.agentBadge.classList.toggle('codex', d === 'codex');
+    dom.agentBadge.classList.toggle('qoder', d === 'qoder');
+    const groups = configGroups();
+    const tg = groupFor('thought_level', groups);
+    const tc = choiceFor(tg);
+    const thought = tc ? (THOUGHT.find((t) => t.value === String(tc.value).toLowerCase()) || {}).label || tc.name : '';
+    dom.modelSummary.textContent = modelLabel(s) + (thought ? ' · ' + thought : '');
+  } else {
+    dom.agentBadge.hidden = true;
+    const base = state.newCwd ? state.newCwd.split('/').filter(Boolean).pop() : '';
+    dom.modelSummary.textContent = agentLabel(state.newDriver) + (base ? ' · ' + base : ' · 待创建');
+  }
+  setConn(state.wsState || 'offline');
+}
+
+function renderChips() {
+  if (!dom.modelChipValue) return;
+  const groups = configGroups();
+  const mg = groupFor('model', groups);
+  const mc = choiceFor(mg);
+  dom.modelChipValue.textContent = mc && mc.name ? mc.name : (mg && mg.current ? mg.current : (state.session ? '模型' : (String(state.newDriver).toLowerCase() === 'codex' ? '模型' : '默认模型')));
+
+  const tg = groupFor('thought_level', groups);
+  const tc = choiceFor(tg);
+  dom.thoughtChipValue.textContent = '思考: ' + (tc ? thoughtLabel(tc.value) : '默认');
+  if (dom.thoughtChip) dom.thoughtChip.hidden = !tg || !Array.isArray(tg.choices) || !tg.choices.length;
+
+  const g = groupFor('mode', groups);
+  const c = choiceFor(g);
+  dom.modeChipValue.textContent = '模式: ' + (c ? modeLabel(c.value) : '默认');
+  if (dom.modeChip) dom.modeChip.classList.toggle('yolo', !!c && String(c.value).toLowerCase() === 'yolo');
+  if (dom.chips) dom.chips.scrollLeft = 0;
+}
+
+function applySession(sess) {
+  if (!sess || !sess.id) return;
+  if (state.sessionId && sess.id !== state.sessionId) return;
+  const prev = state.session || {};
+  const merged = Object.assign({}, prev, sess);
+  if (!sess.availableCommands && prev.availableCommands) merged.availableCommands = prev.availableCommands;
+  state.session = merged;
+  const driverKey = String(merged.driverId || '').toLowerCase();
+  if (driverKey && (merged.configOptions !== undefined || merged.models !== undefined || merged.modes !== undefined)) {
+    const prevCfg = state.driverConfigs[driverKey] || {};
+    state.driverConfigs[driverKey] = {
+      driverId: driverKey,
+      configOptions: merged.configOptions !== undefined ? merged.configOptions : prevCfg.configOptions,
+      models: merged.models !== undefined ? merged.models : prevCfg.models,
+      modes: merged.modes !== undefined ? merged.modes : prevCfg.modes,
+      source: prevCfg.source || 'cache',
+      at: Date.now()
+    };
+  }
+  renderHeader();
+  renderChips();
+  applyStatus(state.session.status || 'idle');
+}
+
+function applyStatus(status) {
+  const value = status || 'idle';
+  if (state.session) state.session.status = value;
+  state.busy = value === 'running' || value === 'waiting_permission' || value === 'cancelling';
+  if (dom.stopBtn) dom.stopBtn.hidden = !state.busy;
+  if (dom.sendBtn) dom.sendBtn.hidden = state.busy;
+  updateSendEnabled();
+  const live = state.sessions.find((s) => s.id === state.sessionId);
+  if (live) live.status = value;
+  renderSessions();
+}
+
+function setConn(kind) {
+  state.wsState = kind || 'offline';
+  if (dom.connDot) {
+    dom.connDot.dataset.state = state.wsState;
+    dom.connDot.title = state.wsState === 'online' ? '已连接' : state.wsState === 'connecting' ? '连接中' : '离线';
+  }
+}
+
+function titleFromList(id) {
+  const s = state.sessions.find((x) => x.id === id);
+  return s ? s.title : '';
+}
+
+function updateHash(id) {
+  try {
+    history.replaceState(null, '', location.pathname + location.search + '#session=' + encodeURIComponent(id));
+  } catch (e) {
+    try { location.hash = 'session=' + encodeURIComponent(id); } catch (e2) { /* ignore */ }
+  }
+}
+
+function clearHash() {
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+}
+
+function parseHashSession() {
+  const m = /(?:^|[#&])session=([^&]+)/.exec(location.hash || '');
+  if (!m) return '';
+  try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+}
+
+async function loadSessions() {
+  try {
+    const data = await api('/api/sessions');
+    state.sessions = Array.isArray(data && data.sessions) ? data.sessions : [];
+    renderSessions();
+    if (dom.welcome && !dom.welcome.hidden) renderWelcome();
+    return true;
+  } catch (e) {
+    if (e.status !== 401) toast('读取会话失败：' + e.message, 'error');
+    return false;
+  }
+}
+
+function refreshSessionsSoon() {
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(() => { loadSessions().catch(() => {}); }, 260);
+}
+
+function parseEventPayload(ev) {
+  let payload = ev && ev.payload;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); } catch (e) { payload = {}; }
+  }
+  return payload && typeof payload === 'object' ? payload : {};
+}
+
+function renderHistoryEvents(events, prepend) {
+  const host = dom.messages;
+  const temp = document.createElement('div');
+  dom.messages = temp;
+  state.historicalRender = true;
+  state.suppressScroll = true;
+  state.historyPrepend = !!prepend;
+  state.historyPrependKeys = prepend ? new Set(state.toolCards.keys()) : null;
+  const skip = new Set(['permission_request', 'permission_resolved', 'session_status', 'session_info', 'available_commands', 'native_session_bound']);
+  try {
+    for (const ev of events) {
+      if (!ev) continue;
+      const kind = String(ev.kind || '');
+      if (skip.has(kind)) continue;
+      renderEventKind(kind, parseEventPayload(ev), Number(ev.seq || 0));
+    }
+  } finally {
+    state.suppressScroll = false;
+    state.historicalRender = false;
+    state.historyPrepend = false;
+    state.historyPrependKeys = null;
+    dom.messages = host;
+  }
+  const frag = document.createDocumentFragment();
+  while (temp.firstChild) frag.appendChild(temp.firstChild);
+  return frag;
+}
+
+function clearHistoryMoreButton() {
+  const btn = document.getElementById('historyMoreBtn');
+  if (btn) btn.remove();
+}
+
+function updateHistoryMoreButton() {
+  if (!state.historyHasMore || !state.sessionId) {
+    clearHistoryMoreButton();
+    return;
+  }
+  let btn = document.getElementById('historyMoreBtn');
+  if (!btn) {
+    btn = mk('button', 'history-more', '加载更早消息');
+    btn.type = 'button';
+    btn.id = 'historyMoreBtn';
+    btn.addEventListener('click', () => { loadOlderMessages(); });
+  }
+  dom.messages.insertBefore(btn, dom.messages.firstChild);
+}
+
+async function loadSessionTail(id) {
+  const data = await api('/api/sessions/' + encodeURIComponent(id) + '/events?tail=1&limit=200');
+  if (state.sessionId !== id) return;
+  const events = Array.isArray(data && data.events) ? data.events : [];
+  const firstSeq = events.length ? Number(events[0].seq || 0) : 0;
+  const lastEventSeq = events.length ? Number(events[events.length - 1].seq || 0) : 0;
+  state.historySessionId = id;
+  state.historyOldestSeq = Number(data && data.oldestSeq || 0) || firstSeq;
+  state.historyHasMore = !!(data && data.hasMore);
+  state.lastSeq = lastEventSeq;
+  const frag = renderHistoryEvents(events);
+  dom.messages.innerHTML = '';
+  dom.messages.appendChild(frag);
+  updateHistoryMoreButton();
+  jumpToBottom(true);
+}
+
+async function loadOlderMessages() {
+  if (state.historyLoading || !state.sessionId || !state.historyHasMore) return;
+  const id = state.sessionId;
+  const before = state.historyOldestSeq;
+  if (!before) return;
+  state.historyLoading = true;
+  const oldBtn = document.getElementById('historyMoreBtn');
+  if (oldBtn) { oldBtn.disabled = true; oldBtn.textContent = '加载中…'; }
+  try {
+    const data = await api('/api/sessions/' + encodeURIComponent(id) + '/events?beforeSeq=' + encodeURIComponent(String(before)) + '&limit=200');
+    if (state.sessionId !== id) return;
+    const host = dom.messages;
+    const prevHeight = host.scrollHeight;
+    const prevTop = host.scrollTop;
+    const events = Array.isArray(data && data.events) ? data.events : [];
+    const firstSeq = events.length ? Number(events[0].seq || 0) : 0;
+    state.historyOldestSeq = Number(data && data.oldestSeq || 0) || firstSeq;
+    state.historyHasMore = !!(data && data.hasMore);
+    const frag = renderHistoryEvents(events, true);
+    clearHistoryMoreButton();
+    host.insertBefore(frag, host.firstChild);
+    updateHistoryMoreButton();
+    const delta = host.scrollHeight - prevHeight;
+    host.scrollTop = prevTop + Math.max(0, delta);
+  } catch (e) {
+    if (oldBtn && oldBtn.isConnected) {
+      oldBtn.disabled = false;
+      oldBtn.textContent = '加载更早消息';
+    }
+    toast('加载更早消息失败：' + e.message, 'error');
+  } finally {
+    state.historyLoading = false;
+  }
+}
+
+async function openSession(id) {
+  if (!id) return;
+  const changed = state.sessionId !== id;
+  closeDrawer();
+
+  if (!changed && state.ws && state.ws.readyState <= OPEN) return;
+
+  if (changed) {
+    saveCurrentDraft();
+    closeWS();
+    state.sessionId = id;
+    state.session = null;
+    state.lastSeq = 0;
+    state.busy = false;
+    state.streamBubbles = { text: null, thought: null };
+    state.toolCards.clear();
+    state.permCards.clear();
+    state.pendingPerms.clear();
+    clearTimeout(state.hydrateTimer);
+    state.hydrateTimer = null;
+    state.hydrateUntil = 0;
+    state.authoritativeStatus = '';
+    state.queuedPerms = [];
+    state.attachments = [];
+    state.pendingPrompt = null;
+    state.contextUsage = null;
+    state.historySessionId = '';
+    state.historyOldestSeq = 0;
+    state.historyHasMore = false;
+    state.historyLoading = false;
+    state.filesDir = '';
+    state.gitDir = '';
+    state.gitData = null;
+    renderContextUsage();
+    renderAttachments();
+    dom.messages.innerHTML = '';
+    setWelcome(false);
+    restoreDraft(id);
+    dom.sessionTitle.textContent = titleFromList(id) || '加载中…';
+    dom.agentBadge.hidden = true;
+    dom.modelSummary.textContent = '加载中…';
+    dom.stopBtn.hidden = true;
+    dom.sendBtn.hidden = false;
+    updateSendEnabled();
+    renderSessions();
+    updateHash(id);
+  }
+
+  let tailPromise = Promise.resolve();
+  if (changed) {
+    tailPromise = loadSessionTail(id).catch((e) => {
+      if (e && e.status === 401) return;
+      toast('加载历史消息失败：' + e.message, 'error');
+    });
+  }
+
+  try {
+    const sess = await api('/api/sessions/' + encodeURIComponent(id));
+    if (state.sessionId !== id) return;
+    applySession(sess);
+  } catch (e) {
+    if (e && e.status === 401) return;
+    toast('加载会话失败：' + e.message, 'error');
+    return;
+  }
+  if (changed) await tailPromise;
+  if (state.sessionId !== id) return;
+  setWelcome(false);
+  connectWS();
+  refreshSessionsSoon();
+}
+
+async function loadHealth() {
+  try {
+    const health = await api('/api/health');
+    state.health = health;
+    const version = (health && health.version) || '2.1.0';
+    if (dom.versionLine) dom.versionLine.textContent = 'Obsidian Studio · v' + version;
+    if (dom.drawerNote) dom.drawerNote.textContent = 'Grock · v' + version + ' · ' + ((health.drivers || []).length || 0) + ' agents';
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* WebSocket                                                           */
+/* ------------------------------------------------------------------ */
+
+function wsURL() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const qs = new URLSearchParams();
+  qs.set('sessionId', state.sessionId);
+  qs.set('lastSeq', String(state.lastSeq || 0));
+  if (state.token) qs.set('token', state.token);
+  return proto + '://' + location.host + '/ws?' + qs.toString();
+}
+
+function connectWS() {
+  if (!state.sessionId) return;
+  if (state.ws && (state.ws.readyState === 0 || state.ws.readyState === OPEN)) return;
+  clearTimeout(state.reconnectTimer);
+
+  let ws;
+  try { ws = new WebSocket(wsURL()); } catch (e) { setConn('offline'); scheduleReconnect(); return; }
+  state.ws = ws;
+  setConn('connecting');
+
+  ws.onopen = () => {
+    if (state.ws !== ws) return;
+    state.lastFrameAt = Date.now();
+    state.reconnectAttempt = 0;
+    setConn('online');
+    hideBanner();
+    startPing();
+    refreshSessionsSoon();
+  };
+  ws.onmessage = (ev) => {
+    if (state.ws !== ws) return;
+    state.lastFrameAt = Date.now();
+    let frame;
+    try { frame = JSON.parse(ev.data); } catch (e) { return; }
+    handleFrame(frame);
+  };
+  ws.onerror = () => { try { ws.close(); } catch (e) { /* ignore */ } };
+  ws.onclose = () => {
+    if (state.ws !== ws) return;
+    state.ws = null;
+    stopPing();
+    onSocketDrop();
+  };
+}
+
+function closeWS() {
+  if (state.ws) {
+    const ws = state.ws;
+    state.ws = null;
+    try { ws.close(); } catch (e) { /* ignore */ }
+  }
+  stopPing();
+  setConn('offline');
+}
+
+function scheduleReconnect() {
+  if (!state.sessionId || document.visibilityState !== 'visible') return;
+  clearTimeout(state.reconnectTimer);
+  const delay = Math.min(8000, 700 * Math.pow(1.7, state.reconnectAttempt++));
+  state.reconnectTimer = setTimeout(() => {
+    if (!state.ws || state.ws.readyState > OPEN) connectWS();
+  }, delay);
+}
+
+function onSocketDrop() {
+  setConn('offline');
+  scheduleReconnect();
+}
+
+function checkConnectionNow() {
+  if (!state.sessionId) return;
+  if (state.ws && state.ws.readyState === OPEN) {
+    if (Date.now() - state.lastFrameAt > 45000) {
+      try { state.ws.close(); } catch (e) { /* ignore */ }
+      state.ws = null;
+    } else {
+      return;
+    }
+  }
+  connectWS();
+}
+
+function startPing() {
+  stopPing();
+  state.pingTimer = setInterval(() => {
+    if (state.ws && state.ws.readyState === OPEN) {
+      try { state.ws.send(JSON.stringify({ type: 'ping' })); } catch (e) { /* ignore */ }
+    }
+  }, 20000);
+}
+
+function stopPing() {
+  clearInterval(state.pingTimer);
+  state.pingTimer = null;
+}
+
+function sendWS(obj) {
+  const ws = state.ws;
+  if (!ws || ws.readyState !== OPEN) return false;
+  try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+}
+
+function handleFrame(frame) {
+  if (!frame || !frame.type) return;
+  switch (frame.type) {
+    case 'session_state': onSessionState(frame); break;
+    case 'delta': onDelta(frame); break;
+    case 'seq_sync': onSeqSync(frame); break;
+    case 'event': onEventFrame(frame); break;
+    case 'permission_request': onPermissionRequest(frame); break;
+    case 'turn_done': onTurnDone(frame); break;
+    case 'pong': break;
+    case 'error': {
+      const pending = state.pendingPrompt;
+      if (pending && frame.requestId && frame.requestId === pending.requestId) {
+        state.pendingPrompt = null;
+        applyStatus(state.authoritativeStatus || 'idle');
+        restorePendingPrompt(pending);
+      }
+      toast(frame.error || '发生错误', 'error');
+      for (const rec of state.permCards.values()) {
+        if (rec.submitted) {
+          rec.submitted = false;
+          rec.buttons.forEach((b) => { b.disabled = false; });
+          rec.statusEl.hidden = true;
+        }
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
+function queuePendingPermissions(list) {
+  clearTimeout(state.hydrateTimer);
+  state.hydrateTimer = null;
+  state.queuedPerms = Array.isArray(list) ? list.slice() : [];
+  if (!state.queuedPerms.length) return;
+  state.hydrateTimer = setTimeout(() => {
+    state.hydrateTimer = null;
+    flushQueuedPerms();
+  }, 2500);
+}
+
+function flushQueuedPerms() {
+  if (!state.queuedPerms.length) return;
+  const list = state.queuedPerms;
+  state.queuedPerms = [];
+  state.hydrateUntil = 0;
+  clearTimeout(state.hydrateTimer);
+  state.hydrateTimer = null;
+  for (const p of list) renderPermissionCard(p.reqId, p.tool, p.options, p.title);
+  refreshSessionsSoon();
+}
+
+function maybeFlushQueuedPerms() {
+  if (!state.queuedPerms.length) return;
+  if (state.hydrateUntil > 0 && state.lastSeq >= state.hydrateUntil) flushQueuedPerms();
+}
+
+function maybeFinishHydration() {
+  if (!(state.hydrateUntil > 0) || state.lastSeq < state.hydrateUntil) return;
+  state.hydrateUntil = 0;
+  finalizeStreams();
+  // Replay is caught up: the server snapshot wins over stale historical
+  // session_status events (e.g. a crashed turn that never emitted idle).
+  applyStatus(state.authoritativeStatus || (state.session && state.session.status) || 'idle');
+  maybeFlushQueuedPerms();
+}
+
+function onSessionState(frame) {
+  const payload = frame.payload || {};
+  if (payload.session) {
+    state.authoritativeStatus = payload.session.status || 'idle';
+    applySession(payload.session);
+    if (state.session && state.session.id === state.sessionId) setWelcome(false);
+  }
+  applyStatus(state.authoritativeStatus || (state.session && state.session.status) || 'idle');
+
+  const pending = Array.isArray(payload.pendingPermissions) ? payload.pendingPermissions : [];
+  const serverLast = Number(payload.lastSeq || 0);
+  if (serverLast > 0 && serverLast < state.lastSeq) state.lastSeq = serverLast;
+
+  if (state.lastSeq >= serverLast) {
+    state.hydrateUntil = 0;
+    state.queuedPerms = [];
+    clearTimeout(state.hydrateTimer);
+    state.hydrateTimer = null;
+    for (const p of pending) renderPermissionCard(p.reqId, p.tool, p.options, p.title);
+    applyStatus(state.authoritativeStatus || (state.session && state.session.status) || 'idle');
+  } else {
+    state.hydrateUntil = serverLast;
+    queuePendingPermissions(pending);
+  }
+}
+
+function onDelta(frame) {
+  if (frame.kind === 'text_delta') {
+    // Body text has started: the thought stream is over. Remove the
+    // blinking dots immediately instead of waiting for turn_done.
+    if (state.streamBubbles.thought) finalizeStream('thought');
+    appendDelta('text', frame.payload && frame.payload.text);
+  } else if (frame.kind === 'thought_delta') {
+    appendDelta('thought', frame.payload && frame.payload.text);
+  }
+}
+
+function onSeqSync(frame) {
+  const seq = Number(frame.seq || 0);
+  if (seq > state.lastSeq) state.lastSeq = seq;
+  // Deltas were already rendered; seq_sync only advances the cursor.
+  const key = frame.kind === 'thought_delta' ? 'thought' : 'text';
+  const rec = state.streamBubbles[key];
+  if (rec) rec.synced = true;
+  maybeFinishHydration();
+}
+
+function onEventFrame(frame) {
+  const seq = Number(frame.seq || 0);
+  const kind = frame.kind || '';
+  // Any non-delta activity (tool call, plan, permission, error, user msg,
+  // status…) means the current thought/text stream is finished. Never let a
+  // thought animation survive into the next phase.
+  if (kind !== 'thought' && kind !== 'text') finalizeStreams();
+  if (seq && seq <= state.lastSeq) return;
+  renderEventKind(kind, frame.payload || {}, seq);
+  if (seq) state.lastSeq = seq;
+  maybeFinishHydration();
+  maybeFlushQueuedPerms();
+}
+
+function onPermissionRequest(frame) {
+  finalizeStreams();
+  const payload = frame.payload || {};
+  renderPermissionCard(payload.reqId, payload.toolCall, payload.options, payload.title);
+  const seq = Number(frame.seq || 0);
+  const replaying = state.hydrateUntil > 0 && seq > 0 && seq <= state.hydrateUntil;
+  if (!replaying) {
+    if (state.session) state.session.status = 'waiting_permission';
+    state.authoritativeStatus = 'waiting_permission';
+    applyStatus('waiting_permission');
+  }
+  refreshSessionsSoon();
+  if (seq > state.lastSeq) state.lastSeq = seq;
+  maybeFinishHydration();
+  maybeFlushQueuedPerms();
+}
+
+function onTurnDone(frame) {
+  finalizeStreams();
+  const seq = Number(frame.seq || 0);
+  if (seq && seq <= state.lastSeq) return;
+  const payload = frame.payload || {};
+  if (!state.usageSinceTurn && payload.usage) renderUsage(payload.usage);
+  state.usageSinceTurn = false;
+  const replaying = state.hydrateUntil > 0 && seq > 0 && seq <= state.hydrateUntil;
+  if (seq > state.lastSeq) state.lastSeq = seq;
+  if (!replaying) {
+    if (state.session) state.session.status = 'idle';
+    state.authoritativeStatus = 'idle';
+    applyStatus('idle');
+    state.pendingPrompt = null;
+  }
+  maybeFinishHydration();
+  maybeFlushQueuedPerms();
+  refreshSessionsSoon();
+}
+
+function renderEventKind(kind, payload, seq) {
+  switch (kind) {
+    case 'user_msg': renderUserMessage(payload); break;
+    case 'text': addTextMessage('assistant', payload.text || payload.content || ''); break;
+    case 'thought': addThought(payload.text || payload.content || ''); break;
+    case 'tool_call': upsertTool(payload); break;
+    case 'tool_update': upsertTool(payload); break;
+    case 'plan': renderPlan(payload); break;
+    case 'permission_request':
+      renderPermissionCard(payload.reqId, payload.toolCall, payload.options, payload.title);
+      break;
+    case 'permission_resolved':
+      markPermissionResolved(payload.reqId, payload.status, payload.decision);
+      break;
+    case 'usage':
+      if (renderUsage(payload) > 0) state.usageSinceTurn = true;
+      break;
+    case 'turn_done':
+      if (payload && payload.usage && !state.usageSinceTurn) renderUsage(payload.usage);
+      state.usageSinceTurn = false;
+      break;
+    case 'error': addError(payload.message || payload.error || '发生错误'); break;
+    case 'session_info':
+      if (payload.title) {
+        if (state.session) state.session.title = payload.title;
+        renderHeader();
+        refreshSessionsSoon();
+      }
+      break;
+    case 'available_commands':
+      if (state.session && Array.isArray(payload.commands)) {
+        state.session.availableCommands = payload.commands;
+      }
+      break;
+    case 'session_status': {
+      // While replaying historical events, a persisted `running` status must
+      // not clobber the server's authoritative current status.
+      const replaying = state.historicalRender || (state.hydrateUntil > 0 && Number(seq || 0) > 0 && Number(seq) <= state.hydrateUntil);
+      if (payload.status && !replaying) applyStatus(payload.status);
+      if (payload.title && state.session) {
+        state.session.title = payload.title;
+        renderHeader();
+        refreshSessionsSoon();
+      }
+      break;
+    }
+    case 'native_session_bound': break;
+    default: break;
+  }
+}
+
+function isImageAttachment(a) {
+  if (!a) return false;
+  const mime = String(a.mimeType || '');
+  if (/^image\//i.test(mime)) return true;
+  return IMAGE_EXT_RE.test(String(a.path || a.name || ''));
+}
+
+function renderUserMessage(payload) {
+  const { bubble } = messageRow('user');
+  bubble.innerHTML = renderMarkdown(payload.text || '');
+  decorateRendered(bubble);
+  const list = Array.isArray(payload.attachments) ? payload.attachments : [];
+  if (list.length) {
+    const wrap = mk('div', 'msg-attachments');
+    list.forEach((a) => {
+      const path = String(a.path || '');
+      const name = String(a.name || (path ? baseName(path) : '') || '附件');
+      if (path && isImageAttachment(a)) {
+        const card = mk('button', 'msg-image-card');
+        card.type = 'button';
+        card.dataset.lightboxPath = path;
+        card.dataset.fileName = name;
+        const img = mk('img');
+        img.loading = 'lazy';
+        img.alt = name;
+        img.src = fileRawURL(path);
+        img.addEventListener('error', () => { card.remove(); }, { once: true });
+        card.appendChild(img);
+        card.appendChild(mk('span', 'msg-image-name', name));
+        wrap.appendChild(card);
+        return;
+      }
+      const chip = mk('button', 'msg-attachment');
+      chip.type = 'button';
+      chip.appendChild(mk('span', null, '📎'));
+      chip.appendChild(mk('span', null, name));
+      if (path) {
+        chip.dataset.filePath = path;
+        chip.dataset.fileName = name;
+      }
+      wrap.appendChild(chip);
+    });
+    bubble.appendChild(wrap);
+  }
+  scrollBottom(true);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* sheets                                                              */
+/* ------------------------------------------------------------------ */
+
+function openSheet(title, kind) {
+  state.sheetKind = kind || '';
+  dom.sheetTitle.textContent = title || '';
+  dom.sheetBody.innerHTML = '';
+  dom.sheet.hidden = false;
+}
+
+function closeSheet() {
+  state.sheetKind = '';
+  dom.sheet.hidden = true;
+  dom.sheetBody.innerHTML = '';
+}
+
+function sheetEmpty(text) {
+  dom.sheetBody.appendChild(mk('div', 'sheet-note', text));
+}
+
+function sheetSection(text) {
+  dom.sheetBody.appendChild(mk('div', 'sheet-section-title', text));
+}
+
+function descTags(desc) {
+  if (!desc || String(desc).indexOf('·') < 0) return null;
+  const parts = String(desc).split('·').map((part) => part.trim()).filter(Boolean);
+  return parts.length > 1 ? parts : null;
+}
+
+function optionRow(title, desc, selected, onPick, opts) {
+  const btn = mk('button', 'sheet-option' + (selected ? ' selected' : ''));
+  btn.type = 'button';
+  const main = mk('span', 'opt-main');
+  main.appendChild(mk('span', 'opt-title', title));
+  const tags = opts && opts.tags ? descTags(desc) : null;
+  if (tags) {
+    const tagWrap = mk('span', 'opt-tags');
+    for (const tag of tags) tagWrap.appendChild(mk('span', 'opt-tag', tag));
+    main.appendChild(tagWrap);
+  } else if (desc) {
+    main.appendChild(mk('span', 'opt-desc', desc));
+  }
+  btn.appendChild(main);
+  btn.appendChild(svg(ICONS.check, 'opt-check'));
+  btn.addEventListener('click', onPick);
+  dom.sheetBody.appendChild(btn);
+  return btn;
+}
+
+function sheetOptionsFor(group, kind) {
+  if (!group || !group.choices || !group.choices.length) {
+    sheetEmpty('当前 Agent 没有提供可选项。');
+    return;
+  }
+  const selectedValue = String(group.current || '').toLowerCase();
+  const render = (filter) => {
+    const old = dom.sheetBody.querySelectorAll('.sheet-option');
+    old.forEach((n) => n.remove());
+    let shown = 0;
+    for (const c of group.choices) {
+      if (filter && !(String(c.name) + ' ' + String(c.value) + ' ' + String(c.desc || '')).toLowerCase().includes(filter)) continue;
+      shown++;
+      const value = String(c.value);
+      const selected = value.toLowerCase() === selectedValue;
+      let title = c.name || value;
+      let desc = c.desc || '';
+      if (kind === 'thought_level') {
+        const meta = THOUGHT.find((t) => t.value === value.toLowerCase());
+        if (meta) { title = meta.name; desc = meta.desc; }
+      } else if (kind === 'mode') {
+        const meta = MODE_META[value.toLowerCase()];
+        if (meta) { title = c.name || value; desc = meta.desc; }
+      }
+      optionRow(title, desc, selected, () => chooseConfig(kind, group.id, value), { tags: kind === 'model' });
+    }
+    if (!shown) sheetEmpty('没有匹配项');
+  };
+  if (group.choices.length > 7 || kind === 'model') {
+    const input = mk('input', 'sheet-search');
+    input.type = 'text';
+    input.placeholder = kind === 'model' ? '搜索模型…' : '搜索选项…';
+    input.addEventListener('input', () => render(input.value.trim().toLowerCase()));
+    dom.sheetBody.appendChild(input);
+  }
+  render('');
+}
+
+function addProbeOption(driverId, kind) {
+  const btn = mk('button', 'sheet-option probe-row');
+  btn.type = 'button';
+  btn.appendChild(svg('<path d="M4 12a8 8 0 0 1 8-8"/><path d="M8 12a4 4 0 0 1 4-4"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>', 'opt-mark'));
+  const main = mk('span', 'opt-main');
+  main.appendChild(mk('span', 'opt-title', '探测可用模型'));
+  const desc = mk('span', 'opt-desc', '向 ' + agentLabel(driverId) + ' 请求一次配置信息');
+  main.appendChild(desc);
+  btn.appendChild(main);
+  btn.appendChild(svg(ICONS.chevronRight, 'opt-check'));
+  btn.addEventListener('click', async () => {
+    if (btn.dataset.busy) return;
+    btn.dataset.busy = '1';
+    btn.disabled = true;
+    desc.textContent = '正在探测，请稍候…';
+    const cfg = await ensureDriverConfig(driverId, { probe: true });
+    const groups = cfg ? groupsFromOptions(cfg.configOptions, cfg.models, cfg.modes, state.newPrefs) : [];
+    if (!groups.length) {
+      btn.disabled = false;
+      delete btn.dataset.busy;
+      desc.textContent = '未探测到可用模型，可稍后重试';
+      toast('未探测到可用模型', 'error');
+      return;
+    }
+    toast('已获取 ' + agentLabel(driverId) + ' 可用配置');
+    renderHeader();
+    renderChips();
+    if (state.sheetKind === kind) openChipSheet(kind);
+  });
+  dom.sheetBody.appendChild(btn);
+}
+
+function openChipSheet(kind) {
+  const groups = configGroups();
+  const group = groupFor(kind, groups);
+  const titles = { model: '选择模型', thought_level: '思考强度', mode: '执行模式' };
+  openSheet(titles[kind] || '配置', kind);
+  if (!group || !group.choices || !group.choices.length) {
+    if (kind === 'model') {
+      const driverId = state.session ? state.session.driverId : state.newDriver;
+      sheetEmpty('尚无可用模型列表。探测后会直接显示该 Agent 的真实模型。');
+      addProbeOption(driverId, kind);
+      return;
+    }
+    sheetEmpty('当前 Agent 没有提供这项配置。');
+    return;
+  }
+  sheetOptionsFor(group, kind);
+}
+
+function openAllConfig() {
+  const groups = configGroups();
+  openSheet('对话配置', 'all');
+  const labels = { model: '模型', thought_level: '思考强度', mode: '执行模式' };
+  for (const kind of ['model', 'thought_level', 'mode']) {
+    const group = groupFor(kind, groups);
+    if (!group) continue;
+    sheetSection(labels[kind]);
+    const current = choiceFor(group);
+    const btn = mk('button', 'sheet-option');
+    btn.type = 'button';
+    const main = mk('span', 'opt-main');
+    main.appendChild(mk('span', 'opt-title', current ? current.name : (group.current || '默认')));
+    if (kind === 'mode') {
+      const meta = MODE_META[String(group.current || '').toLowerCase()];
+      if (meta) main.appendChild(mk('span', 'opt-desc', meta.desc));
+    } else if (kind === 'thought_level') {
+      const meta = THOUGHT.find((t) => t.value === String(group.current || '').toLowerCase());
+      if (meta) main.appendChild(mk('span', 'opt-desc', meta.desc));
+    }
+    btn.appendChild(main);
+    const chevron = svg(ICONS.chevronRight, 'opt-check');
+    chevron.style.opacity = '1';
+    btn.appendChild(chevron);
+    btn.addEventListener('click', () => { closeSheet(); setTimeout(() => openChipSheet(kind), 40); });
+    dom.sheetBody.appendChild(btn);
+  }
+}
+
+async function chooseConfig(kind, configId, value) {
+  buzz(22);
+  closeSheet();
+  if (!state.sessionId) {
+    state.newPrefs[kind] = value;
+    renderChips();
+    renderHeader();
+    toast('已预设，创建会话后生效');
+    return;
+  }
+  try {
+    const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/config', {
+      method: 'POST',
+      body: { configId: configId || kind, value: value }
+    });
+    if (state.session && res && res.configOptions) {
+      state.session.configOptions = res.configOptions;
+      const live = state.sessions.find((s) => s.id === state.sessionId);
+      if (live) live.configOptions = res.configOptions;
+      const driverKey = String(state.session.driverId || '').toLowerCase();
+      if (driverKey) {
+        const prevCfg = state.driverConfigs[driverKey] || {};
+        state.driverConfigs[driverKey] = {
+          driverId: driverKey,
+          configOptions: res.configOptions,
+          models: prevCfg.models,
+          modes: prevCfg.modes,
+          source: prevCfg.source || 'cache',
+          at: Date.now()
+        };
+      }
+    }
+    renderChips();
+    renderHeader();
+    toast('已切换' + (kind === 'model' ? '模型' : kind === 'mode' ? '模式' : '思考强度'));
+  } catch (e) {
+    toast('切换失败：' + e.message, 'error');
+  }
+}
+
+/* more menu */
+function openMoreMenu() {
+  openSheet('更多操作', 'more');
+  const addRow = (icon, label, onClick, opts = {}) => {
+    const tag = opts.href ? 'a' : 'button';
+    const row = mk(tag, 'menu-row' + (opts.danger ? ' danger' : ''));
+    if (tag === 'button') row.type = 'button';
+    else row.href = opts.href;
+    row.appendChild(svg(icon));
+    row.appendChild(mk('span', null, label));
+    if (onClick) row.addEventListener('click', onClick);
+    dom.sheetBody.appendChild(row);
+  };
+  addRow('<path d="M4 20h4L20 8l-4-4L4 16z"/>', '重命名当前会话', () => { closeSheet(); openRename(); }, {});
+  addRow('<path d="M12 3v10m0 0 4-4m-4 4-4-4M4 17v3h16v-3"/>', '导入服务器会话', () => { closeSheet(); openImportSessions(); });
+  addRow('<path d="M3 7.5h6L11 10h10v9.5H3z"/>', '浏览工作区文件', () => { closeSheet(); openFilesSheet(); });
+  addRow('<path d="M6 3v12a3 3 0 0 0 3 3h9M6 3l4 4M6 3 2 7M12 9l3 3-3 3"/>', '查看 Git 改动', () => { closeSheet(); openFilesSheet('', 'git'); });
+  addRow('<path d="M4 20V10M9 20V4M14 20v-7M19 20V7"/>', '用量与余量', () => { closeSheet(); openUsageSheet(); });
+  addRow('<path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8M10.3 21a1.9 1.9 0 0 0 3.4 0"/>', '推送设置', () => { closeSheet(); openPushSettings(); });
+  if (state.native) {
+    addRow('<circle cx="12" cy="12" r="3"/><path d="M4 12h2m12 0h2M12 4v2m0 12v2"/>', '原生服务器设置', () => {
+      closeSheet();
+      try { window.GrockNative.openSettings(); } catch (e) { toast('无法打开原生设置', 'error'); }
+    });
+  }
+  addRow('<path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/>', '下载 Android APK', null, { href: '/download/grock.apk' + (state.token ? '?token=' + encodeURIComponent(state.token) : '') });
+  if (state.sessionId) {
+    addRow('<path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13M10 11v6M14 11v6"/>', '删除当前会话', () => {
+      closeSheet();
+      deleteSession(state.sessionId);
+    }, { danger: true });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* usage & quota                                                       */
+/* ------------------------------------------------------------------ */
+
+function clampNumber(value, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
+}
+
+function formatUsageTokens(value) {
+  const n = Math.max(0, Number(value) || 0);
+  if (n >= 1000000000) return (n / 1000000000).toFixed(1).replace(/\.0$/, '') + 'B';
+  if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(Math.round(n));
+}
+
+function formatCacheRate(value) {
+  const pct = Math.max(0, (Number(value) || 0) * 100);
+  if (pct <= 0) return '0%';
+  if (pct >= 100) return '100%';
+  if (pct >= 10) return (Math.round(pct * 10) / 10).toFixed(1).replace(/\.0$/, '') + '%';
+  return pct.toFixed(1) + '%';
+}
+
+function formatQuotaAmount(value, unit) {
+  const n = Number(value) || 0;
+  const text = Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
+  if (!unit) return text;
+  return text + ' ' + unit;
+}
+
+function formatResetCountdown(iso) {
+  const target = Date.parse(iso || '');
+  if (!Number.isFinite(target)) return '';
+  const diff = target - Date.now();
+  if (diff <= 0) return '即将重置';
+  const mins = Math.max(1, Math.round(diff / 60000));
+  if (mins < 60) return mins + ' 分钟后重置';
+  const hours = Math.floor(mins / 60);
+  const remM = mins % 60;
+  if (hours < 24) return hours + ' 小时' + (remM ? ' ' + remM + ' 分钟' : '') + '后重置';
+  const days = Math.floor(hours / 24);
+  const remH = hours % 24;
+  return days + ' 天' + (remH ? ' ' + remH + ' 小时' : '') + '后重置';
+}
+
+function quotaBucketLabel(bucket) {
+  const label = String(bucket.label || '');
+  const win = String(bucket.window || '').toLowerCase();
+  if (label === 'Weekly Limit Remaining') return '周额度';
+  if (label === 'Five Hour Limit Remaining') return '5 小时额度';
+  if (win === 'monthly') return label || '月度配额';
+  if (win === '5h') return label || '5 小时限额';
+  if (win === 'weekly') return label || '每周限额';
+  if (label) return label;
+  return String(bucket.id || '额度');
+}
+
+// quotaDetailText suppresses redundant English AGY descriptions once a clean
+// Chinese reset countdown is already shown, and otherwise returns the detail.
+function quotaDetailText(bucket, reset) {
+  const detail = String(bucket.detail || '').trim();
+  if (!detail) return '';
+  if (reset && detail.startsWith('You have used ')) return '';
+  return detail;
+}
+
+function quotaBucketRow(bucket) {
+  const row = mk('div', 'quota-row');
+  const head = mk('div', 'quota-row-head');
+  head.appendChild(mk('span', 'quota-label', quotaBucketLabel(bucket)));
+
+  const hasFraction = bucket.remainingFraction !== undefined && bucket.remainingFraction !== null && Number.isFinite(Number(bucket.remainingFraction));
+  const limit = bucket.limit !== undefined && bucket.limit !== null ? Number(bucket.limit) : null;
+  const used = bucket.used !== undefined && bucket.used !== null ? Number(bucket.used) : null;
+  const remaining = bucket.remaining !== undefined && bucket.remaining !== null ? Number(bucket.remaining) : null;
+
+  // Credit pools (Qoder plan/add-on, AI credits) read better as absolute
+  // amounts; percentage bars are reserved for AGY's fraction buckets.
+  if (limit !== null && limit > 0) {
+    const rem = remaining !== null ? remaining : Math.max(0, limit - (used || 0));
+    head.appendChild(mk('span', 'quota-value', '剩余 ' + formatQuotaAmount(rem, '') + ' / ' + formatQuotaAmount(limit, '')));
+    row.appendChild(head);
+    const frac = clampNumber(rem / limit, 0, 1);
+    const bar = mk('div', 'quota-bar');
+    const fill = mk('div', 'quota-fill' + (frac < 0.15 ? ' danger' : frac < 0.35 ? ' warn' : ''));
+    fill.style.width = Math.max(2, Math.round(frac * 100)) + '%';
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    if (bucket.detail) row.appendChild(mk('div', 'quota-detail', bucket.detail));
+    return row;
+  }
+
+  if (hasFraction) {
+    const frac = clampNumber(bucket.remainingFraction, 0, 1);
+    head.appendChild(mk('span', 'quota-value', '剩余 ' + Math.round(frac * 100) + '%'));
+    row.appendChild(head);
+    const bar = mk('div', 'quota-bar');
+    const fill = mk('div', 'quota-fill' + (frac < 0.15 ? ' danger' : frac < 0.35 ? ' warn' : ''));
+    fill.style.width = Math.max(2, Math.round(frac * 100)) + '%';
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    const reset = formatResetCountdown(bucket.resetAt);
+    const detail = quotaDetailText(bucket, reset);
+    const meta = [];
+    if (detail) meta.push(detail);
+    if (reset) meta.push(reset);
+    if (meta.length) row.appendChild(mk('div', 'quota-reset', meta.join(' · ')));
+    return row;
+  }
+
+  // A zero-limit credit pool (for example Qoder's free plan) is intentionally
+  // a quiet "not enabled" row rather than a misleading empty progress bar.
+  if (limit !== null) {
+    row.classList.add('quiet');
+    head.appendChild(mk('span', 'quota-value quiet', formatQuotaAmount(used || 0, '') + ' / ' + formatQuotaAmount(limit, '') + ' · 未启用'));
+    row.appendChild(head);
+    if (bucket.detail) row.appendChild(mk('div', 'quota-detail', bucket.detail));
+    return row;
+  }
+
+  if (remaining !== null) {
+    head.appendChild(mk('span', 'quota-value', formatQuotaAmount(remaining, bucket.unit === 'credits' ? 'credits' : bucket.unit || '')));
+    row.appendChild(head);
+    if (bucket.detail) row.appendChild(mk('div', 'quota-detail', bucket.detail));
+    return row;
+  }
+
+  row.classList.add('quiet');
+  head.appendChild(mk('span', 'quota-value quiet', '—'));
+  row.appendChild(head);
+  if (bucket.detail) row.appendChild(mk('div', 'quota-detail', bucket.detail));
+  return row;
+}
+
+function quotaLinkedChips(linkedDrivers) {
+  const wrap = mk('span', 'quota-linked');
+  for (const id of linkedDrivers) {
+    const key = String(id || '').toLowerCase();
+    if (!key) continue;
+    wrap.appendChild(mk('span', 'agent-badge ' + key, agentLabel(key)));
+  }
+  return wrap;
+}
+
+function quotaExtraRow(bucket) {
+  const row = mk('div', 'quota-extra-row');
+  const head = mk('div', 'quota-extra-head');
+  head.appendChild(mk('span', 'quota-extra-label', quotaBucketLabel(bucket)));
+
+  const limit = bucket.limit !== undefined && bucket.limit !== null ? Number(bucket.limit) : null;
+  const remaining = bucket.remaining !== undefined && bucket.remaining !== null ? Number(bucket.remaining) : null;
+  const unit = bucket.unit || '';
+  let text;
+  if (remaining !== null && limit !== null) {
+    text = '剩余 ' + formatQuotaAmount(remaining, '') + ' / ' + formatQuotaAmount(limit, '');
+    if (unit) text += ' ' + unit;
+  } else if (remaining !== null) {
+    text = '剩余 ' + formatQuotaAmount(remaining, unit);
+  } else {
+    text = '—';
+  }
+  head.appendChild(mk('span', 'quota-extra-value', text));
+  row.appendChild(head);
+
+  if (limit !== null && limit > 0 && remaining !== null) {
+    const frac = clampNumber(remaining / limit, 0, 1);
+    const bar = mk('div', 'quota-extra-bar');
+    const fill = mk('div', 'quota-extra-fill' + (frac < 0.15 ? ' danger' : frac < 0.35 ? ' warn' : ''));
+    fill.style.width = Math.max(2, Math.round(frac * 100)) + '%';
+    bar.appendChild(fill);
+    row.appendChild(bar);
+  }
+  return row;
+}
+
+function quotaExtraDetails(extraBuckets) {
+  const details = mk('details', 'quota-extra');
+  const summary = mk('summary', 'quota-extra-summary');
+  summary.appendChild(mk('span', 'quota-extra-title', '附赠 MCP 工具权益'));
+  summary.appendChild(mk('span', 'quota-extra-count', ' · ' + extraBuckets.length + ' 项'));
+  details.appendChild(summary);
+  const list = mk('div', 'quota-extra-list');
+  for (const bucket of extraBuckets) list.appendChild(quotaExtraRow(bucket || {}));
+  details.appendChild(list);
+  return details;
+}
+
+function quotaCard(q) {
+  const driverId = String(q.driverId || '').toLowerCase();
+  const isProvider = String(q.kind || '') === 'provider';
+  const card = mk('div', 'quota-card');
+  card.dataset.driver = driverId || 'other';
+  card.dataset.kind = isProvider ? 'provider' : 'driver';
+
+  const head = mk('div', 'quota-head');
+  if (isProvider) {
+    head.appendChild(mk('span', 'quota-badge provider-badge', 'PROVIDER'));
+    if (q.name) head.appendChild(mk('span', 'quota-plan provider-name', q.name));
+    if (Array.isArray(q.linkedDrivers) && q.linkedDrivers.length) {
+      head.appendChild(quotaLinkedChips(q.linkedDrivers));
+    }
+  } else {
+    head.appendChild(mk('span', 'quota-badge', agentLabel(driverId)));
+    if (q.plan) head.appendChild(mk('span', 'quota-plan', q.plan));
+  }
+  head.appendChild(mk('span', 'quota-at', q.fetchedAt ? timeAgo(q.fetchedAt) : (q.supported ? '待查询' : '')));
+  card.appendChild(head);
+
+  if (!q.supported) {
+    card.appendChild(mk('div', 'quota-note', q.note || '该 Agent 暂不支持余量查询'));
+    return card;
+  }
+  if (q.error) card.appendChild(mk('div', 'quota-note error-note', '余量查询失败：' + q.error));
+  if (q.note) card.appendChild(mk('div', 'quota-note quiet', q.note));
+
+  const buckets = Array.isArray(q.buckets) ? q.buckets : [];
+  const extraBuckets = Array.isArray(q.extraBuckets) ? q.extraBuckets : [];
+  if (!buckets.length && !extraBuckets.length) {
+    if (!q.error && !q.note) card.appendChild(mk('div', 'quota-note quiet', '暂无余量数据'));
+    return card;
+  }
+  const order = [];
+  const groups = {};
+  for (const bucket of buckets) {
+    const group = String(bucket.group || '');
+    if (!groups[group]) { groups[group] = []; order.push(group); }
+    groups[group].push(bucket);
+  }
+  for (const group of order) {
+    // The AI Credits row already names itself; don't repeat its group header.
+    if (group && group !== 'AI Credits') card.appendChild(mk('div', 'quota-group-title', group));
+    for (const bucket of groups[group]) card.appendChild(quotaBucketRow(bucket));
+  }
+  if (extraBuckets.length) card.appendChild(quotaExtraDetails(extraBuckets));
+  return card;
+}
+
+function renderQuotaCards(list, quotas) {
+  if (!list) return;
+  list.innerHTML = '';
+  if (!Array.isArray(quotas) || !quotas.length) {
+    list.appendChild(mk('div', 'sheet-note', '暂无余量数据'));
+    return;
+  }
+  for (const quota of quotas) list.appendChild(quotaCard(quota || {}));
+}
+
+function usageStatCard(label, value, sub) {
+  const card = mk('div', 'usage-stat');
+  card.appendChild(mk('span', 'usage-stat-label', label));
+  card.appendChild(mk('span', 'usage-stat-value', value));
+  if (sub) card.appendChild(mk('span', 'usage-stat-sub', sub));
+  return card;
+}
+
+function renderUsageRange(body, data) {
+  if (!body) return;
+  body.innerHTML = '';
+  const range = (data && data.ranges && (data.ranges[state.usageRange] || data.ranges.today)) || { totals: {}, byDriver: [], topSessions: [] };
+  const totals = range.totals || {};
+
+  const grid = mk('div', 'usage-grid');
+  grid.appendChild(usageStatCard('总 Token', formatUsageTokens(totals.totalTokens), ''));
+  grid.appendChild(usageStatCard('对话轮次', String(totals.turns || 0) + ' 轮', String(totals.sessions || 0) + ' 会话'));
+  grid.appendChild(usageStatCard('输入 / 输出', formatUsageTokens(totals.inputTokens) + ' / ' + formatUsageTokens(totals.outputTokens), ''));
+  grid.appendChild(usageStatCard('缓存命中', formatCacheRate(totals.cacheHitRate), ''));
+  body.appendChild(grid);
+
+  body.appendChild(mk('div', 'usage-subhead', '7 日趋势'));
+  const chart = mk('div', 'usage-chart');
+  const daily = data && Array.isArray(data.daily) ? data.daily : [];
+  const maxDaily = daily.reduce((m, day) => Math.max(m, Number(day.totalTokens) || 0), 0);
+  const bars = mk('div', 'usage-chart-bars');
+  for (const day of daily) {
+    const tokens = Number(day.totalTokens) || 0;
+    const col = mk('div', 'usage-bar-col');
+    if (maxDaily > 0 && tokens === maxDaily) {
+      col.appendChild(mk('span', 'usage-bar-value', formatUsageTokens(tokens)));
+    } else {
+      col.appendChild(mk('span', 'usage-bar-value empty', ''));
+    }
+    const track = mk('div', 'usage-bar-track');
+    const bar = mk('div', 'usage-bar' + (tokens > 0 ? ' active' : ''));
+    const height = maxDaily > 0 ? Math.max(tokens > 0 ? 8 : 3, Math.round((tokens / maxDaily) * 100)) : 3;
+    bar.style.height = height + '%';
+    track.appendChild(bar);
+    col.appendChild(track);
+    const date = String(day.date || '');
+    col.appendChild(mk('span', 'usage-bar-date', date.length >= 10 ? date.slice(5, 7) + '/' + date.slice(8, 10) : date));
+    if (tokens > 0) col.title = date + ' · ' + formatUsageTokens(tokens) + ' · ' + (day.turns || 0) + ' 轮';
+    bars.appendChild(col);
+  }
+  chart.appendChild(bars);
+  body.appendChild(chart);
+
+  body.appendChild(mk('div', 'usage-subhead', '按 Agent 分布'));
+  const driverList = mk('div', 'usage-drivers');
+  const byDriver = Array.isArray(range.byDriver) ? range.byDriver : [];
+  if (!byDriver.length) driverList.appendChild(mk('div', 'sheet-note', '该时段暂无用量'));
+  const maxDriver = byDriver.reduce((m, item) => Math.max(m, Number(item.totalTokens) || 0), 0);
+  for (const item of byDriver) {
+    const row = mk('div', 'usage-driver');
+    row.dataset.driver = String(item.driverId || '').toLowerCase();
+    row.appendChild(mk('span', 'usage-driver-badge', agentLabel(item.driverId)));
+    const main = mk('div', 'usage-driver-main');
+    const top = mk('div', 'usage-driver-top');
+    top.appendChild(mk('span', 'usage-driver-name', item.name || agentLabel(item.driverId)));
+    top.appendChild(mk('span', 'usage-driver-total', formatUsageTokens(item.totalTokens) + ' · ' + (item.turns || 0) + ' 轮'));
+    main.appendChild(top);
+    const bar = mk('div', 'usage-driver-bar');
+    const fill = mk('div', 'usage-driver-fill');
+    fill.style.width = Math.max(3, Math.round(((Number(item.totalTokens) || 0) / (maxDriver || 1)) * 100)) + '%';
+    bar.appendChild(fill);
+    main.appendChild(bar);
+    if (item.sessions) main.appendChild(mk('div', 'usage-driver-meta', (item.sessions || 0) + ' 会话 · 缓存命中 ' + formatCacheRate(item.cacheHitRate)));
+    row.appendChild(main);
+    driverList.appendChild(row);
+  }
+  body.appendChild(driverList);
+
+  body.appendChild(mk('div', 'usage-subhead', '高频会话'));
+  const sessionList = mk('div', 'usage-sessions');
+  const sessions = Array.isArray(range.topSessions) ? range.topSessions : [];
+  if (!sessions.length) sessionList.appendChild(mk('div', 'sheet-note', '该时段暂无会话'));
+  for (const item of sessions) {
+    const row = mk('button', 'usage-session');
+    row.type = 'button';
+    const main = mk('div', 'usage-session-main');
+    main.appendChild(mk('span', 'usage-session-title', item.title || item.sessionId || '未命名会话'));
+    main.appendChild(mk('span', 'usage-session-meta', agentLabel(item.driverId) + ' · ' + (item.turns || 0) + ' 轮 · ' + formatUsageTokens(item.totalTokens)));
+    row.appendChild(main);
+    row.appendChild(svg('<path d="m9 6 6 6-6 6"/>', 'usage-session-chevron'));
+    row.addEventListener('click', () => {
+      if (!item.sessionId) return;
+      buzz(22);
+      closeSheet();
+      openSession(item.sessionId);
+    });
+    sessionList.appendChild(row);
+  }
+  body.appendChild(sessionList);
+}
+
+function renderUsageSheet(wrap, data, token) {
+  wrap.innerHTML = '';
+  wrap.dataset.token = String(token);
+  wrap._usageData = data;
+
+  const quotaBlock = mk('section', 'usage-block');
+  const quotaHead = mk('div', 'usage-section-head');
+  quotaHead.appendChild(mk('span', 'usage-section-title', '实时余量'));
+  const refreshBtn = mk('button', 'usage-refresh', '刷新');
+  refreshBtn.id = 'usageRefreshBtn';
+  refreshBtn.type = 'button';
+  refreshBtn.setAttribute('aria-label', '刷新余量');
+  refreshBtn.addEventListener('click', () => fetchUsageLive(wrap, token, true));
+  quotaHead.appendChild(refreshBtn);
+  quotaBlock.appendChild(quotaHead);
+  const quotaList = mk('div', 'quota-list');
+  renderQuotaCards(quotaList, data && data.quotas);
+  quotaBlock.appendChild(quotaList);
+  wrap.appendChild(quotaBlock);
+  wrap._usageQuotaList = quotaList;
+
+  const statsBlock = mk('section', 'usage-block');
+  const statsHead = mk('div', 'usage-section-head');
+  statsHead.appendChild(mk('span', 'usage-section-title', '用量统计'));
+  statsBlock.appendChild(statsHead);
+  const tabs = mk('div', 'usage-tabs');
+  const rangeBody = mk('div', 'usage-range-body');
+  const ranges = [['today', '今日'], ['7d', '近 7 天'], ['all', '全部']];
+  for (const pair of ranges) {
+    const key = pair[0];
+    const btn = mk('button', 'usage-tab' + (state.usageRange === key ? ' active' : ''), pair[1]);
+    btn.type = 'button';
+    btn.dataset.range = key;
+    btn.addEventListener('click', () => {
+      state.usageRange = key;
+      for (const other of tabs.querySelectorAll('.usage-tab')) {
+        other.classList.toggle('active', other.dataset.range === key);
+      }
+      renderUsageRange(rangeBody, wrap._usageData || data);
+    });
+    tabs.appendChild(btn);
+  }
+  statsBlock.appendChild(tabs);
+  statsBlock.appendChild(rangeBody);
+  wrap.appendChild(statsBlock);
+  renderUsageRange(rangeBody, data);
+}
+
+async function fetchUsageLive(wrap, token, manual) {
+  if (!wrap || wrap._usageLoading) return;
+  wrap._usageLoading = true;
+  const btn = wrap.querySelector('#usageRefreshBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add('loading');
+    btn.textContent = '查询中…';
+  }
+  try {
+    const data = await api('/api/usage?refresh=1');
+    if (state.sheetKind !== 'usage' || token !== state.usageToken || !wrap.isConnected) return;
+    wrap._usageData = data;
+    if (wrap._usageQuotaList) renderQuotaCards(wrap._usageQuotaList, data && data.quotas);
+    const rangeBody = wrap.querySelector('.usage-range-body');
+    if (rangeBody) renderUsageRange(rangeBody, data);
+    if (manual) toast('余量已刷新');
+  } catch (e) {
+    if (state.sheetKind === 'usage' && token === state.usageToken) {
+      if (wrap._usageQuotaList) {
+        wrap._usageQuotaList.appendChild(mk('div', 'quota-live-error', '余量刷新失败：' + (e && e.message ? e.message : '未知错误')));
+      }
+      if (manual) toast('余量刷新失败', 'error');
+    }
+  } finally {
+    wrap._usageLoading = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove('loading');
+      btn.textContent = '刷新';
+    }
+  }
+}
+
+async function openUsageSheet() {
+  state.usageToken = (state.usageToken || 0) + 1;
+  const token = state.usageToken;
+  openSheet('用量与余量', 'usage');
+  const wrap = mk('div', 'usage-sheet');
+  dom.sheetBody.appendChild(wrap);
+  wrap.appendChild(mk('div', 'sheet-note', '正在读取用量…'));
+  try {
+    const data = await api('/api/usage?quota=cached');
+    if (state.sheetKind !== 'usage' || token !== state.usageToken) return;
+    renderUsageSheet(wrap, data, token);
+    if (data && data.quotaPending) fetchUsageLive(wrap, token, false);
+  } catch (e) {
+    if (state.sheetKind !== 'usage' || token !== state.usageToken) return;
+    wrap.innerHTML = '';
+    wrap.appendChild(mk('div', 'usage-error', '读取用量失败：' + (e && e.message ? e.message : '未知错误')));
+  }
+}
+
+/* slash palette */
+function normalizeCommands(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((c) => {
+    if (typeof c === 'string') return { name: c, description: '' };
+    if (!c || typeof c !== 'object') return null;
+    const name = String(c.name || c.command || '');
+    if (!name) return null;
+    return { name: name.startsWith('/') ? name : '/' + name, description: String(c.description || '') };
+  }).filter(Boolean);
+}
+
+async function openSlashSheet() {
+  openSheet('快捷指令', 'slash');
+  dom.sheetBody.appendChild(mk('div', 'sheet-note', '加载指令…'));
+  if (state.sessionId) {
+    try {
+      const sess = await api('/api/sessions/' + encodeURIComponent(state.sessionId));
+      applySession(sess);
+    } catch (e) { /* keep the cached list */ }
+  }
+  if (state.sheetKind !== 'slash') return;
+  dom.sheetBody.innerHTML = '';
+  let commands = state.session ? normalizeCommands(state.session.availableCommands) : [];
+  if (!commands.length) {
+    commands = [
+      { name: '/review', description: '审查当前改动' },
+      { name: '/test', description: '运行测试并报告结果' },
+      { name: '/explain', description: '解释选中的代码或文件' }
+    ];
+    if (!state.session) sheetEmpty('创建会话后会自动同步 Agent 提供的指令；以下是常用示例。');
+  }
+  for (const cmd of commands) {
+    optionRow(cmd.name, cmd.description, false, () => {
+      closeSheet();
+      insertCommand(cmd.name);
+    }, {});
+  }
+}
+
+function insertCommand(name) {
+  const current = dom.promptInput.value;
+  const prefix = current && !current.startsWith('/') ? current.replace(/\s*$/, ' ') : '';
+  dom.promptInput.value = prefix + name + ' ';
+  dom.promptInput.focus();
+  const end = dom.promptInput.value.length;
+  try { dom.promptInput.setSelectionRange(end, end); } catch (e) { /* ignore */ }
+  resizeInput();
+  updateSendEnabled();
+  saveCurrentDraft();
+}
+
+/* rename */
+function openRename() {
+  if (!state.sessionId) { toast('请先选择会话', 'error'); return; }
+  dom.renameInput.value = (state.session && state.session.title) || '';
+  dom.renameModal.hidden = false;
+  setTimeout(() => { dom.renameInput.focus(); dom.renameInput.select(); }, 60);
+}
+
+async function saveRename() {
+  if (!state.sessionId) return;
+  const title = dom.renameInput.value.trim();
+  if (!title) { toast('标题不能为空', 'error'); return; }
+  dom.renameSaveBtn.disabled = true;
+  try {
+    const sess = await api('/api/sessions/' + encodeURIComponent(state.sessionId), {
+      method: 'PATCH',
+      body: { title }
+    });
+    if (state.session) state.session.title = sess.title;
+    const live = state.sessions.find((s) => s.id === state.sessionId);
+    if (live) live.title = sess.title;
+    renderHeader();
+    renderSessions();
+    dom.renameModal.hidden = true;
+    toast('已重命名');
+  } catch (e) {
+    toast('重命名失败：' + e.message, 'error');
+  } finally {
+    dom.renameSaveBtn.disabled = false;
+  }
+}
+
+/* push settings */
+async function openPushSettings() {
+  try {
+    const cfg = await api('/api/settings/push');
+    dom.pushEnabled.checked = !!cfg.enabled;
+    dom.pushBark.value = cfg.barkUrl || '';
+    dom.pushNtfy.value = cfg.ntfyUrl || '';
+    dom.pushWebhook.value = cfg.webhookUrl || '';
+    dom.pushOnPermission.checked = cfg.notifyOnPermission !== false;
+    dom.pushOnTurnDone.checked = cfg.notifyOnTurnDone !== false;
+    dom.pushDelay.value = cfg.delaySeconds === undefined ? 15 : cfg.delaySeconds;
+    dom.pushModal.hidden = false;
+  } catch (e) {
+    toast('读取推送设置失败：' + e.message, 'error');
+  }
+}
+
+function pushForm() {
+  const delay = parseInt(dom.pushDelay.value || '0', 10);
+  return {
+    enabled: dom.pushEnabled.checked,
+    barkUrl: dom.pushBark.value.trim(),
+    ntfyUrl: dom.pushNtfy.value.trim(),
+    webhookUrl: dom.pushWebhook.value.trim(),
+    notifyOnPermission: dom.pushOnPermission.checked,
+    notifyOnTurnDone: dom.pushOnTurnDone.checked,
+    delaySeconds: Number.isFinite(delay) && delay > 0 ? delay : 0
+  };
+}
+
+async function savePushSettings(quiet) {
+  const cfg = await api('/api/settings/push', { method: 'PUT', body: pushForm() });
+  if (!quiet) toast('推送设置已保存');
+  return cfg;
+}
+
+/* directory picker */
+async function browseDir(dir) {
+  const body = dom.dirList;
+  body.innerHTML = '';
+  body.appendChild(mk('div', 'dir-empty', '加载中…'));
+  try {
+    const q = dir ? '/api/workspaces?dir=' + encodeURIComponent(dir) : '/api/workspaces';
+    const data = await api(q);
+    state.dirCurrent = data.dir || dir || '';
+    state.dirParent = data.parent || '';
+    dom.dirInput.value = state.dirCurrent;
+    dom.dirUp.disabled = !state.dirParent;
+    body.innerHTML = '';
+    const dirs = Array.isArray(data.dirs) ? data.dirs : [];
+    if (!dirs.length) body.appendChild(mk('div', 'dir-empty', '没有子目录，可直接使用当前路径'));
+    for (const d of dirs) {
+      const item = mk('button', 'dir-item');
+      item.type = 'button';
+      item.innerHTML = ICONS.folder;
+      item.appendChild(mk('span', null, d.name));
+      item.addEventListener('click', () => browseDir(d.path));
+      body.appendChild(item);
+    }
+  } catch (e) {
+    body.innerHTML = '';
+    body.appendChild(mk('div', 'dir-empty', '无法读取目录'));
+    toast('目录读取失败：' + e.message, 'error');
+  }
+}
+
+function openDirPicker() {
+  dom.dirModal.hidden = false;
+  browseDir(state.newCwd || '');
+}
+
+function chooseDir() {
+  const dir = (dom.dirInput.value || '').trim() || state.dirCurrent;
+  state.newCwd = dir;
+  dom.welcomeDir.textContent = dir || '默认工作区';
+  dom.dirModal.hidden = true;
+  renderHeader();
+}
+
+/* ------------------------------------------------------------------ */
+/* native session import                                               */
+/* ------------------------------------------------------------------ */
+
+async function importNativeSession(btn, item, driverId) {
+  if (!btn || btn.dataset.busy) return;
+  btn.disabled = true;
+  btn.dataset.busy = '1';
+  const desc = btn.querySelector('.opt-desc');
+  const oldDesc = desc ? desc.textContent : '';
+  if (desc) desc.textContent = '正在导入历史记录，请稍候…';
+  try {
+    const sess = await api('/api/sessions/import', {
+      method: 'POST',
+      body: {
+        driverId: driverId,
+        nativeSessionId: String(item.nativeSessionId || ''),
+        cwd: String(item.cwd || ''),
+        title: String(item.title || '')
+      }
+    });
+    if (!sess || !sess.id) throw new Error('导入返回为空');
+    const existing = state.sessions.findIndex((x) => x.id === sess.id);
+    if (existing >= 0) state.sessions[existing] = Object.assign({}, state.sessions[existing], sess);
+    else state.sessions.unshift(sess);
+    renderSessions();
+    closeSheet();
+    toast('已导入服务器会话，正在打开…');
+    await openSession(sess.id);
+  } catch (e) {
+    btn.disabled = false;
+    delete btn.dataset.busy;
+    if (desc) desc.textContent = oldDesc;
+    toast('导入失败：' + e.message, 'error');
+  }
+}
+
+const IMPORT_DRIVERS = [
+  { id: 'agy', label: 'AGY' },
+  { id: 'qoder', label: 'QODER' }
+];
+
+function importDriverDefault(initialDriverId) {
+  const explicit = String(initialDriverId || '').toLowerCase();
+  if (explicit === 'agy' || explicit === 'qoder') return explicit;
+  const current = String((state.session && state.session.driverId) || state.newDriver || '').toLowerCase();
+  return current === 'qoder' ? 'qoder' : 'agy';
+}
+
+async function openImportSessions(initialDriverId) {
+  const driverId = importDriverDefault(initialDriverId);
+  openSheet('导入服务器会话', 'import');
+  const tabs = mk('div', 'import-tabs');
+  tabs.setAttribute('role', 'tablist');
+  const list = mk('div', 'import-list');
+  for (const opt of IMPORT_DRIVERS) {
+    const btn = mk('button', 'import-tab', opt.label);
+    btn.type = 'button';
+    btn.dataset.driverId = opt.id;
+    btn.setAttribute('role', 'tab');
+    btn.addEventListener('click', () => {
+      if (state.sheetKind !== 'import' || tabs.dataset.driver === opt.id) return;
+      setImportTabActive(tabs, opt.id);
+      loadImportSessions(opt.id, list);
+    });
+    tabs.appendChild(btn);
+  }
+  dom.sheetBody.appendChild(tabs);
+  dom.sheetBody.appendChild(list);
+  setImportTabActive(tabs, driverId);
+  await loadImportSessions(driverId, list);
+}
+
+function setImportTabActive(tabs, driverId) {
+  tabs.dataset.driver = driverId;
+  for (const btn of Array.from(tabs.children)) {
+    const on = btn.dataset.driverId === driverId;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+  }
+}
+
+async function loadImportSessions(driverId, list) {
+  const token = String((Number(list.dataset.token) || 0) + 1);
+  list.dataset.token = token;
+  list.innerHTML = '';
+  list.appendChild(mk('div', 'sheet-note', '正在读取服务器 ' + agentLabel(driverId) + ' 会话…'));
+  let data;
+  try {
+    data = await api('/api/drivers/' + encodeURIComponent(driverId) + '/native-sessions');
+  } catch (e) {
+    if (state.sheetKind !== 'import' || list.dataset.token !== token) return;
+    list.innerHTML = '';
+    list.appendChild(mk('div', 'sheet-note', '读取服务器会话失败：' + (e && e.message ? e.message : '未知错误')));
+    return;
+  }
+  if (state.sheetKind !== 'import' || list.dataset.token !== token) return;
+  list.innerHTML = '';
+  if (!data || data.supported === false) {
+    list.appendChild(mk('div', 'sheet-note', '当前 ' + agentLabel(driverId) + ' 驱动不支持列出服务器会话。'));
+    return;
+  }
+  const items = Array.isArray(data.sessions) ? data.sessions : [];
+  if (!items.length) {
+    list.appendChild(mk('div', 'sheet-note', '服务器上还没有可导入的 ' + agentLabel(driverId) + ' 会话。'));
+    return;
+  }
+  list.appendChild(mk('div', 'sheet-note', '服务器本机 ' + agentLabel(driverId) + ' 会话 · 点击导入并继续对话'));
+  for (const item of items) {
+    const imported = String(item.importedSessionId || '');
+    const btn = mk('button', 'sheet-option native-row');
+    btn.type = 'button';
+    btn.appendChild(svg(ICONS.folder, 'opt-mark'));
+    const main = mk('span', 'opt-main');
+    main.appendChild(mk('span', 'opt-title', String(item.title || '未命名会话')));
+    const meta = [String(item.cwd || '默认目录'), item.updatedAt ? formatWhen(item.updatedAt) : ''].filter(Boolean).join(' · ');
+    main.appendChild(mk('span', 'opt-desc native-cwd', meta));
+    btn.appendChild(main);
+    if (imported) btn.appendChild(mk('span', 'import-badge', '已导入'));
+    const chev = svg(ICONS.chevronRight, 'opt-check');
+    chev.style.opacity = '1';
+    btn.appendChild(chev);
+    btn.addEventListener('click', () => {
+      if (btn.dataset.busy) return;
+      if (imported) {
+        closeSheet();
+        openSession(imported);
+        return;
+      }
+      importNativeSession(btn, item, String(data.driverId || driverId));
+    });
+    list.appendChild(btn);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* drivers / welcome                                                   */
+/* ------------------------------------------------------------------ */
+
+async function ensureDrivers() {
+  if (state.drivers.length) return;
+  try {
+    const data = await api('/api/drivers');
+    state.drivers = Array.isArray(data && data.drivers) ? data.drivers : [];
+  } catch (e) {
+    state.drivers = [];
+  }
+}
+
+function driverList() {
+  if (state.drivers.length) return state.drivers;
+  return [
+    { id: 'agy', name: 'Antigravity', available: true },
+    { id: 'qoder', name: 'Qoder CLI', available: true },
+    { id: 'codex', name: 'Codex CLI', available: true }
+  ];
+}
+
+function renderWelcomeDrivers() {
+  if (!dom.welcomeDrivers) return;
+  dom.welcomeDrivers.innerHTML = '';
+  for (const d of driverList()) {
+    const id = String(d.id || '').toLowerCase();
+    const btn = mk('button', 'driver-option ' + id + (state.newDriver === id ? ' active' : '') + (d.available === false ? ' unavailable' : ''));
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', state.newDriver === id ? 'true' : 'false');
+    const dot = mk('span', 'dot');
+    btn.appendChild(dot);
+    btn.appendChild(mk('span', null, agentLabel(id)));
+    if (d.available === false) btn.title = '未安装 / 不可用';
+    btn.addEventListener('click', () => selectDriver(id));
+    dom.welcomeDrivers.appendChild(btn);
+  }
+}
+
+function selectDriver(id) {
+  const next = String(id || '').toLowerCase();
+  if (!next) return;
+  applyAgentTint(next);
+  if (state.newDriver === next) {
+    ensureDriverConfig(next, { silent: true }).then(() => {
+      if (state.newDriver !== next) return;
+      renderHeader();
+      renderChips();
+    });
+    return;
+  }
+  state.newDriver = next;
+  state.newPrefs = { model: '', thought_level: '', mode: '' };
+  renderWelcomeDrivers();
+  renderHeader();
+  renderChips();
+  buzz(18);
+  ensureDriverConfig(next, { silent: true }).then(() => {
+    if (state.newDriver !== next) return;
+    renderHeader();
+    renderChips();
+    if (!state.sessionId && state.sheetKind === 'model') openChipSheet('model');
+  });
+}
+
+function renderWelcome() {
+  renderWelcomeDrivers();
+  if (dom.welcomeDir) dom.welcomeDir.textContent = state.newCwd || '默认工作区';
+  if (!dom.welcomePrompts) return;
+  dom.welcomePrompts.innerHTML = '';
+  const recent = Array.isArray(state.sessions) ? state.sessions.slice(0, 4) : [];
+  if (!recent.length) {
+    const btn = mk('button', 'prompt-item');
+    btn.type = 'button';
+    btn.appendChild(svg(ICONS.folder, 'p-glyph'));
+    btn.appendChild(mk('span', null, '导入服务器会话'));
+    btn.appendChild(svg(ICONS.chevronRight, 'p-arrow'));
+    btn.addEventListener('click', () => openImportSessions());
+    dom.welcomePrompts.appendChild(btn);
+    return;
+  }
+  dom.welcomePrompts.appendChild(mk('div', 'welcome-recent-head', '最近会话'));
+  for (const s of recent) {
+    const rawDriver = String(s.driverId || 'agy').toLowerCase();
+    const driverId = rawDriver === 'codex' || rawDriver === 'qoder' ? rawDriver : 'agy';
+    const btn = mk('button', 'prompt-item recent-session');
+    btn.type = 'button';
+    btn.dataset.sessionId = s.id;
+    btn.appendChild(mk('span', 'recent-dot ' + driverId));
+    const main = mk('span', 'recent-main');
+    main.appendChild(mk('span', 'recent-title', s.title || '未命名会话'));
+    const meta = mk('span', 'recent-meta');
+    meta.appendChild(mk('span', null, agentLabel(s.driverId)));
+    const ago = timeAgo(s.updatedAt || s.createdAt);
+    if (ago) meta.appendChild(mk('span', null, '· ' + ago));
+    if (s.status === 'running') meta.appendChild(mk('span', null, '· 运行中'));
+    if (s.status === 'waiting_permission') meta.appendChild(mk('span', null, '· 待审批'));
+    if (getDraft(s.id)) meta.appendChild(mk('span', 'draft-tag', '[草稿]'));
+    main.appendChild(meta);
+    btn.appendChild(main);
+    btn.appendChild(svg(ICONS.chevronRight, 'p-arrow'));
+    btn.addEventListener('click', () => openSession(s.id));
+    dom.welcomePrompts.appendChild(btn);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* session creation / composer                                         */
+/* ------------------------------------------------------------------ */
+
+async function ensureSession() {
+  if (state.sessionId) return state.sessionId;
+  if (state.creating) return state.creating;
+  state.creating = (async () => {
+    const body = { driverId: state.newDriver, cwd: state.newCwd || undefined, title: '' };
+    if (state.newPrefs.model) body.model = state.newPrefs.model;
+    if (state.newPrefs.thought_level) body.thoughtLevel = state.newPrefs.thought_level;
+    if (state.newPrefs.mode) body.mode = state.newPrefs.mode;
+    const sess = await api('/api/sessions', { method: 'POST', body: body });
+    state.sessions.unshift(sess);
+    state.newPrefs = { model: '', thought_level: '', mode: '' };
+    renderSessions();
+    await openSession(sess.id);
+    return sess.id;
+  })().finally(() => { state.creating = null; });
+  return state.creating;
+}
+
+function resizeInput() {
+  const el = dom.promptInput;
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = Math.max(40, Math.min(el.scrollHeight || 40, 168)) + 'px';
+}
+
+function syncComposerInputMode() {
+  if (!dom.promptInput) return;
+  const mobile = isMobileComposer();
+  dom.promptInput.setAttribute('enterkeyhint', mobile ? 'enter' : 'send');
+  dom.promptInput.dataset.composer = mobile ? 'mobile' : 'desktop';
+}
+
+function updateSendEnabled() {
+  if (!dom.sendBtn) return;
+  const hasContent = !!dom.promptInput.value.trim() || state.attachments.length > 0;
+  dom.sendBtn.disabled = state.busy || !hasContent;
+}
+
+function restorePendingPrompt(pending) {
+  if (!pending) return;
+  if (!dom.promptInput.value.trim() && pending.text) {
+    dom.promptInput.value = pending.text;
+  }
+  if (!state.attachments.length && Array.isArray(pending.attachments)) {
+    state.attachments = pending.attachments.slice();
+  }
+  renderAttachments();
+  resizeInput();
+  updateSendEnabled();
+  saveCurrentDraft();
+}
+
+async function sendPrompt() {
+  if (state.busy) { toast('当前回合仍在进行'); return; }
+  const text = dom.promptInput.value.trim();
+  if (!text && !state.attachments.length) return;
+
+  const attachments = state.attachments.map((a) => ({ path: a.path, name: a.name, mimeType: a.mimeType }));
+  buzz(24);
+  const prevText = text;
+  const prevAttachments = state.attachments.slice();
+  const sentSessionId = state.sessionId;
+  const sentFromWelcome = !sentSessionId;
+  dom.promptInput.value = '';
+  resizeInput();
+  clearDraft(sentSessionId);
+  if (sentFromWelcome) clearDraft(null);
+  state.attachments = [];
+  renderAttachments();
+  state.usageSinceTurn = false;
+
+  const requestId = 'prompt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+
+  try {
+    if (!state.sessionId) await ensureSession();
+    if (!state.sessionId) throw new Error('无法创建会话');
+    applyStatus('running');
+    state.pendingPrompt = { requestId: requestId, text: prevText, attachments: prevAttachments, sessionId: state.sessionId, at: Date.now() };
+    const payload = { text: prevText, attachments: attachments };
+    if (!sendWS({ type: 'prompt', prompt: payload, requestId: requestId })) {
+      state.pendingPrompt = null;
+      await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/prompt', {
+        method: 'POST',
+        body: payload
+      });
+    }
+  } catch (e) {
+    state.pendingPrompt = null;
+    applyStatus(state.authoritativeStatus || (state.session && state.session.status) || 'idle');
+    toast('发送失败：' + e.message, 'error');
+    restorePendingPrompt({ text: prevText, attachments: prevAttachments });
+  }
+}
+
+async function stopTurn() {
+  if (!state.sessionId) return;
+  buzz(24);
+  try {
+    if (!sendWS({ type: 'cancel', requestId: 'cancel-' + Date.now() })) {
+      await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/cancel', { method: 'POST', body: {} });
+    }
+    toast('正在停止当前回合…');
+  } catch (e) {
+    toast('停止失败：' + e.message, 'error');
+  }
+}
+
+function renderAttachments() {
+  const wrap = dom.attachments;
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  if (!state.attachments.length) {
+    wrap.hidden = true;
+    updateSendEnabled();
+    return;
+  }
+  wrap.hidden = false;
+  state.attachments.forEach((a, index) => {
+    const chip = mk('div', 'attachment');
+    const mime = String(a.mimeType || '');
+    if (mime.startsWith('image/') && a.previewUrl) {
+      const img = mk('img');
+      img.src = a.previewUrl;
+      img.alt = '';
+      chip.appendChild(img);
+    } else {
+      const ext = (String(a.name || '').split('.').pop() || 'file').slice(0, 4).toUpperCase();
+      chip.appendChild(mk('span', 'file-glyph', ext));
+    }
+    chip.appendChild(mk('span', 'attachment-name', a.name || '附件'));
+    const del = mk('button', 'attachment-del', '×');
+    del.type = 'button';
+    del.setAttribute('aria-label', '移除附件');
+    del.addEventListener('click', () => {
+      if (a.previewUrl) { try { URL.revokeObjectURL(a.previewUrl); } catch (e) { /* ignore */ } }
+      state.attachments.splice(index, 1);
+      renderAttachments();
+    });
+    chip.appendChild(del);
+    wrap.appendChild(chip);
+  });
+  updateSendEnabled();
+}
+
+async function uploadFiles(files) {
+  if (!files || !files.length) return;
+  try {
+    if (!state.sessionId) await ensureSession();
+  } catch (e) {
+    toast('创建会话失败：' + e.message, 'error');
+    return;
+  }
+  for (const file of files) {
+    const previewUrl = /^image\//i.test(file.type || '') ? URL.createObjectURL(file) : '';
+    try {
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/uploads', {
+        method: 'POST',
+        body: fd
+      });
+      res.previewUrl = previewUrl;
+      state.attachments.push(res);
+      renderAttachments();
+    } catch (e) {
+      if (previewUrl) { try { URL.revokeObjectURL(previewUrl); } catch (e2) { /* ignore */ } }
+      toast('上传失败 ' + file.name + '：' + e.message, 'error');
+    }
+  }
+}
+
+/* voice */
+let activeRecognition = null;
+
+function startVoiceInput() {
+  if (window.GrockNative && typeof window.GrockNative.startVoiceInput === 'function') {
+    try { window.GrockNative.startVoiceInput(); return; } catch (e) { /* fall through */ }
+  }
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    toast('当前浏览器不支持语音识别', 'error');
+    return;
+  }
+  try {
+    if (activeRecognition) {
+      activeRecognition.stop();
+      activeRecognition = null;
+      dom.voiceBtn.classList.remove('listening');
+      return;
+    }
+    const rec = new SpeechRecognition();
+    activeRecognition = rec;
+    rec.lang = navigator.language || 'zh-CN';
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.continuous = false;
+    rec.onresult = (ev) => {
+      let text = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) text += ev.results[i][0].transcript;
+      window.__grockOnVoiceResult(text);
+    };
+    rec.onend = () => {
+      activeRecognition = null;
+      dom.voiceBtn.classList.remove('listening');
+    };
+    rec.onerror = () => {
+      activeRecognition = null;
+      dom.voiceBtn.classList.remove('listening');
+      toast('语音识别失败', 'error');
+    };
+    dom.voiceBtn.classList.add('listening');
+    rec.start();
+  } catch (e) {
+    activeRecognition = null;
+    toast('无法启动语音输入', 'error');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* token unlock                                                        */
+/* ------------------------------------------------------------------ */
+
+function showUnlock(message) {
+  if (!dom.unlockModal) return;
+  if (!dom.unlockModal.hidden) {
+    if (message) { dom.unlockError.textContent = message; dom.unlockError.hidden = false; }
+    return;
+  }
+  dom.unlockModal.hidden = false;
+  dom.unlockInput.value = '';
+  dom.unlockError.hidden = !message;
+  dom.unlockError.textContent = message || '';
+  setTimeout(() => { try { dom.unlockInput.focus(); } catch (e) { /* ignore */ } }, 80);
+}
+
+async function submitUnlock() {
+  const value = dom.unlockInput.value.trim();
+  if (!value) {
+    dom.unlockError.textContent = '请输入 Token';
+    dom.unlockError.hidden = false;
+    return;
+  }
+  dom.unlockBtn.disabled = true;
+  try {
+    let ok = false;
+    try {
+      const check = await fetch('/api/auth/verify?token=' + encodeURIComponent(value), { cache: 'no-store' });
+      if (check.ok) {
+        const body = await check.json();
+        ok = !!body.ok;
+      } else {
+        ok = check.status !== 401;
+      }
+    } catch (e) {
+      ok = false;
+    }
+    if (!ok) {
+      dom.unlockError.textContent = 'Token 不正确，请重试';
+      dom.unlockError.hidden = false;
+      return;
+    }
+    setToken(value);
+    dom.unlockModal.hidden = true;
+    closeWS();
+    state.sessionId = null;
+    state.session = null;
+    state.sessions = [];
+    state.lastSeq = 0;
+    hideBanner();
+    await loadAll();
+  } catch (e) {
+    dom.unlockError.textContent = '无法连接服务器';
+    dom.unlockError.hidden = false;
+  } finally {
+    dom.unlockBtn.disabled = false;
+  }
+}
+
+async function authGate() {
+  try {
+    const res = await fetch('/api/auth/verify', { cache: 'no-store', headers: state.token ? { Authorization: 'Bearer ' + state.token } : {} });
+    if (!res.ok) return true;
+    const body = await res.json();
+    if (body && body.required && !body.ok) {
+      showUnlock('');
+      return false;
+    }
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+
+async function loadAll() {
+  const ok = await loadHealth();
+  if (!ok) return;
+  await ensureDrivers();
+  await ensureDriverConfig(state.newDriver, { silent: true });
+  renderHeader();
+  renderChips();
+  for (const d of driverList()) {
+    if (String(d.id || '').toLowerCase() !== String(state.newDriver || '').toLowerCase()) {
+      ensureDriverConfig(d.id, { silent: true });
+    }
+  }
+  await loadSessions();
+  const deep = parseHashSession();
+  if (deep) {
+    await openSession(deep);
+    return;
+  }
+  setWelcome(true);
+  restoreDraft(null);
+}
+
+/* ------------------------------------------------------------------ */
+/* global bridge callbacks                                             */
+/* ------------------------------------------------------------------ */
+
+window.__grockOnVoiceResult = function (text) {
+  if (typeof text !== 'string') return;
+  const clean = text.trim();
+  if (!clean) return;
+  const current = dom.promptInput.value;
+  dom.promptInput.value = current ? current.replace(/\s*$/, ' ') + clean : clean;
+  dom.promptInput.focus();
+  const end = dom.promptInput.value.length;
+  try { dom.promptInput.setSelectionRange(end, end); } catch (e) { /* ignore */ }
+  resizeInput();
+  updateSendEnabled();
+  saveCurrentDraft();
+  buzz(18);
+};
+
+window.__grockOpenSession = function (sessionId) {
+  const id = String(sessionId || '').trim();
+  if (!id) return;
+  if (state.sessions.some((s) => s.id === id)) {
+    openSession(id);
+    return;
+  }
+  loadSessions().then(() => openSession(id)).catch(() => openSession(id));
+};
+
+window.__grockHandleBack = function () {
+  if (dom.lightbox && !dom.lightbox.hidden) { closeLightbox(); return true; }
+  if (dom.filePreviewModal && !dom.filePreviewModal.hidden) { closeFilePreview(); return true; }
+  if (dom.filesSheet && !dom.filesSheet.hidden) { closeFilesSheet(); return true; }
+  if (dom.sheet && !dom.sheet.hidden) { closeSheet(); return true; }
+  for (const modal of [dom.confirmModal, dom.renameModal, dom.pushModal, dom.dirModal, dom.unlockModal]) {
+    if (modal && !modal.hidden) {
+      if (modal === dom.confirmModal) resolveConfirm(false);
+      else modal.hidden = true;
+      return true;
+    }
+  }
+  if (dom.drawer && dom.drawer.classList.contains('open')) { closeDrawer(); return true; }
+  return false;
+};
+
+window.__grockCloseDrawer = function () {
+  if (dom.drawer && dom.drawer.classList.contains('open')) { closeDrawer(); return true; }
+  return false;
+};
+
+/* ------------------------------------------------------------------ */
+/* image lightbox / file preview / workspace browser                   */
+/* ------------------------------------------------------------------ */
+
+function openLightbox(path, name) {
+  const p = String(path || '');
+  if (!p || !dom.lightbox) return;
+  const remote = /^https?:\/\//i.test(p);
+  dom.lightboxImg.src = remote ? p : fileRawURL(p);
+  dom.lightboxImg.alt = name || baseName(p) || '图片';
+  dom.lightboxName.textContent = name || baseName(p) || '图片';
+  dom.lightboxPath.textContent = p;
+  dom.lightboxDownload.href = remote ? p : fileRawURL(p, true);
+  dom.lightboxDownload.setAttribute('download', name || baseName(p) || 'image');
+  dom.lightbox.hidden = false;
+}
+
+function closeLightbox() {
+  if (!dom.lightbox || dom.lightbox.hidden) return;
+  dom.lightbox.hidden = true;
+  dom.lightboxImg.removeAttribute('src');
+  dom.lightboxImg.removeAttribute('alt');
+}
+
+function fileExtLabel(ext) {
+  const value = String(ext || '').replace(/^\./, '').toUpperCase();
+  return value ? value.slice(0, 4) : 'FILE';
+}
+
+function buildCodeViewer(content, start, end, ext) {
+  const wrap = mk('div', 'code-viewer');
+  const lines = String(content === undefined || content === null ? '' : content).split('\n');
+  let firstHl = null;
+  lines.forEach((line, idx) => {
+    const no = idx + 1;
+    const row = mk('div', 'code-row');
+    if (start && no >= start && no <= end) {
+      row.classList.add('hl');
+      if (!firstHl) firstHl = row;
+    }
+    const ln = mk('span', 'code-ln', String(no));
+    const lc = mk('span', 'code-lc');
+    lc.textContent = line.length ? line : ' ';
+    row.appendChild(ln);
+    row.appendChild(lc);
+    wrap.appendChild(row);
+  });
+  if (!lines.length) {
+    const row = mk('div', 'code-row');
+    row.appendChild(mk('span', 'code-ln', '1'));
+    row.appendChild(mk('span', 'code-lc', ' '));
+    wrap.appendChild(row);
+  }
+  if (firstHl) {
+    requestAnimationFrame(() => {
+      try {
+        const body = dom.filePreviewBody;
+        if (body) body.scrollTop = Math.max(0, firstHl.offsetTop - 64);
+      } catch (e) { /* ignore */ }
+    });
+  }
+  return wrap;
+}
+
+function renderFilePreview() {
+  const cur = state.filePreview;
+  if (!cur || !cur.data || !dom.filePreviewBody) return;
+  const d = cur.data;
+  const range = cur.start ? ':L' + cur.start + (cur.end && cur.end !== cur.start ? '-L' + cur.end : '') : '';
+  dom.filePreviewName.textContent = d.name || baseName(cur.path || '');
+  dom.filePreviewPath.textContent = (d.path || cur.path || '') + range + ' · ' + humanSize(d.size) + (d.truncated ? ' · 已截断' : '');
+  dom.filePreviewModeBtn.hidden = !(d.isMarkdown && d.isText);
+  dom.filePreviewModeBtn.textContent = cur.mode === 'source' ? '预览' : '源码';
+  dom.filePreviewCopyBtn.hidden = !(d.isText || d.isImage);
+  dom.filePreviewDownloadBtn.href = fileRawURL(cur.path, true);
+  dom.filePreviewDownloadBtn.setAttribute('download', d.name || baseName(cur.path));
+  dom.filePreviewBody.innerHTML = '';
+
+  if (d.isImage) {
+    const card = mk('div', 'preview-image');
+    const img = mk('img');
+    img.dataset.lightboxPath = d.path || cur.path;
+    img.dataset.fileName = d.name || baseName(cur.path);
+    img.alt = d.name || '';
+    img.src = fileRawURL(d.path || cur.path);
+    card.appendChild(img);
+    card.appendChild(mk('div', 'preview-hint', '点击图片查看大图 · ' + humanSize(d.size)));
+    dom.filePreviewBody.appendChild(card);
+    return;
+  }
+
+  if (d.isText && d.isMarkdown && cur.mode !== 'source') {
+    const wrap = mk('div', 'file-markdown md');
+    wrap.innerHTML = renderMarkdown(d.content || '');
+    decorateRendered(wrap);
+    dom.filePreviewBody.appendChild(wrap);
+    if (d.truncated) dom.filePreviewBody.appendChild(mk('div', 'file-note', '文件较大，仅显示前 512 KiB。'));
+    return;
+  }
+
+  if (d.isText) {
+    if (d.truncated) dom.filePreviewBody.appendChild(mk('div', 'file-note', '文件较大，仅显示前 512 KiB。'));
+    dom.filePreviewBody.appendChild(buildCodeViewer(d.content || '', cur.start, cur.end, d.ext));
+    return;
+  }
+
+  const box = mk('div', 'file-binary');
+  box.appendChild(mk('div', 'file-binary-icon', fileExtLabel(d.ext)));
+  box.appendChild(mk('div', 'file-binary-name', d.name || baseName(cur.path)));
+  box.appendChild(mk('div', 'file-binary-meta', humanSize(d.size) + ' · 二进制文件，无法内联预览'));
+  const dl = mk('a', 'btn primary sm', '下载文件');
+  dl.href = fileRawURL(cur.path, true);
+  dl.setAttribute('download', d.name || baseName(cur.path));
+  box.appendChild(dl);
+  dom.filePreviewBody.appendChild(box);
+}
+
+async function openFilePreview(path, opts) {
+  const p = String(path || '');
+  if (!p) return;
+  const o = opts || {};
+  const start = Number(o.lineStart || 0) || 0;
+  const end = Number(o.lineEnd || start) || start;
+  state.filePreview = { kind: 'file', path: p, start: start, end: end, mode: 'preview', data: null };
+  dom.filePreviewModal.hidden = false;
+  dom.filePreviewName.textContent = o.name || baseName(p);
+  dom.filePreviewPath.textContent = p;
+  dom.filePreviewModeBtn.hidden = true;
+  dom.filePreviewCopyBtn.hidden = true;
+  dom.filePreviewDownloadBtn.href = fileRawURL(p, true);
+  dom.filePreviewDownloadBtn.setAttribute('download', o.name || baseName(p));
+  dom.filePreviewBody.innerHTML = '<div class="file-loading">加载预览…</div>';
+  let data;
+  try {
+    data = await api('/api/files/preview?path=' + encodeURIComponent(p));
+  } catch (e) {
+    if (!state.filePreview || state.filePreview.path !== p) return;
+    dom.filePreviewBody.innerHTML = '';
+    dom.filePreviewBody.appendChild(mk('div', 'file-error', (e && e.status === 403) ? '无权访问该文件' : '无法预览：' + (e && e.message ? e.message : '未知错误')));
+    const dl = mk('a', 'btn primary sm', '下载文件');
+    dl.href = fileRawURL(p, true);
+    dl.setAttribute('download', baseName(p));
+    dom.filePreviewBody.appendChild(dl);
+    return;
+  }
+  if (!state.filePreview || state.filePreview.path !== p) return;
+  state.filePreview.data = data;
+  renderFilePreview();
+}
+
+function closeFilePreview() {
+  if (!dom.filePreviewModal || dom.filePreviewModal.hidden) return;
+  dom.filePreviewModal.hidden = true;
+  dom.filePreviewBody.innerHTML = '';
+  state.filePreview = null;
+}
+
+function toggleFilePreviewMode() {
+  const cur = state.filePreview;
+  if (!cur || !cur.data || !cur.data.isMarkdown) return;
+  cur.mode = cur.mode === 'source' ? 'preview' : 'source';
+  renderFilePreview();
+  dom.filePreviewBody.scrollTop = 0;
+}
+
+function copyFilePreview() {
+  const cur = state.filePreview;
+  if (!cur) return;
+  if (cur.kind === 'diff') {
+    copyText((cur.data && cur.data.diff) || '');
+    return;
+  }
+  if (cur.data && cur.data.isText) copyText(cur.data.content || '');
+  else copyText(cur.path || '');
+}
+
+function filesStartDir() {
+  return (state.session && state.session.cwd) || state.newCwd || state.filesRoot || '';
+}
+
+function applyFilesTabUi(tab) {
+  const git = tab === 'git';
+  if (dom.filesTabFiles) {
+    dom.filesTabFiles.classList.toggle('active', !git);
+    dom.filesTabFiles.setAttribute('aria-selected', git ? 'false' : 'true');
+  }
+  if (dom.filesTabGit) {
+    dom.filesTabGit.classList.toggle('active', git);
+    dom.filesTabGit.setAttribute('aria-selected', git ? 'true' : 'false');
+  }
+  if (dom.filesNav) dom.filesNav.hidden = git;
+  if (dom.filesList) dom.filesList.hidden = git;
+  if (dom.gitView) dom.gitView.hidden = !git;
+}
+
+function setFilesTab(tab) {
+  const wanted = tab === 'git' ? 'git' : 'files';
+  const changed = state.filesTab !== wanted;
+  state.filesTab = wanted;
+  applyFilesTabUi(wanted);
+  if (wanted === 'git') {
+    loadGitStatus(state.filesDir || filesStartDir() || state.filesRoot).catch(() => {});
+  } else if (changed || !state.filesDir) {
+    loadFilesDir(state.filesDir || filesStartDir() || state.filesRoot).catch(() => {});
+  }
+}
+
+async function openFilesSheet(dir, tab) {
+  if (!dom.filesSheet) return;
+  const wanted = tab === 'git' ? 'git' : 'files';
+  state.filesTab = wanted;
+  dom.filesSheet.hidden = false;
+  applyFilesTabUi(wanted);
+  if (wanted === 'git') {
+    dom.gitSummary.innerHTML = '';
+    dom.gitList.innerHTML = '<div class="file-loading">加载 Git 改动…</div>';
+  } else {
+    dom.filesList.innerHTML = '<div class="file-loading">加载工作区…</div>';
+  }
+  try {
+    if (!state.filesRoot) {
+      const rootData = await api('/api/files/tree');
+      state.filesRoot = ((rootData && rootData.dir) || '').replace(/\/+$/, '') || '/';
+    }
+    if (dir) state.filesDir = dir;
+    if (wanted === 'git') {
+      await loadGitStatus(dir || state.filesDir || filesStartDir() || state.filesRoot);
+    } else {
+      await loadFilesDir(dir || state.filesDir || filesStartDir() || state.filesRoot);
+    }
+  } catch (e) {
+    if (wanted === 'git') {
+      dom.gitList.innerHTML = '';
+      dom.gitList.appendChild(mk('div', 'git-error', '无法打开 Git 视图：' + (e && e.message ? e.message : '未知错误')));
+    } else {
+      dom.filesList.innerHTML = '';
+      dom.filesList.appendChild(mk('div', 'file-error', '无法打开工作区：' + (e && e.message ? e.message : '未知错误')));
+    }
+  }
+}
+
+function closeFilesSheet() {
+  if (!dom.filesSheet || dom.filesSheet.hidden) return;
+  dom.filesSheet.hidden = true;
+  dom.filesList.innerHTML = '';
+  dom.gitSummary.innerHTML = '';
+  dom.gitList.innerHTML = '';
+}
+
+function gitStatusClass(status, untracked) {
+  const st = String(status || '').toUpperCase();
+  if (untracked || st === '?') return 'a';
+  if (st === 'D') return 'd';
+  if (st === 'M') return 'm';
+  if (st === 'A') return 'a';
+  if (st === 'R' || st === 'C') return 'r';
+  return '';
+}
+
+function renderGitStatus(data) {
+  if (!dom.gitSummary || !dom.gitList) return;
+  dom.gitSummary.innerHTML = '';
+  dom.gitList.innerHTML = '';
+  if (!data || !data.isRepo) {
+    dom.gitList.appendChild(mk('div', 'git-empty', '该目录不是 Git 仓库，或暂时无法读取版本信息。'));
+    return;
+  }
+  const branch = String(data.branch || 'detached');
+  const files = Array.isArray(data.files) ? data.files : [];
+  const branchEl = mk('span', 'git-branch');
+  branchEl.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.4"/><circle cx="6" cy="18" r="2.4"/><circle cx="18" cy="8" r="2.4"/><path d="M6 8.4v7.2M8.4 6h4a3 3 0 0 1 3 3v6.4"/></svg>';
+  branchEl.appendChild(mk('span', null, branch));
+  dom.gitSummary.appendChild(branchEl);
+  dom.gitSummary.appendChild(mk('span', 'git-count', files.length ? files.length + ' 个变更文件' : '工作区干净'));
+  if (!files.length) {
+    dom.gitList.appendChild(mk('div', 'git-empty', '工作区干净，无未提交改动。'));
+    return;
+  }
+  files.forEach((file) => {
+    const path = String(file.path || '');
+    const status = String(file.status || (file.untracked ? '?' : 'M'));
+    const cls = gitStatusClass(status, !!file.untracked);
+    const row = mk('button', 'git-row');
+    row.type = 'button';
+    row.appendChild(mk('span', 'git-badge' + (cls ? ' ' + cls : ''), status));
+    const main = mk('span', 'git-main');
+    main.appendChild(mk('span', 'git-path', path));
+    const stats = mk('span', 'git-stats');
+    stats.appendChild(mk('span', 'git-add', '+' + String(Number(file.added) || 0)));
+    stats.appendChild(mk('span', 'git-del', '-' + String(Number(file.deleted) || 0)));
+    main.appendChild(stats);
+    row.appendChild(main);
+    row.appendChild(mk('span', 'file-chevron', '›'));
+    row.addEventListener('click', () => { openGitDiff(file, state.gitDir); });
+    dom.gitList.appendChild(row);
+  });
+}
+
+async function loadGitStatus(dir) {
+  const target = dir || state.filesDir || filesStartDir() || state.filesRoot || '';
+  state.gitDir = target;
+  if (dom.gitList) dom.gitList.innerHTML = '<div class="file-loading">加载 Git 改动…</div>';
+  if (dom.gitSummary) dom.gitSummary.innerHTML = '';
+  try {
+    const data = await api('/api/files/git?dir=' + encodeURIComponent(target));
+    if (state.filesTab !== 'git' || !dom.filesSheet || dom.filesSheet.hidden) return;
+    state.gitData = data;
+    renderGitStatus(data);
+  } catch (e) {
+    if (state.filesTab !== 'git') return;
+    dom.gitList.innerHTML = '';
+    dom.gitList.appendChild(mk('div', 'git-error', '读取 Git 状态失败：' + (e && e.message ? e.message : '未知错误')));
+  }
+}
+
+async function openGitDiff(file, dir) {
+  const rel = String((file && file.path) || '');
+  if (!rel) return;
+  const targetDir = dir || state.gitDir || state.filesDir || filesStartDir() || '';
+  const full = String((file && file.fullPath) || '');
+  state.filePreview = { kind: 'diff', path: full || rel, rel: rel, dir: targetDir, data: null };
+  dom.filePreviewModal.hidden = false;
+  dom.filePreviewName.textContent = baseName(rel);
+  dom.filePreviewPath.textContent = rel + ' · Diff';
+  dom.filePreviewModeBtn.hidden = true;
+  dom.filePreviewCopyBtn.hidden = false;
+  dom.filePreviewDownloadBtn.href = fileRawURL(full || joinFsPath(targetDir, rel), true);
+  dom.filePreviewDownloadBtn.setAttribute('download', baseName(rel));
+  dom.filePreviewBody.innerHTML = '<div class="file-loading">加载 Diff…</div>';
+  try {
+    const q = new URLSearchParams();
+    q.set('dir', targetDir || '');
+    q.set('path', rel);
+    const data = await api('/api/files/git?' + q.toString());
+    if (!state.filePreview || state.filePreview.kind !== 'diff' || state.filePreview.rel !== rel) return;
+    state.filePreview.data = data;
+    renderDiffPreview(data);
+  } catch (e) {
+    if (!state.filePreview || state.filePreview.kind !== 'diff') return;
+    dom.filePreviewBody.innerHTML = '';
+    dom.filePreviewBody.appendChild(mk('div', 'file-error', (e && e.status === 403) ? '无权查看该文件改动' : '无法读取 Diff：' + (e && e.message ? e.message : '未知错误')));
+  }
+}
+
+function renderDiffPreview(data) {
+  const d = data || {};
+  const cur = state.filePreview || {};
+  const rel = String(d.path || cur.rel || '');
+  dom.filePreviewName.textContent = baseName(rel);
+  dom.filePreviewPath.textContent = rel + ' · ' + String(d.status || 'Diff') + (d.truncated ? ' · 已截断' : '');
+  dom.filePreviewModeBtn.hidden = true;
+  dom.filePreviewCopyBtn.hidden = false;
+  dom.filePreviewDownloadBtn.href = fileRawURL(d.fullPath || cur.path || rel, true);
+  dom.filePreviewDownloadBtn.setAttribute('download', baseName(rel));
+  dom.filePreviewBody.innerHTML = '';
+  const diff = String(d.diff || '');
+  if (!diff.trim()) {
+    dom.filePreviewBody.appendChild(mk('div', 'diff-empty', '该文件没有可显示的差异内容。'));
+    return;
+  }
+  const wrap = mk('div', 'diff-view');
+  for (const rawLine of diff.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    let cls = '';
+    let sign = ' ';
+    let text = line;
+    if (/^(diff --git|index |\+\+\+|^--- |new file|deleted file|similarity|rename |old mode|new mode)/.test(line)) {
+      cls = 'file';
+    } else if (/^@@/.test(line)) {
+      cls = 'hunk';
+    } else if (/^\+/.test(line)) {
+      cls = 'add';
+      sign = '+';
+      text = line.slice(1);
+    } else if (/^-/.test(line)) {
+      cls = 'del';
+      sign = '-';
+      text = line.slice(1);
+    }
+    const row = mk('div', 'diff-line' + (cls ? ' ' + cls : ''));
+    row.appendChild(mk('span', 'diff-sign', sign));
+    row.appendChild(mk('span', 'diff-text', text));
+    wrap.appendChild(row);
+  }
+  dom.filePreviewBody.appendChild(wrap);
+  if (d.truncated) dom.filePreviewBody.appendChild(mk('div', 'file-note', 'Diff 较大，仅显示前 256 KiB。'));
+}
+
+async function loadFilesDir(dir) {
+  let data;
+  try {
+    const q = new URLSearchParams();
+    if (dir) q.set('dir', dir);
+    data = await api('/api/files/tree?' + q.toString());
+  } catch (e) {
+    toast('读取目录失败：' + (e && e.message ? e.message : '未知错误'), 'error');
+    return;
+  }
+  if (!dom.filesSheet || dom.filesSheet.hidden) return;
+  state.filesDir = (data && data.dir) || dir || '';
+  state.filesParent = (data && data.parent) || '';
+  dom.filesDirLabel.textContent = state.filesDir;
+  renderFilesCrumbs();
+  renderFilesList((data && data.entries) || []);
+}
+
+function renderFilesCrumbs() {
+  const root = (state.filesRoot || state.filesDir || '').replace(/\/+$/, '') || '/';
+  const current = state.filesDir || '';
+  let rel = '';
+  if (current === root || current === root + '/') rel = '';
+  else if (current.startsWith(root === '/' ? '/' : root + '/')) rel = current.slice(root === '/' ? 1 : root.length);
+  dom.filesCrumbs.innerHTML = '';
+  const rootBtn = mk('button', 'crumb', '/');
+  rootBtn.type = 'button';
+  rootBtn.addEventListener('click', () => { loadFilesDir(root).catch(() => {}); });
+  dom.filesCrumbs.appendChild(rootBtn);
+  let acc = root === '/' ? '' : root;
+  rel.split('/').filter(Boolean).forEach((seg) => {
+    acc = acc + '/' + seg;
+    const b = mk('button', 'crumb', seg);
+    b.type = 'button';
+    const target = acc;
+    b.addEventListener('click', () => { loadFilesDir(target).catch(() => {}); });
+    dom.filesCrumbs.appendChild(b);
+  });
+  try { dom.filesCrumbs.scrollLeft = dom.filesCrumbs.scrollWidth; } catch (e) { /* ignore */ }
+}
+
+function renderFilesList(entries) {
+  dom.filesList.innerHTML = '';
+  dom.filesUpBtn.disabled = !state.filesParent;
+  if (!entries.length) {
+    dom.filesList.appendChild(mk('div', 'sheet-note', '这个目录是空的。'));
+    return;
+  }
+  entries.forEach((ent) => {
+    const row = mk('button', 'file-row' + (ent.isDir ? ' dir' : ''));
+    row.type = 'button';
+    const icon = mk('span', 'file-icon', ent.isDir ? '📁' : (ent.isImage ? '🖼' : fileExtLabel(ent.ext)));
+    row.appendChild(icon);
+    const main = mk('span', 'file-main');
+    main.appendChild(mk('span', 'file-name', ent.name || ''));
+    const bits = [];
+    if (ent.isDir) bits.push('文件夹');
+    else {
+      bits.push(humanSize(ent.size));
+      if (ent.isImage) bits.push('图片');
+    }
+    if (ent.modifiedAt) bits.push(formatWhen(ent.modifiedAt));
+    main.appendChild(mk('span', 'file-meta', bits.filter(Boolean).join(' · ')));
+    row.appendChild(main);
+    if (ent.isDir) row.appendChild(mk('span', 'file-chevron', '›'));
+    row.addEventListener('click', () => {
+      if (ent.isDir) { loadFilesDir(ent.path).catch(() => {}); return; }
+      if (ent.isImage) { openLightbox(ent.path, ent.name); return; }
+      openFilePreview(ent.path, { name: ent.name });
+    });
+    dom.filesList.appendChild(row);
+  });
+}
+
+function bindMediaEvents() {
+  document.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const lb = target.closest('[data-lightbox-path]');
+    if (lb) {
+      e.preventDefault();
+      openLightbox(lb.getAttribute('data-lightbox-path'), lb.getAttribute('data-file-name') || '');
+      return;
+    }
+    const fp = target.closest('[data-file-path]');
+    if (fp) {
+      e.preventDefault();
+      const start = Number(fp.dataset.lineStart || 0) || 0;
+      const end = Number(fp.dataset.lineEnd || start) || start;
+      openFilePreview(fp.getAttribute('data-file-path'), {
+        lineStart: start,
+        lineEnd: end,
+        name: fp.getAttribute('data-file-name') || ''
+      });
+    }
+  });
+  document.addEventListener('error', (e) => {
+    const t = e.target;
+    if (!t || t.tagName !== 'IMG') return;
+    if (t.classList.contains('md-img') || t.classList.contains('gallery-img')) t.remove();
+  }, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* overlays / plumbing                                                 */
+/* ------------------------------------------------------------------ */
+
+function startNewChat() {
+  saveCurrentDraft();
+  closeWS();
+  state.sessionId = null;
+  state.session = null;
+  state.lastSeq = 0;
+  state.busy = false;
+  state.attachments = [];
+  state.streamBubbles = { text: null, thought: null };
+  state.toolCards.clear();
+  state.permCards.clear();
+  state.pendingPerms.clear();
+  state.authoritativeStatus = '';
+  state.pendingPrompt = null;
+  state.contextUsage = null;
+  state.historySessionId = '';
+  state.historyOldestSeq = 0;
+  state.historyHasMore = false;
+  state.historyLoading = false;
+  state.filesDir = '';
+  state.gitDir = '';
+  state.gitData = null;
+  renderContextUsage();
+  renderAttachments();
+  dom.messages.innerHTML = '';
+  clearHash();
+  setWelcome(true);
+  applyStatus('idle');
+  renderSessions();
+  renderHeader();
+  renderChips();
+  restoreDraft(null);
+  try { dom.promptInput.focus(); } catch (e) { /* ignore */ }
+}
+
+function openDrawer() {
+  dom.drawer.classList.add('open');
+  dom.scrim.hidden = false;
+  renderSessions();
+}
+
+function closeDrawer() {
+  dom.drawer.classList.remove('open');
+  dom.scrim.hidden = true;
+}
+
+function confirmAction(title, text, okText) {
+  return new Promise((resolve) => {
+    dom.confirmTitle.textContent = title || '确认';
+    dom.confirmText.textContent = text || '';
+    dom.confirmOk.textContent = okText || '确认';
+    dom.confirmModal.hidden = false;
+    state.confirmResolve = resolve;
+  });
+}
+
+function resolveConfirm(value) {
+  if (typeof state.confirmResolve === 'function') {
+    const resolve = state.confirmResolve;
+    state.confirmResolve = null;
+    resolve(value);
+  }
+  dom.confirmModal.hidden = true;
+}
+
+function updateApkLink() {
+  const href = '/download/grock.apk' + (state.token ? '?token=' + encodeURIComponent(state.token) : '');
+  if (dom.drawerApkBtn) dom.drawerApkBtn.href = href;
+}
+
+/* ------------------------------------------------------------------ */
+/* bootstrap                                                           */
+/* ------------------------------------------------------------------ */
+
+function bindEvents() {
+  dom.menuBtn.addEventListener('click', openDrawer);
+  dom.scrim.addEventListener('click', closeDrawer);
+  dom.drawerNewBtn.addEventListener('click', () => { closeDrawer(); startNewChat(); });
+  dom.drawerImportBtn.addEventListener('click', () => { closeDrawer(); openImportSessions(); });
+  dom.sessionSearch.addEventListener('input', () => {
+    state.sessionSearch = dom.sessionSearch.value || '';
+    renderSessions();
+  });
+  dom.newChatBtn.addEventListener('click', startNewChat);
+  dom.moreBtn.addEventListener('click', openMoreMenu);
+  dom.filesBtn.addEventListener('click', () => { openFilesSheet(); });
+  dom.titleBtn.addEventListener('click', () => { if (state.sessionId) openAllConfig(); else openChipSheet('model'); });
+
+  dom.modelChip.addEventListener('click', () => openChipSheet('model'));
+  dom.thoughtChip.addEventListener('click', () => openChipSheet('thought_level'));
+  dom.modeChip.addEventListener('click', () => openChipSheet('mode'));
+  dom.contextMeter.addEventListener('click', () => {
+    const detail = contextUsageDetail();
+    if (detail) toast(detail);
+  });
+
+  dom.welcomeDirBtn.addEventListener('click', openDirPicker);
+  dom.slashBtn.addEventListener('click', openSlashSheet);
+  dom.attachBtn.addEventListener('click', () => dom.fileInput.click());
+  dom.fileInput.addEventListener('change', () => {
+    const files = Array.from(dom.fileInput.files || []);
+    dom.fileInput.value = '';
+    if (files.length) uploadFiles(files);
+  });
+  dom.voiceBtn.addEventListener('click', startVoiceInput);
+  dom.sendBtn.addEventListener('click', sendPrompt);
+  dom.stopBtn.addEventListener('click', stopTurn);
+  dom.promptInput.addEventListener('input', () => {
+    resizeInput();
+    updateSendEnabled();
+    saveCurrentDraft();
+    if (dom.promptInput.value === '/') openSlashSheet();
+  });
+  // Tap anywhere on the blank card surface to focus the textarea.
+  dom.composer.addEventListener('click', (ev) => {
+    if (ev.target.closest('button, a, textarea, input, .attachment')) return;
+    try { dom.promptInput.focus({ preventScroll: true }); } catch (e) { dom.promptInput.focus(); }
+  });
+
+  syncComposerInputMode();
+  // Mobile/native: Enter inserts a newline; desktop: Enter sends, Shift+Enter breaks.
+  dom.promptInput.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' || ev.shiftKey || ev.isComposing || ev.keyCode === 229) return;
+    if (isMobileComposer()) return;
+    ev.preventDefault();
+    sendPrompt();
+  });
+
+  dom.sheet.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-close-sheet]')) closeSheet();
+  });
+
+  document.addEventListener('click', (ev) => {
+    const closer = ev.target.closest('[data-close]');
+    if (!closer) return;
+    const modal = closer.closest('.modal');
+    if (modal) {
+      if (modal === dom.confirmModal) resolveConfirm(false);
+      else modal.hidden = true;
+    }
+  });
+  for (const modal of [dom.renameModal, dom.pushModal, dom.dirModal, dom.confirmModal]) {
+    modal.addEventListener('click', (ev) => {
+      if (ev.target !== modal) return;
+      if (modal === dom.confirmModal) resolveConfirm(false);
+      else modal.hidden = true;
+    });
+  }
+
+  dom.renameSaveBtn.addEventListener('click', saveRename);
+  dom.renameInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); saveRename(); } });
+  dom.confirmCancel.addEventListener('click', () => resolveConfirm(false));
+  dom.confirmOk.addEventListener('click', () => resolveConfirm(true));
+
+  dom.pushSaveBtn.addEventListener('click', async () => {
+    try { await savePushSettings(false); } catch (e) { toast('保存失败：' + e.message, 'error'); }
+  });
+  dom.pushTestBtn.addEventListener('click', async () => {
+    const btn = dom.pushTestBtn;
+    btn.disabled = true;
+    try {
+      try { await savePushSettings(true); } catch (e) { /* keep testing current */ }
+      const res = await api('/api/settings/push/test', { method: 'POST', body: {} });
+      const sent = res && Array.isArray(res.sent) ? res.sent.join(', ') : 'ok';
+      toast('测试推送已发送：' + sent);
+    } catch (e) {
+      toast('测试失败：' + e.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  dom.dirGo.addEventListener('click', () => browseDir(dom.dirInput.value.trim()));
+  dom.dirUp.addEventListener('click', () => { if (state.dirParent) browseDir(state.dirParent); });
+  dom.dirInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); browseDir(dom.dirInput.value.trim()); } });
+  dom.dirChooseBtn.addEventListener('click', chooseDir);
+
+  dom.unlockBtn.addEventListener('click', submitUnlock);
+  dom.unlockInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); submitUnlock(); } });
+
+  dom.drawerUsageBtn.addEventListener('click', () => { closeDrawer(); openUsageSheet(); });
+  dom.drawerPushBtn.addEventListener('click', () => { closeDrawer(); openPushSettings(); });
+  dom.drawerNativeBtn.addEventListener('click', () => {
+    try { window.GrockNative.openSettings(); } catch (e) { toast('无法打开原生设置', 'error'); }
+  });
+
+  dom.lightboxCloseBtn.addEventListener('click', closeLightbox);
+  dom.lightbox.addEventListener('click', (ev) => {
+    if (ev.target === dom.lightbox || ev.target === dom.lightboxStage) closeLightbox();
+  });
+  dom.filePreviewCloseBtn.addEventListener('click', closeFilePreview);
+  dom.filePreviewModeBtn.addEventListener('click', toggleFilePreviewMode);
+  dom.filePreviewCopyBtn.addEventListener('click', copyFilePreview);
+  dom.filePreviewModal.addEventListener('click', (ev) => { if (ev.target === dom.filePreviewModal) closeFilePreview(); });
+  dom.filesCloseBtn.addEventListener('click', closeFilesSheet);
+  dom.filesSheet.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-close-files]')) closeFilesSheet();
+  });
+  dom.filesUpBtn.addEventListener('click', () => {
+    if (state.filesParent) loadFilesDir(state.filesParent).catch(() => {});
+  });
+  dom.filesTabFiles.addEventListener('click', () => setFilesTab('files'));
+  dom.filesTabGit.addEventListener('click', () => setFilesTab('git'));
+  bindMediaEvents();
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      if (window.__grockHandleBack()) ev.preventDefault();
+    }
+  });
+
+  dom.messages.addEventListener('click', (ev) => {
+    const copyBtn = ev.target.closest('.copy-code');
+    if (copyBtn) {
+      const key = copyBtn.dataset.codeKey;
+      const code = state.codeStore.get(key);
+      if (code !== undefined) copyText(code);
+    }
+  });
+
+  window.addEventListener('hashchange', () => {
+    const id = parseHashSession();
+    if (id && id !== state.sessionId) window.__grockOpenSession(id);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') { saveCurrentDraft(); return; }
+    if (!state.sessionId) { refreshSessionsSoon(); return; }
+    checkConnectionNow();
+    refreshSessionsSoon();
+  });
+  window.addEventListener('pagehide', saveCurrentDraft);
+  window.addEventListener('beforeunload', saveCurrentDraft);
+  window.addEventListener('online', () => { hideBanner(); checkConnectionNow(); refreshSessionsSoon(); });
+  window.addEventListener('offline', () => showBanner('网络已断开，等待恢复…'));
+}
+
+function initDom() {
+  dom = {
+    main: $('main'),
+    drawer: $('drawer'), scrim: $('scrim'), menuBtn: $('menuBtn'), menuDot: $('menuDot'),
+    sessionList: $('sessionList'), sessionSearch: $('sessionSearch'),
+    drawerNewBtn: $('drawerNewBtn'), drawerImportBtn: $('drawerImportBtn'), drawerUsageBtn: $('drawerUsageBtn'), drawerPushBtn: $('drawerPushBtn'),
+    drawerNativeBtn: $('drawerNativeBtn'), drawerApkBtn: $('drawerApkBtn'), drawerNote: $('drawerNote'),
+    sessionTitle: $('sessionTitle'), agentBadge: $('agentBadge'), modelSummary: $('modelSummary'),
+    connDot: $('connDot'), titleBtn: $('titleBtn'), newChatBtn: $('newChatBtn'), moreBtn: $('moreBtn'),
+    filesBtn: $('filesBtn'),
+    banner: $('banner'), messages: $('messages'), welcome: $('welcome'), welcomeDrivers: $('welcomeDrivers'),
+    welcomeDirBtn: $('welcomeDirBtn'), welcomeDir: $('welcomeDir'), welcomePrompts: $('welcomePrompts'),
+    promptInput: $('promptInput'), attachments: $('attachments'), composer: $('composer'), chips: $('chips'),
+    contextMeter: $('contextMeter'), contextFill: $('contextFill'),
+    modelChip: $('modelChip'), modelChipValue: $('modelChipValue'),
+    thoughtChip: $('thoughtChip'), thoughtChipValue: $('thoughtChipValue'),
+    modeChip: $('modeChip'), modeChipValue: $('modeChipValue'),
+    slashBtn: $('slashBtn'), attachBtn: $('attachBtn'), voiceBtn: $('voiceBtn'),
+    sendBtn: $('sendBtn'), stopBtn: $('stopBtn'), fileInput: $('fileInput'),
+    sheet: $('sheet'), sheetTitle: $('sheetTitle'), sheetBody: $('sheetBody'),
+    renameModal: $('renameModal'), renameInput: $('renameInput'), renameSaveBtn: $('renameSaveBtn'),
+    pushModal: $('pushModal'), pushEnabled: $('pushEnabled'), pushBark: $('pushBark'), pushNtfy: $('pushNtfy'),
+    pushWebhook: $('pushWebhook'), pushOnPermission: $('pushOnPermission'), pushOnTurnDone: $('pushOnTurnDone'),
+    pushDelay: $('pushDelay'), pushSaveBtn: $('pushSaveBtn'), pushTestBtn: $('pushTestBtn'),
+    dirModal: $('dirModal'), dirUp: $('dirUp'), dirInput: $('dirInput'), dirGo: $('dirGo'),
+    dirList: $('dirList'), dirChooseBtn: $('dirChooseBtn'),
+    unlockModal: $('unlockModal'), unlockInput: $('unlockInput'), unlockBtn: $('unlockBtn'), unlockError: $('unlockError'),
+    confirmModal: $('confirmModal'), confirmTitle: $('confirmTitle'), confirmText: $('confirmText'),
+    confirmOk: $('confirmOk'), confirmCancel: $('confirmCancel'),
+    toast: $('toast'), versionLine: $('versionLine'),
+    lightbox: $('lightbox'), lightboxStage: $('lightboxStage'), lightboxImg: $('lightboxImg'),
+    lightboxName: $('lightboxName'), lightboxPath: $('lightboxPath'),
+    lightboxDownload: $('lightboxDownload'), lightboxCloseBtn: $('lightboxCloseBtn'),
+    filePreviewModal: $('filePreviewModal'), filePreviewName: $('filePreviewName'),
+    filePreviewPath: $('filePreviewPath'), filePreviewModeBtn: $('filePreviewModeBtn'),
+    filePreviewCopyBtn: $('filePreviewCopyBtn'), filePreviewDownloadBtn: $('filePreviewDownloadBtn'),
+    filePreviewCloseBtn: $('filePreviewCloseBtn'), filePreviewBody: $('filePreviewBody'),
+    filesSheet: $('filesSheet'), filesCloseBtn: $('filesCloseBtn'), filesUpBtn: $('filesUpBtn'),
+    filesCrumbs: $('filesCrumbs'), filesList: $('filesList'), filesDirLabel: $('filesDirLabel'),
+    filesTabFiles: $('filesTabFiles'), filesTabGit: $('filesTabGit'), filesNav: $('filesNav'),
+    gitView: $('gitView'), gitSummary: $('gitSummary'), gitList: $('gitList')
+  };
+}
+
+async function bootstrap() {
+  initDom();
+  resolveToken();
+  bindEvents();
+  updateApkLink();
+  if (state.native) {
+    dom.drawerNativeBtn.hidden = false;
+    dom.drawerApkBtn.hidden = true;
+  }
+  renderHeader();
+  renderChips();
+  renderContextUsage();
+  setWelcome(true);
+  updateSendEnabled();
+  resizeInput();
+
+  if (await authGate()) {
+    await loadAll();
+  }
+
+  state.refreshTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') loadSessions().catch(() => {});
+  }, 30000);
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootstrap);
+} else {
+  bootstrap();
+}

@@ -1,0 +1,30 @@
+# Runtime data, secrets, logs and SQLite DB
+data/
+*.env
+*.db
+*.db-wal
+*.db-shm
+
+# Build artifacts & generated media
+dist/
+generated/
+*.apk
+
+# Android build outputs, local SDK paths & release signing keys
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.jks
+android/*.keystore
+android/*.p12
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Go gateway build artifacts & local test fixtures
+gateway/devfixture
+gateway/grock-gateway

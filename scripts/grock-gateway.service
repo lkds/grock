@@ -1,0 +1,31 @@
+# Grock gateway — systemd unit template.
+#
+# Install:
+#   sudo cp /root/grock/scripts/grock-gateway.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now grock-gateway
+#   journalctl -u grock-gateway -f
+[Unit]
+Description=Grock multi-agent gateway (HTTP + WebSocket + PWA)
+Documentation=https://github.com/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/grock
+Environment=HOME=/root
+EnvironmentFile=-/root/grock/data/gateway.env
+ExecStart=/root/grock/scripts/run-gateway.sh
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=20
+LimitNOFILE=65536
+# The gateway spawns agent CLIs (agy/codex); keep them in the same service
+# cgroup so they are reaped on restart.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

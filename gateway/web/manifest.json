@@ -1,0 +1,30 @@
+{
+  "name": "Grock",
+  "short_name": "Grock",
+  "description": "Obsidian Studio — mobile-first multi-agent console for ACP agents (Antigravity / Codex) on your own server.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "fullscreen", "minimal-ui"],
+  "orientation": "portrait",
+  "theme_color": "#09090B",
+  "background_color": "#09090B",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "categories": ["developer", "productivity", "utilities"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

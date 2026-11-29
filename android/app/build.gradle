@@ -1,0 +1,65 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.grock.mobile'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.grock.mobile"
+        minSdk 26
+        targetSdk 34
+        versionCode 3
+        versionName "2.2.0"
+
+        vectorDrawables.useSupportLibrary = false
+        resConfigs "zh", "en"
+    }
+
+    signingConfigs {
+        release {
+            storeFile rootProject.file("grock-release.jks")
+            // Signing credentials are never committed. Provide them via environment
+            // variables (CI-friendly) or Gradle properties (e.g. in ~/.gradle/gradle.properties).
+            storePassword System.getenv('GROCK_STORE_PASSWORD') ?: findProperty('grock.storePassword') ?: ''
+            keyAlias System.getenv('GROCK_KEY_ALIAS') ?: findProperty('grock.keyAlias') ?: 'grock'
+            keyPassword System.getenv('GROCK_KEY_PASSWORD') ?: findProperty('grock.keyPassword') ?: ''
+            enableV1Signing true
+            enableV2Signing true
+            enableV3Signing true
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-debug"
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.release
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    buildFeatures {
+        buildConfig false
+        resValues false
+    }
+}
+
+dependencies {
+    // Intentionally empty: Grock uses only the Android Framework APIs.
+}
