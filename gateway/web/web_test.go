@@ -549,3 +549,61 @@ func TestUsageAndQuotaFrontend(t *testing.T) {
 		}
 	}
 }
+
+// TestVideoAudioPreviewFrontend pins the mobile media preview feature: chat
+// file chips recognize video/audio paths, assistant turns render compact
+// inline video cards, and the modal embeds native <video>/<audio> players.
+func TestVideoAudioPreviewFrontend(t *testing.T) {
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, want := range []string{
+		`const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|ogv|mkv|avi)$/i;`,
+		`const AUDIO_EXT_RE = /\.(mp3|wav|ogg|oga|opus|m4a|aac|flac)$/i;`,
+		`function extractVideoPaths(text)`,
+		`root.__videoPaths`,
+		`inline-video-list`,
+		`inline-video-card`,
+		`inline-video-bar`,
+		`inline-video-name`,
+		`inline-video-open`,
+		`d.isVideo`,
+		`d.isAudio`,
+		`preview-video`,
+		`preview-audio`,
+		`当前浏览器可能不支持该视频编码，可点击右上角下载`,
+		`removeAttribute('src')`,
+		`'视频'`,
+		`'音频'`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing video/audio preview feature %q", want)
+		}
+	}
+
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`.preview-video`,
+		`.preview-video video`,
+		`.preview-audio`,
+		`.preview-audio audio`,
+		`.inline-video-list`,
+		`.inline-video-card`,
+		`.inline-video-card video`,
+		`.inline-video-bar`,
+		`.inline-video-name`,
+		`.inline-video-open`,
+		`max-height: 62dvh;`,
+		`max-height: 280px;`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing video/audio preview rule %q", want)
+		}
+	}
+}

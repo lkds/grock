@@ -370,6 +370,8 @@ function escapeHtml(value) {
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|avif)$/i;
+const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|ogv|mkv|avi)$/i;
+const AUDIO_EXT_RE = /\.(mp3|wav|ogg|oga|opus|m4a|aac|flac)$/i;
 const FILE_EXT_RE = /\.(md|markdown|txt|log|json|jsonl|ya?ml|toml|ini|conf|sh|bash|zsh|py|go|rs|c|h|cc|cpp|java|kt|ts|tsx|js|jsx|mjs|css|scss|html?|xml|svg|pdf|csv|tsv|sql|env)$/i;
 
 function baseName(p) {
@@ -424,7 +426,7 @@ function localPathFromRef(raw) {
   try { path = decodeURIComponent(s); } catch (e) { /* keep raw */ }
   if (!path || path.startsWith('//')) return '';
   if (path.startsWith('/')) return path;
-  if (!FILE_EXT_RE.test(path) && !IMAGE_EXT_RE.test(path)) return '';
+  if (!FILE_EXT_RE.test(path) && !IMAGE_EXT_RE.test(path) && !VIDEO_EXT_RE.test(path) && !AUDIO_EXT_RE.test(path)) return '';
   return joinFsPath(sessionCwd(), path);
 }
 
@@ -434,7 +436,7 @@ function isLocalFileRef(raw) {
   if (/^(https?:|data:|blob:|mailto:)/i.test(s)) return false;
   const p = s.split('#')[0];
   if (!p || p.startsWith('//')) return false;
-  return FILE_EXT_RE.test(p) || IMAGE_EXT_RE.test(p);
+  return FILE_EXT_RE.test(p) || IMAGE_EXT_RE.test(p) || VIDEO_EXT_RE.test(p) || AUDIO_EXT_RE.test(p);
 }
 
 function fileRawURL(path, download) {
@@ -464,6 +466,9 @@ function renderInlineImage(alt, src) {
   }
   const path = localPathFromRef(raw);
   if (!path) return escapeHtml(alt || raw);
+  if (VIDEO_EXT_RE.test(path) || AUDIO_EXT_RE.test(path)) {
+    return fileChipHtml(escapeHtml(alt || baseName(path)), path);
+  }
   return '<img class="md-img" data-lightbox-path="' + escapeHtml(path) +
     '" data-file-name="' + escapeHtml(baseName(path)) + '" src="' + escapeHtml(fileRawURL(path)) +
     '" alt="' + safeAlt + '" loading="lazy"/>';
@@ -516,7 +521,7 @@ function chipifyTextNode(node) {
   while ((m = PATH_CHIP_RE.exec(text))) {
     const full = m[2];
     const pathOnly = full.replace(/:\d+(?:-\d+)?$/, '');
-    if (!(FILE_EXT_RE.test(pathOnly) || IMAGE_EXT_RE.test(pathOnly))) continue;
+    if (!(FILE_EXT_RE.test(pathOnly) || IMAGE_EXT_RE.test(pathOnly) || VIDEO_EXT_RE.test(pathOnly) || AUDIO_EXT_RE.test(pathOnly))) continue;
     if (/^\/(api|ws|download)\//.test(pathOnly)) continue;
     const start = m.index + m[1].length;
     if (start > last) frag.appendChild(document.createTextNode(text.slice(last, start)));
@@ -571,6 +576,28 @@ function extractImagePaths(text) {
   const absRe = /(?:^|[\s(（\[>"'`])((?:\/(?:[A-Za-z0-9._@+-]+\/)*[A-Za-z0-9._@+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|avif)))(?=$|[\s)）\]"'`.,;:!?，。；：])/gi;
   while ((m = absRe.exec(src))) push(m[1]);
   const relRe = /(?:^|[\s(（\[>"'`])((?:\.{1,2}\/)?(?:[A-Za-z0-9._@+-]+\/)+[A-Za-z0-9._@+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|avif))(?=$|[\s)）\]"'`.,;:!?，。；：])/gi;
+  while ((m = relRe.exec(src))) push(m[1]);
+  return out;
+}
+
+function extractVideoPaths(text) {
+  const src = String(text || '');
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const p = localPathFromRef(raw);
+    if (!p || !VIDEO_EXT_RE.test(p) || seen.has(p)) return;
+    seen.add(p);
+    out.push(p);
+  };
+  let m;
+  const mdRe = /!?\[[^\]]*\]\(([^)\s]+)\)/g;
+  while ((m = mdRe.exec(src))) push(m[1]);
+  const fileRe = /file:\/\/\/[^\s)'"<>]+?\.(?:mp4|m4v|webm|mov|ogv|mkv|avi)(?:[?#][^\s)'"<>]*)?/gi;
+  while ((m = fileRe.exec(src))) push(m[0]);
+  const absRe = /(?:^|[\s(（\[>"'`])((?:\/(?:[A-Za-z0-9._@+-]+\/)*[A-Za-z0-9._@+-]+\.(?:mp4|m4v|webm|mov|ogv|mkv|avi)))(?=$|[\s)）\]"'`.,;:!?，。；：])/gi;
+  while ((m = absRe.exec(src))) push(m[1]);
+  const relRe = /(?:^|[\s(（\[>"'`])((?:\.{1,2}\/)?(?:[A-Za-z0-9._@+-]+\/)+[A-Za-z0-9._@+-]+\.(?:mp4|m4v|webm|mov|ogv|mkv|avi))(?=$|[\s)）\]"'`.,;:!?，。；：])/gi;
   while ((m = relRe.exec(src))) push(m[1]);
   return out;
 }
@@ -807,42 +834,85 @@ function addError(message) {
   scrollBottom(true);
 }
 
-// attachInlineGallery scans a completed assistant message for local image
-// paths mentioned in prose/inline code and renders a gallery below the body.
-// Missing paths disappear silently (the <img> error handler removes them).
+// attachInlineGallery scans a completed assistant message for local image,
+// video and audio paths mentioned in prose/inline code and renders compact
+// preview cards below the body. Missing paths disappear silently (media error
+// handlers remove the card), and Set-based de-duplication keeps streaming or
+// replayed turns from rendering the same asset twice.
 function attachInlineGallery(root, raw) {
   if (!root || !raw) return;
+
   if (!root.__galleryPaths) root.__galleryPaths = new Set();
   const rendered = new Set();
   root.querySelectorAll('.md-img[data-lightbox-path]').forEach((img) => {
     rendered.add(img.getAttribute('data-lightbox-path'));
   });
   const paths = extractImagePaths(raw).filter((p) => !rendered.has(p) && !root.__galleryPaths.has(p));
-  if (!paths.length) return;
-  let gallery = root.querySelector('.inline-gallery');
-  if (!gallery) {
-    gallery = mk('div', 'inline-gallery');
-    const meta = root.querySelector('.msg-meta');
-    if (meta) root.insertBefore(gallery, meta);
-    else root.appendChild(gallery);
+  if (paths.length) {
+    let gallery = root.querySelector('.inline-gallery');
+    if (!gallery) {
+      gallery = mk('div', 'inline-gallery');
+      const meta = root.querySelector('.msg-meta');
+      if (meta) root.insertBefore(gallery, meta);
+      else root.appendChild(gallery);
+    }
+    paths.forEach((path) => {
+      root.__galleryPaths.add(path);
+      const btn = mk('button', 'gallery-item');
+      btn.type = 'button';
+      btn.dataset.lightboxPath = path;
+      btn.dataset.fileName = baseName(path);
+      const img = mk('img');
+      img.loading = 'lazy';
+      img.alt = baseName(path);
+      img.src = fileRawURL(path);
+      img.addEventListener('error', () => {
+        btn.remove();
+        if (gallery && !gallery.children.length) gallery.remove();
+      }, { once: true });
+      btn.appendChild(img);
+      btn.appendChild(mk('span', 'gallery-cap', baseName(path)));
+      gallery.appendChild(btn);
+    });
   }
-  paths.forEach((path) => {
-    root.__galleryPaths.add(path);
-    const btn = mk('button', 'gallery-item');
-    btn.type = 'button';
-    btn.dataset.lightboxPath = path;
-    btn.dataset.fileName = baseName(path);
-    const img = mk('img');
-    img.loading = 'lazy';
-    img.alt = baseName(path);
-    img.src = fileRawURL(path);
-    img.addEventListener('error', () => {
-      btn.remove();
-      if (gallery && !gallery.children.length) gallery.remove();
+
+  if (!root.__videoPaths) root.__videoPaths = new Set();
+  const videos = extractVideoPaths(raw).filter((p) => !root.__videoPaths.has(p));
+  if (!videos.length) return;
+  let list = root.querySelector('.inline-video-list');
+  if (!list) {
+    list = mk('div', 'inline-video-list');
+    const meta = root.querySelector('.msg-meta');
+    if (meta) root.insertBefore(list, meta);
+    else root.appendChild(list);
+  }
+  videos.forEach((path) => {
+    root.__videoPaths.add(path);
+    const card = mk('div', 'inline-video-card');
+    const video = mk('video');
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.src = fileRawURL(path);
+    video.addEventListener('error', () => {
+      card.remove();
+      if (list && !list.children.length) list.remove();
     }, { once: true });
-    btn.appendChild(img);
-    btn.appendChild(mk('span', 'gallery-cap', baseName(path)));
-    gallery.appendChild(btn);
+    card.appendChild(video);
+
+    const bar = mk('div', 'inline-video-bar');
+    bar.appendChild(mk('span', 'inline-video-name', baseName(path)));
+    const open = mk('button', 'inline-video-open', '预览');
+    open.type = 'button';
+    open.dataset.filePath = path;
+    open.dataset.fileName = baseName(path);
+    bar.appendChild(open);
+    const dl = mk('a', 'inline-video-open', '下载');
+    dl.href = fileRawURL(path, true);
+    dl.setAttribute('download', baseName(path));
+    bar.appendChild(dl);
+    card.appendChild(bar);
+    list.appendChild(card);
   });
 }
 
@@ -4157,7 +4227,7 @@ function renderFilePreview() {
   dom.filePreviewPath.textContent = (d.path || cur.path || '') + range + ' · ' + humanSize(d.size) + (d.truncated ? ' · 已截断' : '');
   dom.filePreviewModeBtn.hidden = !(d.isMarkdown && d.isText);
   dom.filePreviewModeBtn.textContent = cur.mode === 'source' ? '预览' : '源码';
-  dom.filePreviewCopyBtn.hidden = !(d.isText || d.isImage);
+  dom.filePreviewCopyBtn.hidden = !(d.isText || d.isImage || d.isVideo || d.isAudio);
   dom.filePreviewDownloadBtn.href = fileRawURL(cur.path, true);
   dom.filePreviewDownloadBtn.setAttribute('download', d.name || baseName(cur.path));
   dom.filePreviewBody.innerHTML = '';
@@ -4171,6 +4241,40 @@ function renderFilePreview() {
     img.src = fileRawURL(d.path || cur.path);
     card.appendChild(img);
     card.appendChild(mk('div', 'preview-hint', '点击图片查看大图 · ' + humanSize(d.size)));
+    dom.filePreviewBody.appendChild(card);
+    return;
+  }
+
+  if (d.isVideo) {
+    const card = mk('div', 'preview-video');
+    const video = mk('video');
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.src = fileRawURL(d.path || cur.path);
+    const fallback = mk('div', 'file-note', '当前浏览器可能不支持该视频编码，可点击右上角下载');
+    fallback.hidden = true;
+    video.addEventListener('error', () => {
+      video.hidden = true;
+      fallback.hidden = false;
+    });
+    card.appendChild(video);
+    card.appendChild(mk('div', 'preview-hint',
+      humanSize(d.size) + ' · ' + String(d.ext || '').replace(/^\./, '').toUpperCase() + ' 视频'));
+    card.appendChild(fallback);
+    dom.filePreviewBody.appendChild(card);
+    return;
+  }
+
+  if (d.isAudio) {
+    const card = mk('div', 'preview-audio');
+    const audio = mk('audio');
+    audio.controls = true;
+    audio.preload = 'metadata';
+    audio.src = fileRawURL(d.path || cur.path);
+    card.appendChild(audio);
+    card.appendChild(mk('div', 'preview-hint',
+      (d.name || baseName(cur.path)) + ' · ' + humanSize(d.size)));
     dom.filePreviewBody.appendChild(card);
     return;
   }
@@ -4236,6 +4340,13 @@ async function openFilePreview(path, opts) {
 
 function closeFilePreview() {
   if (!dom.filePreviewModal || dom.filePreviewModal.hidden) return;
+  if (dom.filePreviewBody) {
+    dom.filePreviewBody.querySelectorAll('video,audio').forEach((media) => {
+      try { media.pause(); } catch (e) { /* ignore */ }
+      media.removeAttribute('src');
+      try { media.load(); } catch (e) { /* ignore */ }
+    });
+  }
   dom.filePreviewModal.hidden = true;
   dom.filePreviewBody.innerHTML = '';
   state.filePreview = null;
@@ -4523,7 +4634,8 @@ function renderFilesList(entries) {
   entries.forEach((ent) => {
     const row = mk('button', 'file-row' + (ent.isDir ? ' dir' : ''));
     row.type = 'button';
-    const icon = mk('span', 'file-icon', ent.isDir ? '📁' : (ent.isImage ? '🖼' : fileExtLabel(ent.ext)));
+    const icon = mk('span', 'file-icon',
+      ent.isDir ? '📁' : (ent.isImage ? '🖼' : (ent.isVideo ? '🎬' : (ent.isAudio ? '🎵' : fileExtLabel(ent.ext)))));
     row.appendChild(icon);
     const main = mk('span', 'file-main');
     main.appendChild(mk('span', 'file-name', ent.name || ''));
@@ -4532,6 +4644,8 @@ function renderFilesList(entries) {
     else {
       bits.push(humanSize(ent.size));
       if (ent.isImage) bits.push('图片');
+      else if (ent.isVideo) bits.push('视频');
+      else if (ent.isAudio) bits.push('音频');
     }
     if (ent.modifiedAt) bits.push(formatWhen(ent.modifiedAt));
     main.appendChild(mk('span', 'file-meta', bits.filter(Boolean).join(' · ')));

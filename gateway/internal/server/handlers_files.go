@@ -76,6 +76,28 @@ var imageMimeByExt = map[string]string{
 	".avif": "image/avif",
 }
 
+var videoMimeByExt = map[string]string{
+	".mp4":  "video/mp4",
+	".m4v":  "video/mp4",
+	".webm": "video/webm",
+	".mov":  "video/quicktime",
+	".ogv":  "video/ogg",
+	".mkv":  "video/x-matroska",
+	".avi":  "video/x-msvideo",
+	".m2ts": "video/mp2t",
+}
+
+var audioMimeByExt = map[string]string{
+	".mp3":  "audio/mpeg",
+	".wav":  "audio/wav",
+	".ogg":  "audio/ogg",
+	".oga":  "audio/ogg",
+	".opus": "audio/ogg",
+	".m4a":  "audio/mp4",
+	".aac":  "audio/mp4",
+	".flac": "audio/flac",
+}
+
 var textMimeByExt = map[string]string{
 	".md":       "text/markdown; charset=utf-8",
 	".markdown": "text/markdown; charset=utf-8",
@@ -183,6 +205,12 @@ func contentTypeForFile(name string, head []byte) string {
 	if ct, ok := imageMimeByExt[ext]; ok {
 		return ct
 	}
+	if ct, ok := videoMimeByExt[ext]; ok {
+		return ct
+	}
+	if ct, ok := audioMimeByExt[ext]; ok {
+		return ct
+	}
 	if ct, ok := textMimeByExt[ext]; ok {
 		return ct
 	}
@@ -254,6 +282,8 @@ type filePreviewResponse struct {
 	MimeType   string `json:"mimeType"`
 	Ext        string `json:"ext"`
 	IsImage    bool   `json:"isImage"`
+	IsVideo    bool   `json:"isVideo"`
+	IsAudio    bool   `json:"isAudio"`
 	IsText     bool   `json:"isText"`
 	IsMarkdown bool   `json:"isMarkdown"`
 	IsBinary   bool   `json:"isBinary"`
@@ -281,7 +311,30 @@ func (s *Server) handleFilePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	_, isImage := imageMimeByExt[ext]
+	_, isVideo := videoMimeByExt[ext]
+	_, isAudio := audioMimeByExt[ext]
 	isPDF := ext == ".pdf"
+
+	// Images, video and audio are streamed through /api/files/raw. Reading
+	// up to 512 KiB of media into memory just to detect its type is wasteful
+	// on mobile, so return metadata immediately.
+	if isImage || isVideo || isAudio {
+		resp := filePreviewResponse{
+			Path:       path,
+			Name:       filepath.Base(path),
+			Size:       st.Size(),
+			MimeType:   contentTypeForFile(path, nil),
+			Ext:        ext,
+			IsImage:    isImage,
+			IsVideo:    isVideo,
+			IsAudio:    isAudio,
+			IsBinary:   false,
+			Truncated:  false,
+			ModifiedAt: st.ModTime().UTC().Format(time.RFC3339),
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -301,18 +354,16 @@ func (s *Server) handleFilePreview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, knownText := textMimeByExt[ext]
-	looksText := !isImage && !isPDF && bytes.IndexByte(data, 0) < 0 && utf8.Valid(data)
+	looksText := !isImage && !isVideo && !isAudio && !isPDF && bytes.IndexByte(data, 0) < 0 && utf8.Valid(data)
 	// An empty file is valid text even if its extension is unknown.
 	if len(data) == 0 {
-		looksText = !isImage && !isPDF
+		looksText = !isImage && !isVideo && !isAudio && !isPDF
 	}
-	isText := !isImage && (knownText || looksText)
+	isText := !isImage && !isVideo && !isAudio && (knownText || looksText)
 	isMarkdown := ext == ".md" || ext == ".markdown"
 
 	mimeType := contentTypeForFile(path, data)
-	if isImage {
-		mimeType = imageMimeByExt[ext]
-	} else if isText {
+	if isText {
 		if ct, ok := textMimeByExt[ext]; ok {
 			mimeType = ct
 		} else {
@@ -327,9 +378,11 @@ func (s *Server) handleFilePreview(w http.ResponseWriter, r *http.Request) {
 		MimeType:   mimeType,
 		Ext:        ext,
 		IsImage:    isImage,
+		IsVideo:    isVideo,
+		IsAudio:    isAudio,
 		IsText:     isText,
 		IsMarkdown: isMarkdown,
-		IsBinary:   !isText && !isImage,
+		IsBinary:   !isText && !isImage && !isVideo && !isAudio,
 		Truncated:  truncated,
 		ModifiedAt: st.ModTime().UTC().Format(time.RFC3339),
 	}
@@ -362,6 +415,8 @@ type fileTreeEntry struct {
 	IsDir      bool   `json:"isDir"`
 	Size       int64  `json:"size"`
 	IsImage    bool   `json:"isImage"`
+	IsVideo    bool   `json:"isVideo"`
+	IsAudio    bool   `json:"isAudio"`
 	Ext        string `json:"ext"`
 	ModifiedAt string `json:"modifiedAt"`
 }
@@ -421,6 +476,8 @@ func (s *Server) handleFileTree(w http.ResponseWriter, r *http.Request) {
 		item.Size = info.Size()
 		item.Ext = strings.ToLower(filepath.Ext(ent.Name()))
 		_, item.IsImage = imageMimeByExt[item.Ext]
+		_, item.IsVideo = videoMimeByExt[item.Ext]
+		_, item.IsAudio = audioMimeByExt[item.Ext]
 		files = append(files, item)
 	}
 	sort.Slice(dirs, func(i, j int) bool { return strings.ToLower(dirs[i].Name) < strings.ToLower(dirs[j].Name) })
