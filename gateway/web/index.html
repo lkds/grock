@@ -241,9 +241,15 @@
             <input class="text-input" id="dirInput" placeholder="/root" />
             <button class="btn ghost sm" id="dirGo" type="button">前往</button>
           </div>
+          <div class="dir-create-row" id="dirCreateRow" hidden>
+            <input class="text-input" id="dirCreateInput" placeholder="新目录名（如 my-app）" autocomplete="off" />
+            <button class="btn primary sm" id="dirCreateConfirm" type="button">创建</button>
+            <button class="btn ghost sm" id="dirCreateCancel" type="button">取消</button>
+          </div>
           <div class="dir-list" id="dirList"></div>
         </div>
         <div class="modal-foot">
+          <button class="btn ghost dir-new-btn" id="dirNewBtn" type="button">+ 新建目录</button>
           <button class="btn ghost" type="button" data-close>取消</button>
           <button class="btn primary" id="dirChooseBtn" type="button">使用此目录</button>
         </div>

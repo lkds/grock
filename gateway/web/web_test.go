@@ -607,3 +607,77 @@ func TestVideoAudioPreviewFrontend(t *testing.T) {
 		}
 	}
 }
+
+// TestWorkspaceCreationFrontend pins the directory-creation affordances added
+// to the workspace picker: the inline create row, the footer new-dir button,
+// and the JS handlers that create and immediately enter a directory.
+func TestWorkspaceCreationFrontend(t *testing.T) {
+	htmlAsset, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlAsset)
+	for _, want := range []string{
+		`class="dir-create-row" id="dirCreateRow"`,
+		`id="dirCreateInput"`,
+		`placeholder="新目录名（如 my-app）"`,
+		`id="dirCreateConfirm"`,
+		`id="dirCreateCancel"`,
+		`class="btn ghost dir-new-btn" id="dirNewBtn"`,
+		`+ 新建目录`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing workspace creation markup %q", want)
+		}
+	}
+	// The create row must sit between the path row and the listing.
+	row := strings.Index(html, `class="dir-row"`)
+	create := strings.Index(html, `id="dirCreateRow"`)
+	list := strings.Index(html, `id="dirList"`)
+	if !(row >= 0 && row < create && create < list) {
+		t.Fatalf("dirCreateRow must sit below dir-row and above dirList: row=%d create=%d list=%d", row, create, list)
+	}
+
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`.dir-create-row { display: flex;`,
+		`.dir-create-row .text-input { flex: 1;`,
+		`.dir-new-btn { margin-right: auto; }`,
+		`.dir-empty-actions {`,
+		`flex-direction: column;`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing workspace creation rule %q", want)
+		}
+	}
+
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, want := range []string{
+		`function openDirCreate()`,
+		`function closeDirCreate()`,
+		`async function submitDirCreate()`,
+		`async function chooseDir()`,
+		`dom.dirNewBtn.addEventListener('click', openDirCreate)`,
+		`dom.dirCreateCancel.addEventListener('click', closeDirCreate)`,
+		`dom.dirCreateConfirm.addEventListener('click', submitDirCreate)`,
+		`'POST'`,
+		`'/api/workspaces'`,
+		`'已创建目录：'`,
+		`'目录尚不存在'`,
+		`'创建并进入此目录'`,
+		`'创建并使用'`,
+		`e.status === 404`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing workspace creation handler %q", want)
+		}
+	}
+}

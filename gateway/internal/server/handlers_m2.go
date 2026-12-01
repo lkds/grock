@@ -41,7 +41,15 @@ func (s *Server) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, err := os.Stat(resolved)
-	if err != nil || !st.IsDir() {
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "directory not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "not a directory")
+		return
+	}
+	if !st.IsDir() {
 		writeError(w, http.StatusBadRequest, "not a directory")
 		return
 	}
@@ -72,6 +80,144 @@ func (s *Server) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 		"parent": parent,
 		"dirs":   dirs,
 	})
+}
+
+// handleCreateWorkspace creates a new directory inside the allowed root. It
+// accepts either an explicit path or a parent+name pair and refuses to follow
+// symlinks that would escape the configured workspace root.
+func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Parent string `json:"parent"`
+		Name   string `json:"name"`
+		Path   string `json:"path"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	target := strings.TrimSpace(req.Path)
+	if target == "" {
+		name := strings.TrimSpace(req.Name)
+		if err := validateWorkspaceName(name); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		parent := strings.TrimSpace(req.Parent)
+		if parent == "" {
+			parent = s.cfg.AllowedRoot
+		}
+		target = filepath.Join(parent, name)
+	}
+
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Walk upward until we find an existing ancestor. Everything below it is
+	// re-joined onto the symlink-resolved ancestor so a symlink inside the
+	// root cannot be used to create directories outside it.
+	existingAncestor := absTarget
+	missing := make([]string, 0, 4)
+	for {
+		st, statErr := os.Stat(existingAncestor)
+		if statErr == nil {
+			if !st.IsDir() {
+				writeError(w, http.StatusBadRequest, "parent path is not a directory")
+				return
+			}
+			break
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			writeError(w, http.StatusBadRequest, statErr.Error())
+			return
+		}
+		parentDir := filepath.Dir(existingAncestor)
+		if parentDir == existingAncestor {
+			writeError(w, http.StatusBadRequest, "parent path does not exist")
+			return
+		}
+		missing = append([]string{filepath.Base(existingAncestor)}, missing...)
+		existingAncestor = parentDir
+	}
+
+	resolvedAncestor, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, existingAncestor)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if isSensitivePath(resolvedAncestor) {
+		writeError(w, http.StatusForbidden, errFileForbidden.Error())
+		return
+	}
+	finalTarget := resolvedAncestor
+	for _, seg := range missing {
+		finalTarget = filepath.Join(finalTarget, seg)
+	}
+	if isSensitivePath(finalTarget) {
+		writeError(w, http.StatusForbidden, errFileForbidden.Error())
+		return
+	}
+	if _, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, finalTarget); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if st, err := os.Stat(finalTarget); err == nil {
+		if st.IsDir() {
+			writeError(w, http.StatusConflict, "directory already exists")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "path already exists and is not a directory")
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := os.MkdirAll(finalTarget, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, finalTarget); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	parent := filepath.Dir(finalTarget)
+	if parent == finalTarget || !driver.IsWithinRoot(s.cfg.AllowedRoot, parent) {
+		parent = ""
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"dir":    finalTarget,
+		"name":   filepath.Base(finalTarget),
+		"parent": parent,
+	})
+}
+
+// validateWorkspaceName accepts relative, slash-separated names such as
+// "projects/my-app" while rejecting traversal and absolute paths.
+func validateWorkspaceName(name string) error {
+	if name == "" {
+		return errors.New("name is required")
+	}
+	if strings.ContainsRune(name, 0) {
+		return errors.New("name contains invalid characters")
+	}
+	if strings.HasPrefix(name, "/") {
+		return errors.New("name must be a relative path")
+	}
+	if strings.ContainsRune(name, '\\') {
+		return errors.New("name contains invalid characters")
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("name contains an invalid path segment")
+		}
+	}
+	return nil
 }
 
 // handleGetSession returns a session plus its pending approvals and lastSeq.

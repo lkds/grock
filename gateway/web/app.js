@@ -3524,18 +3524,90 @@ async function browseDir(dir) {
     }
   } catch (e) {
     body.innerHTML = '';
+    if (e && e.status === 404 && dir) {
+      const box = mk('div', 'dir-empty dir-empty-actions');
+      box.appendChild(mk('span', null, '目录尚不存在'));
+      const createBtn = mk('button', 'btn primary sm', '创建并进入此目录');
+      createBtn.type = 'button';
+      createBtn.addEventListener('click', async () => {
+        if (createBtn.disabled) return;
+        createBtn.disabled = true;
+        try {
+          const res = await api('/api/workspaces', { method: 'POST', body: { path: dir } });
+          await browseDir(res.dir);
+        } catch (err) {
+          toast('创建目录失败：' + err.message, 'error');
+          createBtn.disabled = false;
+        }
+      });
+      box.appendChild(createBtn);
+      body.appendChild(box);
+      return;
+    }
     body.appendChild(mk('div', 'dir-empty', '无法读取目录'));
     toast('目录读取失败：' + e.message, 'error');
   }
 }
 
+function openDirCreate() {
+  dom.dirCreateRow.hidden = false;
+  dom.dirCreateInput.value = '';
+  dom.dirCreateInput.focus();
+}
+
+function closeDirCreate() {
+  dom.dirCreateRow.hidden = true;
+  dom.dirCreateInput.value = '';
+}
+
+async function submitDirCreate() {
+  if (!dom.dirCreateConfirm || dom.dirCreateConfirm.disabled) return;
+  const name = (dom.dirCreateInput.value || '').trim();
+  if (!name) { toast('请输入目录名', 'error'); dom.dirCreateInput.focus(); return; }
+  dom.dirCreateConfirm.disabled = true;
+  try {
+    const res = await api('/api/workspaces', {
+      method: 'POST',
+      body: { parent: state.dirCurrent, name }
+    });
+    toast('已创建目录：' + res.name);
+    closeDirCreate();
+    await browseDir(res.dir);
+  } catch (e) {
+    toast('创建目录失败：' + e.message, 'error');
+  } finally {
+    dom.dirCreateConfirm.disabled = false;
+  }
+}
+
 function openDirPicker() {
+  closeDirCreate();
   dom.dirModal.hidden = false;
   browseDir(state.newCwd || '');
 }
 
-function chooseDir() {
-  const dir = (dom.dirInput.value || '').trim() || state.dirCurrent;
+async function chooseDir() {
+  let dir = (dom.dirInput.value || '').trim() || state.dirCurrent;
+  if (dir && dir !== state.dirCurrent) {
+    try {
+      await api('/api/workspaces?dir=' + encodeURIComponent(dir));
+    } catch (e) {
+      if (e && e.status === 404) {
+        const ok = await confirmAction('创建新目录', '目录 ' + dir + ' 尚不存在，是否立即创建并设为工作区？', '创建并使用');
+        if (!ok) return;
+        try {
+          const created = await api('/api/workspaces', { method: 'POST', body: { path: dir } });
+          dir = created.dir;
+        } catch (err) {
+          toast('无法使用此目录：' + err.message, 'error');
+          return;
+        }
+      } else {
+        toast('无法使用此目录：' + e.message, 'error');
+        return;
+      }
+    }
+  }
   state.newCwd = dir;
   dom.welcomeDir.textContent = dir || '默认工作区';
   dom.dirModal.hidden = true;
@@ -4869,6 +4941,13 @@ function bindEvents() {
   dom.dirUp.addEventListener('click', () => { if (state.dirParent) browseDir(state.dirParent); });
   dom.dirInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); browseDir(dom.dirInput.value.trim()); } });
   dom.dirChooseBtn.addEventListener('click', chooseDir);
+  dom.dirNewBtn.addEventListener('click', openDirCreate);
+  dom.dirCreateCancel.addEventListener('click', closeDirCreate);
+  dom.dirCreateConfirm.addEventListener('click', submitDirCreate);
+  dom.dirCreateInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); submitDirCreate(); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); closeDirCreate(); }
+  });
 
   dom.unlockBtn.addEventListener('click', submitUnlock);
   dom.unlockInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); submitUnlock(); } });
@@ -4955,6 +5034,8 @@ function initDom() {
     pushDelay: $('pushDelay'), pushSaveBtn: $('pushSaveBtn'), pushTestBtn: $('pushTestBtn'),
     dirModal: $('dirModal'), dirUp: $('dirUp'), dirInput: $('dirInput'), dirGo: $('dirGo'),
     dirList: $('dirList'), dirChooseBtn: $('dirChooseBtn'),
+    dirNewBtn: $('dirNewBtn'), dirCreateRow: $('dirCreateRow'), dirCreateInput: $('dirCreateInput'),
+    dirCreateConfirm: $('dirCreateConfirm'), dirCreateCancel: $('dirCreateCancel'),
     unlockModal: $('unlockModal'), unlockInput: $('unlockInput'), unlockBtn: $('unlockBtn'), unlockError: $('unlockError'),
     confirmModal: $('confirmModal'), confirmTitle: $('confirmTitle'), confirmText: $('confirmText'),
     confirmOk: $('confirmOk'), confirmCancel: $('confirmCancel'),
