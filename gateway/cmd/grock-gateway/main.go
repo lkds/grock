@@ -64,6 +64,7 @@ func run() error {
 		Logger:        logger,
 		ClientName:    "grock-gateway",
 		ClientVersion: server.Version,
+		IdleTimeout:   cfg.AgyIdleTimeout,
 	})
 	if err := registry.Register(agyDriver); err != nil {
 		return err
@@ -85,6 +86,7 @@ func run() error {
 		Logger:        logger,
 		ClientName:    "grock-gateway",
 		ClientVersion: server.Version,
+		IdleTimeout:   cfg.AgyIdleTimeout,
 	})
 	if err := registry.Register(qoderDriver); err != nil {
 		return err

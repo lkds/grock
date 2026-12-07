@@ -38,8 +38,13 @@ type fakeACP struct {
 	notifs  []recordedCall
 	respond []respondCall
 
-	started bool
-	stopped int
+	started  bool
+	running  bool
+	stopped  int
+	recycled int
+	restarts int
+	stale    bool
+	staleMsg string
 
 	updateHandler     func(acp.SessionUpdateNotification)
 	permissionHandler func(acp.PermissionRequest)
@@ -49,9 +54,10 @@ type fakeACP struct {
 	promptBlock   chan struct{}
 	once          sync.Once
 
-	listResult     []acp.SessionListItem
-	loadUpdates    []string
-	promptFailures int
+	listResult          []acp.SessionListItem
+	loadUpdates         []string
+	promptFailures      int
+	sessionSetupErrs    []error
 }
 
 func newFakeACP() *fakeACP {
@@ -61,6 +67,7 @@ func newFakeACP() *fakeACP {
 func (f *fakeACP) Start(context.Context) error {
 	f.mu.Lock()
 	f.started = true
+	f.running = true
 	f.mu.Unlock()
 	return nil
 }
@@ -68,6 +75,50 @@ func (f *fakeACP) Start(context.Context) error {
 func (f *fakeACP) Stop() error {
 	f.mu.Lock()
 	f.stopped++
+	f.running = false
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeACP) Running() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running
+}
+
+func (f *fakeACP) BinaryStale() (bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stale, f.staleMsg
+}
+
+func (f *fakeACP) Recycle() error {
+	f.mu.Lock()
+	f.recycled++
+	f.running = false
+	f.stale = false
+	f.staleMsg = ""
+	h := f.exitHandler
+	f.mu.Unlock()
+	if h != nil {
+		h(nil)
+	}
+	return nil
+}
+
+func (f *fakeACP) Restart(context.Context) error {
+	f.mu.Lock()
+	f.restarts++
+	f.running = false
+	h := f.exitHandler
+	f.mu.Unlock()
+	if h != nil {
+		h(nil)
+	}
+	f.mu.Lock()
+	f.running = true
+	f.stale = false
+	f.staleMsg = ""
 	f.mu.Unlock()
 	return nil
 }
@@ -75,10 +126,20 @@ func (f *fakeACP) Stop() error {
 func (f *fakeACP) Call(ctx context.Context, method string, params any, out any) error {
 	raw, _ := json.Marshal(params)
 	f.mu.Lock()
+	f.running = true
 	f.calls = append(f.calls, recordedCall{method: method, params: raw})
 	block := f.promptBlock
 	entered := f.promptEntered
+	var setupErr error
+	if (method == "session/new" || method == "session/load") && len(f.sessionSetupErrs) > 0 {
+		setupErr = f.sessionSetupErrs[0]
+		f.sessionSetupErrs = f.sessionSetupErrs[1:]
+	}
 	f.mu.Unlock()
+
+	if setupErr != nil {
+		return setupErr
+	}
 
 	if method == "session/prompt" && block != nil {
 		f.once.Do(func() { close(entered) })
@@ -1191,4 +1252,165 @@ func TestYoloSwitchBackToDefaultRestoresManualApproval(t *testing.T) {
 	if err := <-promptDone; err != nil {
 		t.Fatalf("Prompt() error = %v", err)
 	}
+}
+
+func TestSessionSetupRecoversFromStaleWorkerExecError(t *testing.T) {
+	ctx := context.Background()
+	d, fake, root := newTestDriver(t)
+	fake.mu.Lock()
+	fake.sessionSetupErrs = []error{
+		errors.New("acp rpc error -32603: Failed to start a Antigravity process for the session: starting worker: fork/exec /root/.local/bin/agy.1796230374470212761.old: no such file or directory"),
+	}
+	fake.mu.Unlock()
+
+	res, err := d.NewSession(ctx, root, nil)
+	if err != nil {
+		t.Fatalf("NewSession() should recover via ACP restart, got error = %v", err)
+	}
+	if res.NativeSessionID != "native-1" {
+		t.Fatalf("NativeSessionID = %q, want native-1", res.NativeSessionID)
+	}
+	fake.mu.Lock()
+	restarts := fake.restarts
+	newCalls := 0
+	for _, c := range fake.calls {
+		if c.method == "session/new" {
+			newCalls++
+		}
+	}
+	fake.mu.Unlock()
+	if restarts != 1 {
+		t.Errorf("restarts = %d, want 1", restarts)
+	}
+	if newCalls != 2 {
+		t.Errorf("session/new calls = %d, want 2 (initial + retry)", newCalls)
+	}
+
+	// LoadSession should also recover automatically from the same stale error.
+	fake.mu.Lock()
+	fake.sessionSetupErrs = []error{
+		errors.New("acp rpc error -32603: Failed to start a Antigravity process for the session: starting worker: fork/exec /root/.local/bin/agy.1796230374470212761.old: no such file or directory"),
+	}
+	fake.mu.Unlock()
+
+	if _, err := d.LoadSession(ctx, "native-2", root); err != nil {
+		t.Fatalf("LoadSession() should recover via ACP restart, got error = %v", err)
+	}
+	fake.mu.Lock()
+	restarts = fake.restarts
+	fake.mu.Unlock()
+	if restarts != 2 {
+		t.Errorf("restarts after LoadSession = %d, want 2", restarts)
+	}
+}
+
+func TestProactiveStaleRestartDefersDuringActiveTurn(t *testing.T) {
+	ctx := context.Background()
+	d, fake, root := newTestDriver(t)
+	if _, err := d.NewSession(ctx, root, nil); err != nil {
+		t.Fatalf("NewSession() error = %v", err)
+	}
+
+	// Start a blocking turn on native-1, then mark binary stale.
+	promptDone := make(chan error, 1)
+	go func() {
+		promptDone <- d.Prompt(ctx, "native-1", root, driver.PromptInput{Text: "working"}, nil)
+	}()
+	waitPromptEntered(t, fake)
+
+	fake.mu.Lock()
+	fake.stale = true
+	fake.staleMsg = "running executable deleted (/root/.local/bin/agy.old (deleted))"
+	fake.mu.Unlock()
+
+	// Because a turn is active, proactive recycle must defer rather than kill it.
+	if _, err := d.ListNativeSessions(ctx); err != nil {
+		t.Fatalf("ListNativeSessions() error = %v", err)
+	}
+	fake.mu.Lock()
+	restartsDuringTurn := fake.restarts
+	fake.mu.Unlock()
+	if restartsDuringTurn != 0 {
+		t.Fatalf("restarts during active turn = %d, want 0", restartsDuringTurn)
+	}
+
+	// Finish the active turn; now the next session setup should recycle proactively.
+	fake.releasePrompt()
+	if err := <-promptDone; err != nil {
+		t.Fatalf("Prompt() error = %v", err)
+	}
+	if _, err := d.LoadSession(ctx, "native-1", root); err != nil {
+		t.Fatalf("LoadSession() error = %v", err)
+	}
+	fake.mu.Lock()
+	restartsAfterTurn := fake.restarts
+	fake.mu.Unlock()
+	if restartsAfterTurn != 1 {
+		t.Fatalf("restarts after turn finished = %d, want 1", restartsAfterTurn)
+	}
+}
+
+func TestMaintenanceLoopRecyclesIdleAndStaleACP(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	fake := newFakeACP()
+	d := New(Config{
+		AllowedRoot:  root,
+		IdleTimeout:  60 * time.Millisecond,
+		ReapInterval: 15 * time.Millisecond,
+	})
+	d.newClient = func() (acpClient, error) { return fake, nil }
+	t.Cleanup(func() { _ = d.Stop() })
+
+	if _, err := d.NewSession(ctx, root, nil); err != nil {
+		t.Fatalf("NewSession() error = %v", err)
+	}
+
+	// Wait for idle recycle to fire.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		recycled := fake.recycled
+		running := fake.running
+		fake.mu.Unlock()
+		if recycled >= 1 && !running {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	fake.mu.Lock()
+	recycled := fake.recycled
+	running := fake.running
+	fake.mu.Unlock()
+	if recycled < 1 || running {
+		t.Fatalf("idle recycle did not fire: recycled=%d running=%v", recycled, running)
+	}
+
+	// After idle recycle, sessions map is cleared so next Prompt returns ErrSessionNotFound
+	// (letting server reload cleanly), while NewSession transparently respawns ACP.
+	if err := d.Prompt(ctx, "native-1", root, driver.PromptInput{Text: "hi"}, nil); !errors.Is(err, driver.ErrSessionNotFound) {
+		t.Fatalf("Prompt() after idle recycle = %v, want ErrSessionNotFound", err)
+	}
+	if _, err := d.NewSession(ctx, root, nil); err != nil {
+		t.Fatalf("NewSession() after idle recycle error = %v", err)
+	}
+
+	// Marking binary stale while idle should recycle even before IdleTimeout.
+	fake.mu.Lock()
+	fake.stale = true
+	fake.staleMsg = "executable replaced on disk"
+	prevRecycled := fake.recycled
+	fake.mu.Unlock()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		nowRecycled := fake.recycled
+		fake.mu.Unlock()
+		if nowRecycled > prevRecycled {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("stale binary watcher did not recycle idle ACP process")
 }

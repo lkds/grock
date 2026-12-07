@@ -63,6 +63,14 @@ type Config struct {
 	// ClientName/ClientVersion identify the gateway during initialize.
 	ClientName    string
 	ClientVersion string
+	// IdleTimeout recycles the idle ACP child process (and its per-session
+	// workers) after this duration with no active turns or requests. Zero
+	// disables idle recycling.
+	IdleTimeout time.Duration
+	// ReapInterval controls how often the background watcher checks for stale
+	// binaries and idle recycling. Zero picks a sensible default when
+	// IdleTimeout > 0.
+	ReapInterval time.Duration
 }
 
 // acpClient is the subset of *acp.Client used by the driver. Keeping it an
@@ -70,6 +78,10 @@ type Config struct {
 type acpClient interface {
 	Start(ctx context.Context) error
 	Stop() error
+	Running() bool
+	BinaryStale() (bool, string)
+	Recycle() error
+	Restart(ctx context.Context) error
 	Call(ctx context.Context, method string, params any, result any) error
 	Notify(ctx context.Context, method string, params any) error
 	RespondPermission(rpcID json.RawMessage, optionID string, cancelled bool) error
@@ -92,6 +104,11 @@ type Driver struct {
 	sessions    map[string]*sessionState
 	pendingCmds map[string][]driver.AvailableCommand
 	permSeq     atomic.Uint64
+
+	lastActivity atomic.Int64
+	reaperOnce   sync.Once
+	stopCh       chan struct{}
+	stopOnce     sync.Once
 
 	// modeMu guards the persisted per-native-session YOLO map.
 	modeMu     sync.Mutex
@@ -148,8 +165,10 @@ func New(cfg Config) *Driver {
 		cfg:         cfg,
 		sessions:    make(map[string]*sessionState),
 		pendingCmds: make(map[string][]driver.AvailableCommand),
+		stopCh:      make(chan struct{}),
 		yoloByID:    make(map[string]bool),
 	}
+	d.touchActivity()
 	d.newClient = func() (acpClient, error) {
 		return acp.New(acp.Options{
 			Bin:           cfg.Bin,
@@ -224,14 +243,21 @@ func (d *Driver) Start(ctx context.Context) error {
 	if err := client.Start(ctx); err != nil {
 		return fmt.Errorf(d.cfg.ID+": start acp client: %w", err)
 	}
+	d.touchActivity()
 	d.mu.Lock()
 	d.started = true
 	d.mu.Unlock()
+	if d.cfg.IdleTimeout > 0 || d.cfg.ReapInterval > 0 {
+		d.reaperOnce.Do(func() {
+			go d.runMaintenanceLoop()
+		})
+	}
 	return nil
 }
 
 // Stop terminates the ACP child process group. Idempotent.
 func (d *Driver) Stop() error {
+	d.stopOnce.Do(func() { close(d.stopCh) })
 	d.startMu.Lock()
 	d.mu.Lock()
 	if d.closed {
@@ -253,6 +279,7 @@ func (d *Driver) Stop() error {
 
 // NewSession implements driver.AgentDriver.
 func (d *Driver) NewSession(ctx context.Context, cwd string, opts map[string]any) (*driver.SessionInitResult, error) {
+	d.touchActivity()
 	if err := d.Start(ctx); err != nil {
 		return nil, err
 	}
@@ -268,7 +295,7 @@ func (d *Driver) NewSession(ctx context.Context, cwd string, opts map[string]any
 		}
 	}
 	var res acp.NewSessionResult
-	if err := d.call(ctx, "session/new", params, &res); err != nil {
+	if err := d.callSessionSetup(ctx, "session/new", params, &res); err != nil {
 		return nil, err
 	}
 	if res.SessionID == "" {
@@ -284,6 +311,7 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 	if nativeSessionID == "" {
 		return nil, errors.New(d.cfg.ID + ": empty native session id")
 	}
+	d.touchActivity()
 	if err := d.Start(ctx); err != nil {
 		return nil, err
 	}
@@ -293,7 +321,7 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 	}
 	params := acp.LoadSessionParams{SessionID: nativeSessionID, Cwd: resolved, McpServers: []json.RawMessage{}}
 	var res acp.LoadSessionResult
-	if err := d.call(ctx, "session/load", params, &res); err != nil {
+	if err := d.callSessionSetup(ctx, "session/load", params, &res); err != nil {
 		return nil, err
 	}
 	s := d.storeSession(nativeSessionID, resolved, res.Models, res.Modes, res.ConfigOptions)
@@ -304,9 +332,11 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 // ListNativeSessions implements driver.NativeSessionLister using the verified
 // ACP `session/list` method.
 func (d *Driver) ListNativeSessions(ctx context.Context) ([]driver.NativeSessionInfo, error) {
+	d.touchActivity()
 	if err := d.Start(ctx); err != nil {
 		return nil, err
 	}
+	d.maybeRecycleStale(ctx)
 	var res acp.SessionListResult
 	if err := d.call(ctx, "session/list", map[string]any{}, &res); err != nil {
 		return nil, err
@@ -360,6 +390,8 @@ func (d *Driver) ImportSession(ctx context.Context, nativeSessionID, cwd string,
 	if err := d.Start(ctx); err != nil {
 		return nil, err
 	}
+	d.touchActivity()
+	d.maybeRecycleStale(ctx)
 	resolved, err := d.prepareCwd(cwd)
 	if err != nil {
 		return nil, err
@@ -368,33 +400,41 @@ func (d *Driver) ImportSession(ctx context.Context, nativeSessionID, cwd string,
 		onReplay = func(driver.UnifiedEvent) {}
 	}
 
-	d.mu.Lock()
-	prev, existed := d.sessions[nativeSessionID]
-	temp := prev
-	if temp == nil {
-		temp = &sessionState{id: nativeSessionID, cwd: resolved, pendingPerms: make(map[string]json.RawMessage)}
-		d.sessions[nativeSessionID] = temp
-	}
-	d.mu.Unlock()
-
-	temp.mu.Lock()
-	temp.replayEmit = onReplay
-	temp.mu.Unlock()
-	unload := func() {
-		temp.mu.Lock()
-		temp.replayEmit = nil
-		temp.mu.Unlock()
-		d.mu.Lock()
-		if !existed && d.sessions[nativeSessionID] == temp {
-			delete(d.sessions, nativeSessionID)
-		}
-		d.mu.Unlock()
-	}
-
 	params := acp.LoadSessionParams{SessionID: nativeSessionID, Cwd: resolved, McpServers: []json.RawMessage{}}
 	var res acp.LoadSessionResult
-	err = d.call(ctx, "session/load", params, &res)
-	unload()
+	attemptLoad := func() error {
+		d.mu.Lock()
+		prev, existed := d.sessions[nativeSessionID]
+		temp := prev
+		if temp == nil {
+			temp = &sessionState{id: nativeSessionID, cwd: resolved, pendingPerms: make(map[string]json.RawMessage)}
+			d.sessions[nativeSessionID] = temp
+		}
+		d.mu.Unlock()
+
+		temp.mu.Lock()
+		temp.replayEmit = onReplay
+		temp.mu.Unlock()
+		defer func() {
+			temp.mu.Lock()
+			temp.replayEmit = nil
+			temp.mu.Unlock()
+			d.mu.Lock()
+			if !existed && d.sessions[nativeSessionID] == temp {
+				delete(d.sessions, nativeSessionID)
+			}
+			d.mu.Unlock()
+		}()
+		return d.call(ctx, "session/load", params, &res)
+	}
+
+	err = attemptLoad()
+	if err != nil && d.shouldRecoverFromError(err) {
+		if rErr := d.restartACPForRecovery(ctx, "session/load", err); rErr == nil {
+			res = acp.LoadSessionResult{}
+			err = attemptLoad()
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -427,6 +467,8 @@ func (d *Driver) DeleteNativeSession(ctx context.Context, nativeSessionID string
 
 // Prompt sends one turn and streams normalized events to emit.
 func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string, input driver.PromptInput, emit func(driver.UnifiedEvent)) error {
+	d.touchActivity()
+	defer d.touchActivity()
 	if emit == nil {
 		emit = func(driver.UnifiedEvent) {}
 	}
@@ -570,6 +612,7 @@ func (d *Driver) setNativeConfigOption(ctx context.Context, s *sessionState, nat
 // RespondPermission answers a pending reverse request. rpcID is the exact id
 // from the agent (string or number) and is echoed by acp.Client.
 func (d *Driver) RespondPermission(ctx context.Context, nativeSessionID string, rpcID json.RawMessage, optionID string, cancelled bool) error {
+	d.touchActivity()
 	s := d.getSession(nativeSessionID)
 	if s == nil {
 		return driver.ErrSessionNotFound
@@ -696,6 +739,7 @@ func (d *Driver) getClient() (acpClient, error) {
 }
 
 func (d *Driver) call(ctx context.Context, method string, params, out any) error {
+	d.touchActivity()
 	client, err := d.getClient()
 	if err != nil {
 		return err
@@ -704,11 +748,156 @@ func (d *Driver) call(ctx context.Context, method string, params, out any) error
 }
 
 func (d *Driver) notify(ctx context.Context, method string, params any) error {
+	d.touchActivity()
 	client, err := d.getClient()
 	if err != nil {
 		return err
 	}
 	return client.Notify(ctx, method, params)
+}
+
+func (d *Driver) touchActivity() {
+	d.lastActivity.Store(time.Now().UnixNano())
+}
+
+func (d *Driver) hasActiveTurn() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, s := range d.sessions {
+		s.mu.Lock()
+		busy := s.active || s.replayEmit != nil || len(s.pendingPerms) > 0
+		s.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Driver) maybeRecycleStale(ctx context.Context) {
+	client, err := d.getClient()
+	if err != nil || !client.Running() {
+		return
+	}
+	stale, reason := client.BinaryStale()
+	if !stale {
+		return
+	}
+	if d.hasActiveTurn() {
+		d.cfg.Logger.Printf(d.cfg.ID+": binary stale (%s); deferring ACP restart while turn is active", reason)
+		return
+	}
+	d.cfg.Logger.Printf(d.cfg.ID+": binary stale (%s); restarting ACP process", reason)
+	if err := client.Restart(ctx); err != nil {
+		d.cfg.Logger.Printf(d.cfg.ID+": restart stale ACP process: %v", err)
+	}
+}
+
+func (d *Driver) callSessionSetup(ctx context.Context, method string, params, out any) error {
+	d.maybeRecycleStale(ctx)
+	err := d.call(ctx, method, params, out)
+	if err == nil {
+		return nil
+	}
+	if !d.shouldRecoverFromError(err) {
+		return err
+	}
+	if rErr := d.restartACPForRecovery(ctx, method, err); rErr != nil {
+		return err
+	}
+	return d.call(ctx, method, params, out)
+}
+
+func (d *Driver) shouldRecoverFromError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isStaleWorkerExecError(err) {
+		return true
+	}
+	client, cErr := d.getClient()
+	if cErr != nil {
+		return false
+	}
+	stale, _ := client.BinaryStale()
+	return stale
+}
+
+func (d *Driver) restartACPForRecovery(ctx context.Context, method string, cause error) error {
+	if d.hasActiveTurn() {
+		d.cfg.Logger.Printf(d.cfg.ID+": %s failed (%v) but another turn is active; skipping ACP restart", method, cause)
+		return cause
+	}
+	client, err := d.getClient()
+	if err != nil {
+		return err
+	}
+	d.cfg.Logger.Printf(d.cfg.ID+": %s failed with stale ACP binary (%v); restarting ACP process and retrying", method, cause)
+	if err := client.Restart(ctx); err != nil {
+		d.cfg.Logger.Printf(d.cfg.ID+": recovery restart failed: %v", err)
+		return err
+	}
+	return nil
+}
+
+func isStaleWorkerExecError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such file or directory") &&
+		(strings.Contains(msg, "starting worker") || strings.Contains(msg, "fork/exec"))
+}
+
+func (d *Driver) runMaintenanceLoop() {
+	interval := d.cfg.ReapInterval
+	if interval <= 0 {
+		interval = time.Minute
+		if d.cfg.IdleTimeout > 0 && d.cfg.IdleTimeout/4 < interval {
+			interval = d.cfg.IdleTimeout / 4
+		}
+		if interval < 10*time.Millisecond {
+			interval = 10 * time.Millisecond
+		}
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case <-ticker.C:
+			d.maintenanceTick()
+		}
+	}
+}
+
+func (d *Driver) maintenanceTick() {
+	client, err := d.getClient()
+	if err != nil || !client.Running() {
+		return
+	}
+	if d.hasActiveTurn() {
+		d.touchActivity()
+		return
+	}
+	if stale, reason := client.BinaryStale(); stale {
+		d.cfg.Logger.Printf(d.cfg.ID+": binary stale while idle (%s); recycling ACP process", reason)
+		if err := client.Recycle(); err != nil {
+			d.cfg.Logger.Printf(d.cfg.ID+": recycle stale ACP process: %v", err)
+		}
+		return
+	}
+	if d.cfg.IdleTimeout > 0 {
+		last := time.Unix(0, d.lastActivity.Load())
+		if idle := time.Since(last); idle >= d.cfg.IdleTimeout {
+			d.cfg.Logger.Printf(d.cfg.ID+": recycling idle ACP process after %s", idle.Round(time.Second))
+			if err := client.Recycle(); err != nil {
+				d.cfg.Logger.Printf(d.cfg.ID+": recycle idle ACP process: %v", err)
+			}
+		}
+	}
 }
 
 func (d *Driver) prepareCwd(cwd string) (string, error) {
@@ -770,6 +959,7 @@ func (d *Driver) buildPrompt(input driver.PromptInput) ([]acp.ContentBlock, erro
 }
 
 func (d *Driver) onUpdate(n acp.SessionUpdateNotification) {
+	d.touchActivity()
 	var h acp.UpdateHeader
 	if err := json.Unmarshal(n.Update, &h); err != nil {
 		return

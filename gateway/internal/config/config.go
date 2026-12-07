@@ -32,6 +32,9 @@ const (
 	DefaultPermissionTimeout = 10 * time.Minute
 	// DefaultPermissionScanInterval is the expiry sweep cadence.
 	DefaultPermissionScanInterval = 15 * time.Second
+	// DefaultAgyIdleTimeout recycles an idle ACP child process (and its
+	// per-session workers) to reclaim memory and pick up binary updates.
+	DefaultAgyIdleTimeout = 2 * time.Hour
 )
 
 // Env var names understood by Load.
@@ -42,6 +45,7 @@ const (
 	EnvToken                  = "GROCK_TOKEN"
 	EnvAgyBin                 = "GROCK_AGY_BIN"
 	EnvAgySandbox             = "GROCK_AGY_SANDBOX"
+	EnvAgyIdleTimeout         = "GROCK_AGY_IDLE_TIMEOUT"
 	EnvCodexBin               = "GROCK_CODEX_BIN"
 	EnvQoderBin               = "GROCK_QODER_BIN"
 	EnvAPKPath                = "GROCK_APK_PATH"
@@ -63,6 +67,9 @@ type Config struct {
 	AgyBin string
 	// AgySandbox toggles the `--sandbox` flag passed to `agy acp`.
 	AgySandbox bool
+	// AgyIdleTimeout recycles idle ACP child processes after this duration.
+	// Zero disables idle recycling.
+	AgyIdleTimeout time.Duration
 	// CodexBin is reserved for the M2 Codex driver.
 	CodexBin string
 	// QoderBin is the executable used to spawn `qodercli --acp`.
@@ -101,6 +108,11 @@ func LoadWith(args, environ []string, usage io.Writer) (*Config, error) {
 		return nil, err
 	}
 	cfg.AgySandbox = sandbox
+	idleTimeout, err := envDurationAllowZero(env, EnvAgyIdleTimeout, DefaultAgyIdleTimeout)
+	if err != nil {
+		return nil, err
+	}
+	cfg.AgyIdleTimeout = idleTimeout
 	timeout, err := envDuration(env, EnvPermissionTimeout, DefaultPermissionTimeout)
 	if err != nil {
 		return nil, err
@@ -120,6 +132,7 @@ func LoadWith(args, environ []string, usage io.Writer) (*Config, error) {
 	fs.StringVar(&cfg.Token, "token", cfg.Token, "optional bearer token; empty disables authentication")
 	fs.StringVar(&cfg.AgyBin, "agy-bin", cfg.AgyBin, "path to the agy executable")
 	fs.BoolVar(&cfg.AgySandbox, "agy-sandbox", cfg.AgySandbox, "run agy acp with --sandbox")
+	fs.DurationVar(&cfg.AgyIdleTimeout, "agy-idle-timeout", cfg.AgyIdleTimeout, "recycle idle ACP child processes after this duration (0 disables)")
 	fs.StringVar(&cfg.CodexBin, "codex-bin", cfg.CodexBin, "path to the codex executable (reserved for M2)")
 	fs.StringVar(&cfg.QoderBin, "qoder-bin", cfg.QoderBin, "path to the qodercli executable")
 	fs.StringVar(&cfg.APKPath, "apk-path", cfg.APKPath, "Android APK served at /download/grock.apk")
@@ -167,6 +180,9 @@ func (c *Config) Validate() error {
 	if c.PermissionScanInterval <= 0 {
 		return errors.New("config: permission-scan-interval must be positive")
 	}
+	if c.AgyIdleTimeout < 0 {
+		return errors.New("config: agy-idle-timeout must not be negative")
+	}
 	return nil
 }
 
@@ -201,6 +217,18 @@ func envDuration(env map[string]string, key string, fallback time.Duration) (tim
 	}
 	d, err := time.ParseDuration(strings.TrimSpace(v))
 	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("config: invalid duration for %s: %q", key, v)
+	}
+	return d, nil
+}
+
+func envDurationAllowZero(env map[string]string, key string, fallback time.Duration) (time.Duration, error) {
+	v, ok := env[key]
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil || d < 0 {
 		return 0, fmt.Errorf("config: invalid duration for %s: %q", key, v)
 	}
 	return d, nil

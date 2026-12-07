@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"grock/gateway/internal/driver/agy"
 )
@@ -38,6 +39,8 @@ type Config struct {
 	// ClientName/ClientVersion identify the gateway during initialize.
 	ClientName    string
 	ClientVersion string
+	// IdleTimeout recycles the idle ACP process after inactivity. Zero disables.
+	IdleTimeout time.Duration
 }
 
 // Driver is the Qoder ACP implementation of driver.AgentDriver. Embedding
@@ -63,6 +66,7 @@ func New(cfg Config) *Driver {
 		Logger:                cfg.Logger,
 		ClientName:            cfg.ClientName,
 		ClientVersion:         cfg.ClientVersion,
+		IdleTimeout:           cfg.IdleTimeout,
 	})}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +70,18 @@ func TestHelperProcess(t *testing.T) {
 		helperScenarioRPCError(br)
 	case "capture":
 		helperScenarioWait(br)
+	case "echo":
+		for {
+			req, err := helperRead(br)
+			if err != nil {
+				return
+			}
+			helperWrite(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"sessionId": "s1"},
+			})
+		}
 	default:
 		helperWrite(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 			"sessionId": "s1",
@@ -608,5 +621,127 @@ func TestBuildCommandDefaults(t *testing.T) {
 	argv2 := c2.buildCmd().Args
 	if strings.Contains(strings.Join(argv2, " "), "--sandbox") {
 		t.Errorf("unexpected --sandbox: %v", argv2)
+	}
+}
+
+func TestRecycleAndRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c := newTestClient(t, "echo")
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	pid1 := c.PID()
+	if pid1 == 0 {
+		t.Fatal("initial PID = 0")
+	}
+
+	if err := c.Recycle(); err != nil {
+		t.Fatalf("Recycle() error = %v", err)
+	}
+	if c.Running() {
+		t.Fatal("Running() = true after Recycle()")
+	}
+	if err := syscall.Kill(pid1, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("old process %d still alive after Recycle (err=%v)", pid1, err)
+	}
+
+	// Next Call should transparently respawn a fresh child process.
+	var res NewSessionResult
+	if err := c.Call(ctx, "session/new", NewSessionParams{Cwd: "/tmp"}, &res); err != nil {
+		t.Fatalf("Call() after Recycle error = %v", err)
+	}
+	pid2 := c.PID()
+	if pid2 == 0 || pid2 == pid1 {
+		t.Fatalf("respawned PID = %d, want fresh PID != %d", pid2, pid1)
+	}
+
+	// Restart should replace pid2 immediately with pid3.
+	if err := c.Restart(ctx); err != nil {
+		t.Fatalf("Restart() error = %v", err)
+	}
+	pid3 := c.PID()
+	if !c.Running() || pid3 == 0 || pid3 == pid2 {
+		t.Fatalf("restarted PID = %d (running=%v), want new PID != %d", pid3, c.Running(), pid2)
+	}
+	if err := syscall.Kill(pid2, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("old process %d still alive after Restart (err=%v)", pid2, err)
+	}
+}
+
+func TestBinaryStaleDetectsReplacedAndDeletedBinary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+	binBytes, err := os.ReadFile(selfExe)
+	if err != nil {
+		t.Fatalf("read test binary: %v", err)
+	}
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "fake-agy")
+	if err := os.WriteFile(binPath, binBytes, 0o755); err != nil {
+		t.Fatalf("write fake binary: %v", err)
+	}
+
+	c, err := New(Options{
+		Command: []string{binPath, "-test.run=TestHelperProcess"},
+		Env: append(os.Environ(),
+			"GO_WANT_ACP_HELPER=1",
+			"ACP_SCENARIO=echo",
+		),
+		Logger:       log.New(io.Discard, "", 0),
+		InitTimeout:  5 * time.Second,
+		RestartDelay: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if stale, reason := c.BinaryStale(); stale {
+		t.Fatalf("BinaryStale() = true (%s) immediately after start", reason)
+	}
+
+	// Reproduce agy's in-place upgrade: rename running binary to .old, remove
+	// .old, and write a new executable with a new inode at binPath.
+	oldPath := binPath + ".old"
+	if err := os.Rename(binPath, oldPath); err != nil {
+		t.Fatalf("rename to .old: %v", err)
+	}
+	if err := os.Remove(oldPath); err != nil {
+		t.Fatalf("remove .old: %v", err)
+	}
+	if err := os.WriteFile(binPath, binBytes, 0o755); err != nil {
+		t.Fatalf("write upgraded binary: %v", err)
+	}
+
+	stale, reason := c.BinaryStale()
+	if !stale {
+		t.Fatal("BinaryStale() = false after replacing/deleting running executable")
+	}
+	if reason == "" {
+		t.Error("expected non-empty stale reason")
+	}
+
+	oldPID := c.PID()
+	if err := c.Restart(ctx); err != nil {
+		t.Fatalf("Restart() error = %v", err)
+	}
+	if c.PID() == oldPID {
+		t.Fatalf("PID unchanged after Restart (%d)", oldPID)
+	}
+	if stale, reason := c.BinaryStale(); stale {
+		t.Fatalf("BinaryStale() = true (%s) after Restart onto new binary", reason)
+	}
+	var res NewSessionResult
+	if err := c.Call(ctx, "session/new", NewSessionParams{Cwd: dir}, &res); err != nil {
+		t.Fatalf("Call() after Restart error = %v", err)
 	}
 }

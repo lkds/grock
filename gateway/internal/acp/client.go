@@ -11,6 +11,8 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -62,14 +64,17 @@ type Client struct {
 	writeMu sync.Mutex // serializes NDJSON writes to stdin
 	stateMu sync.Mutex // guards the fields below
 
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	running bool
-	closed  bool
-	runID   uint64
-	done    chan struct{}
-	waitErr error
-	lastRun time.Time
+	cmd            *exec.Cmd
+	stdin          io.WriteCloser
+	running        bool
+	closed         bool
+	runID          uint64
+	done           chan struct{}
+	waitErr        error
+	lastRun        time.Time
+	spawnedBin     string
+	spawnedBinPath string
+	spawnedBinInfo os.FileInfo
 
 	pending map[string]*pendingCall
 	nextID  atomic.Int64
@@ -162,6 +167,109 @@ func (c *Client) PID() int {
 		return 0
 	}
 	return c.cmd.Process.Pid
+}
+
+// BinaryStale reports whether the running child's executable has been deleted
+// or replaced on disk (for example, after an in-place CLI auto-update). When
+// no child is running, it returns false.
+func (c *Client) BinaryStale() (bool, string) {
+	c.stateMu.Lock()
+	if !c.running || c.closed || c.cmd == nil || c.cmd.Process == nil {
+		c.stateMu.Unlock()
+		return false, ""
+	}
+	pid := c.cmd.Process.Pid
+	origBin := c.spawnedBin
+	spawnedPath := c.spawnedBinPath
+	spawnedInfo := c.spawnedBinInfo
+	c.stateMu.Unlock()
+
+	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+		if strings.HasSuffix(exe, " (deleted)") {
+			return true, fmt.Sprintf("running executable deleted (%s)", exe)
+		}
+	}
+
+	curPath := spawnedPath
+	if origBin != "" {
+		if filepath.IsAbs(origBin) {
+			curPath = origBin
+		} else if p, err := exec.LookPath(origBin); err == nil {
+			curPath = p
+		}
+	}
+	if curPath != "" && spawnedInfo != nil {
+		curInfo, err := os.Stat(curPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return true, fmt.Sprintf("executable missing on disk (%s)", curPath)
+			}
+			return false, ""
+		}
+		if !os.SameFile(spawnedInfo, curInfo) {
+			return true, fmt.Sprintf("executable replaced on disk (%s)", curPath)
+		}
+	}
+	return false, ""
+}
+
+// Recycle terminates the currently running child process group without closing
+// the client, so the next Start/Call transparently spawns a fresh process.
+func (c *Client) Recycle() error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	return c.recycleLocked()
+}
+
+// Restart terminates any running child process group and immediately starts
+// and initializes a fresh child process.
+func (c *Client) Restart(ctx context.Context) error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+
+	c.stateMu.Lock()
+	closed := c.closed
+	c.stateMu.Unlock()
+	if closed {
+		return ErrClosed
+	}
+	if err := c.recycleLocked(); err != nil {
+		return err
+	}
+	return c.startLocked(ctx)
+}
+
+func (c *Client) recycleLocked() error {
+	c.stateMu.Lock()
+	if c.closed || !c.running || c.cmd == nil || c.cmd.Process == nil {
+		c.stateMu.Unlock()
+		return nil
+	}
+	cmd := c.cmd
+	done := c.done
+	stdin := c.stdin
+	c.stateMu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	_ = signalProcessGroup(cmd, syscall.SIGTERM, c.log)
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = signalProcessGroup(cmd, syscall.SIGKILL, c.log)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("acp: process %d did not exit", cmd.Process.Pid)
+			}
+		}
+	}
+	c.stateMu.Lock()
+	c.lastRun = time.Time{}
+	c.stateMu.Unlock()
+	return nil
 }
 
 // Call sends a JSON-RPC request and decodes its result into out (if non-nil).
@@ -269,7 +377,10 @@ func (c *Client) Stop() error {
 func (c *Client) ensureStarted(ctx context.Context) error {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
+	return c.startLocked(ctx)
+}
 
+func (c *Client) startLocked(ctx context.Context) error {
 	c.stateMu.Lock()
 	if c.closed {
 		c.stateMu.Unlock()
@@ -319,6 +430,13 @@ func (c *Client) ensureStarted(ctx context.Context) error {
 
 func (c *Client) spawn() error {
 	cmd := c.buildCmd()
+	origBin := cmd.Path
+	if len(cmd.Args) > 0 && cmd.Args[0] != "" {
+		origBin = cmd.Args[0]
+	}
+	resolvedPath := cmd.Path
+	binInfo, _ := os.Stat(resolvedPath)
+
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("acp: stdin pipe: %w", err)
@@ -345,6 +463,9 @@ func (c *Client) spawn() error {
 	runID := c.runID
 	done := c.done
 	c.lastRun = time.Now()
+	c.spawnedBin = origBin
+	c.spawnedBinPath = resolvedPath
+	c.spawnedBinInfo = binInfo
 	c.stateMu.Unlock()
 
 	go c.readLoop(runID, stdout, cmd, done)
