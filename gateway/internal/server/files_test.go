@@ -73,7 +73,7 @@ func TestFileRawServesImageWithCacheAndRange(t *testing.T) {
 	}
 }
 
-func TestFileRawDownloadDispositionAndSecretForbidden(t *testing.T) {
+func TestFileRawDownloadDispositionAndSensitiveFileAllowed(t *testing.T) {
 	env := newTestEnv(t)
 	path := filepath.Join(env.root, "notes", "todo.txt")
 	writeTestFile(t, path, []byte("hello"))
@@ -90,31 +90,31 @@ func TestFileRawDownloadDispositionAndSecretForbidden(t *testing.T) {
 	writeTestFile(t, secret, []byte("GROCK_TOKEN=super-secret\n"))
 	for _, ep := range []string{"/api/files/raw", "/api/files/preview"} {
 		resp, body := rawGet(t, env.ts.URL, ep+"?path="+url.QueryEscape(secret))
-		if resp.StatusCode != http.StatusForbidden {
+		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s secret status = %d body=%s", ep, resp.StatusCode, body)
 		}
-		if bytes.Contains(body, []byte("super-secret")) {
-			t.Fatalf("%s leaked token", ep)
+		if !bytes.Contains(body, []byte("super-secret")) {
+			t.Fatalf("%s did not return the file content: %s", ep, body)
 		}
 	}
 }
 
-func TestFileRawRejectsOutsideRoot(t *testing.T) {
+func TestFileRawAllowsPathsOutsideRoot(t *testing.T) {
 	env := newTestEnv(t)
 	outside := filepath.Join(t.TempDir(), "outside.txt")
 	writeTestFile(t, outside, []byte("nope"))
 	resp, body := rawGet(t, env.ts.URL, "/api/files/raw?path="+url.QueryEscape(outside))
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("status = %d body=%s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("nope")) {
+		t.Fatalf("outside status = %d body=%s", resp.StatusCode, body)
 	}
 
-	// Symlink escape is also rejected.
+	// A symlink pointing outside the starting directory follows its target.
 	link := filepath.Join(env.root, "escape.txt")
 	if err := os.Symlink(outside, link); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	resp, body = rawGet(t, env.ts.URL, "/api/files/raw?path="+url.QueryEscape(link))
-	if resp.StatusCode != http.StatusForbidden {
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("nope")) {
 		t.Fatalf("symlink status = %d body=%s", resp.StatusCode, body)
 	}
 }
@@ -233,7 +233,7 @@ func TestFilePreviewImageAndBinary(t *testing.T) {
 	}
 }
 
-func TestFileTreeDirsFirstAndHidesSecrets(t *testing.T) {
+func TestFileTreeDirsFirstAndIncludesEverything(t *testing.T) {
 	env := newTestEnv(t)
 	png, _ := base64.StdEncoding.DecodeString(tinyPNGBase64)
 	writeTestFile(t, filepath.Join(env.root, "zeta", "a.txt"), []byte("a"))
@@ -257,7 +257,7 @@ func TestFileTreeDirsFirstAndHidesSecrets(t *testing.T) {
 	if out.Dir != env.root {
 		t.Fatalf("dir = %q want %q", out.Dir, env.root)
 	}
-	if len(out.Entries) != 4 {
+	if len(out.Entries) != 5 {
 		t.Fatalf("entries = %+v", out.Entries)
 	}
 	if !out.Entries[0].IsDir || out.Entries[0].Name != "alpha" {
@@ -272,10 +272,8 @@ func TestFileTreeDirsFirstAndHidesSecrets(t *testing.T) {
 	if out.Entries[3].Name != "b.md" || out.Entries[3].IsDir {
 		t.Fatalf("markdown entry = %+v", out.Entries[3])
 	}
-	for _, e := range out.Entries {
-		if e.Name == "gateway.env" {
-			t.Fatal("gateway.env must not be listed")
-		}
+	if out.Entries[4].Name != "gateway.env" || out.Entries[4].IsDir {
+		t.Fatalf("credential file should now be visible: %+v", out.Entries[4])
 	}
 
 	// Subdirectory listing returns a parent inside the root.

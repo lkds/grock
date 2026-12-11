@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"grock/gateway/internal/driver"
 	"grock/gateway/internal/store"
 )
 
@@ -30,14 +29,13 @@ func (s *Server) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	if dir == "" {
 		dir = s.cfg.AllowedRoot
+		if strings.TrimSpace(dir) == "" {
+			dir = "/"
+		}
 	}
-	resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, dir)
+	resolved, err := filepath.Abs(filepath.Clean(dir))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if isSensitivePath(resolved) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
 		return
 	}
 	st, err := os.Stat(resolved)
@@ -64,15 +62,12 @@ func (s *Server) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		full := filepath.Join(resolved, ent.Name())
-		if !driver.IsWithinRoot(s.cfg.AllowedRoot, full) || isSensitivePath(full) {
-			continue
-		}
 		dirs = append(dirs, workspaceEntry{Name: ent.Name(), Path: full})
 	}
 	sort.Slice(dirs, func(i, j int) bool { return strings.ToLower(dirs[i].Name) < strings.ToLower(dirs[j].Name) })
 
 	parent := filepath.Dir(resolved)
-	if parent == resolved || !driver.IsWithinRoot(s.cfg.AllowedRoot, parent) {
+	if parent == resolved {
 		parent = ""
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -106,61 +101,15 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		parent := strings.TrimSpace(req.Parent)
 		if parent == "" {
 			parent = s.cfg.AllowedRoot
+			if strings.TrimSpace(parent) == "" {
+				parent = "/"
+			}
 		}
 		target = filepath.Join(parent, name)
 	}
 
-	absTarget, err := filepath.Abs(target)
+	finalTarget, err := filepath.Abs(filepath.Clean(target))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// Walk upward until we find an existing ancestor. Everything below it is
-	// re-joined onto the symlink-resolved ancestor so a symlink inside the
-	// root cannot be used to create directories outside it.
-	existingAncestor := absTarget
-	missing := make([]string, 0, 4)
-	for {
-		st, statErr := os.Stat(existingAncestor)
-		if statErr == nil {
-			if !st.IsDir() {
-				writeError(w, http.StatusBadRequest, "parent path is not a directory")
-				return
-			}
-			break
-		}
-		if !errors.Is(statErr, os.ErrNotExist) {
-			writeError(w, http.StatusBadRequest, statErr.Error())
-			return
-		}
-		parentDir := filepath.Dir(existingAncestor)
-		if parentDir == existingAncestor {
-			writeError(w, http.StatusBadRequest, "parent path does not exist")
-			return
-		}
-		missing = append([]string{filepath.Base(existingAncestor)}, missing...)
-		existingAncestor = parentDir
-	}
-
-	resolvedAncestor, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, existingAncestor)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if isSensitivePath(resolvedAncestor) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
-		return
-	}
-	finalTarget := resolvedAncestor
-	for _, seg := range missing {
-		finalTarget = filepath.Join(finalTarget, seg)
-	}
-	if isSensitivePath(finalTarget) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
-		return
-	}
-	if _, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, finalTarget); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -177,17 +126,21 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.MkdirAll(finalTarget, 0o755); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	parent := filepath.Dir(finalTarget)
+	if st, err := os.Stat(parent); err == nil && !st.IsDir() {
+		writeError(w, http.StatusBadRequest, "parent path is not a directory")
 		return
-	}
-	if _, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, finalTarget); err != nil {
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	parent := filepath.Dir(finalTarget)
-	if parent == finalTarget || !driver.IsWithinRoot(s.cfg.AllowedRoot, parent) {
+	if err := os.MkdirAll(finalTarget, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if parent == finalTarget {
 		parent = ""
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{

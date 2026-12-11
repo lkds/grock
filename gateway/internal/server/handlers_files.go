@@ -17,52 +17,11 @@ import (
 )
 
 // maxPreviewBytes caps how much text the preview endpoint returns. Mobile
-// clients render the preview inline, so anything beyond half a megabyte is
-// considered truncated and offered as a download instead.
-const maxPreviewBytes = 512 << 10
+// clients render the preview inline, so anything beyond 2 MiB is considered
+// truncated and offered as a download instead.
+const maxPreviewBytes = 2 << 20
 
 var errFileForbidden = errors.New("file is not accessible")
-
-// sensitiveDirSegments are directory names that are never traversable through
-// the file API, regardless of where they appear inside the allowed root.
-var sensitiveDirSegments = map[string]bool{
-	".ssh":      true,
-	".gnupg":    true,
-	".aws":      true,
-	".kube":     true,
-	".gemini":   true,
-	".codex":    true,
-	".qoder":    true,
-	".qodersec": true,
-	".bailian":  true,
-}
-
-// sensitiveBaseNames are credential/database files that must never be exposed
-// through the file API, even though they may live inside the allowed root
-// (e.g. data/gateway.env contains GROCK_TOKEN).
-var sensitiveBaseNames = map[string]bool{
-	".env":                      true,
-	"gateway.env":               true,
-	"grock.env":                 true,
-	"id_rsa":                    true,
-	"id_ed25519":                true,
-	"id_ecdsa":                  true,
-	"id_dsa":                    true,
-	"authorized_keys":           true,
-	"credentials.json":          true,
-	"auth.json":                 true,
-	"hosts.yml":                 true,
-	"grock.db":                  true,
-	"grock.db-wal":              true,
-	"grock.db-shm":              true,
-	"codex-session-config.json": true,
-	"grock-session-config.json": true,
-	"agy-session-mode.json":     true,
-}
-
-var sensitiveSuffixes = []string{
-	".env", ".jks", ".keystore", ".p12", ".pfx", ".pem", ".key",
-}
 
 var imageMimeByExt = map[string]string{
 	".png":  "image/png",
@@ -74,6 +33,10 @@ var imageMimeByExt = map[string]string{
 	".bmp":  "image/bmp",
 	".ico":  "image/x-icon",
 	".avif": "image/avif",
+	".heic": "image/heic",
+	".heif": "image/heif",
+	".tif":  "image/tiff",
+	".tiff": "image/tiff",
 }
 
 var videoMimeByExt = map[string]string{
@@ -85,6 +48,11 @@ var videoMimeByExt = map[string]string{
 	".mkv":  "video/x-matroska",
 	".avi":  "video/x-msvideo",
 	".m2ts": "video/mp2t",
+	".3gp":  "video/3gpp",
+	".flv":  "video/x-flv",
+	".wmv":  "video/x-ms-wmv",
+	".mpg":  "video/mpeg",
+	".mpeg": "video/mpeg",
 }
 
 var audioMimeByExt = map[string]string{
@@ -139,56 +107,24 @@ var textMimeByExt = map[string]string{
 	".env":      "text/plain; charset=utf-8",
 }
 
-// isSensitivePath reports whether any path segment is a protected directory,
-// or the basename is a credential/database file. The comparison is
-// case-insensitive so a mis-cased symlink cannot bypass the blacklist.
-func isSensitivePath(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
-	}
-	clean := filepath.ToSlash(filepath.Clean(path))
-	for _, seg := range strings.Split(clean, "/") {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if sensitiveDirSegments[strings.ToLower(seg)] {
-			return true
-		}
-	}
-	base := strings.ToLower(filepath.Base(clean))
-	if sensitiveBaseNames[base] {
-		return true
-	}
-	if strings.HasPrefix(base, ".env.") {
-		return true
-	}
-	for _, suffix := range sensitiveSuffixes {
-		if strings.HasSuffix(base, suffix) {
-			return true
-		}
-	}
-	return false
-}
+// isSensitivePath is retained as a compatibility shim for older callers and
+// tests. File viewing is intentionally unrestricted for authenticated users;
+// GROCK_TOKEN auth middleware remains the security boundary.
+func isSensitivePath(path string) bool { return false }
 
 // isSecretFileName is kept as a thin compatibility alias for callers/tests
 // from previous releases.
 func isSecretFileName(path string) bool { return isSensitivePath(path) }
 
-// resolveUserFile validates a caller-supplied path against the allowed root
-// and rejects gateway credential files.
+// resolveUserFile resolves a caller-supplied path without any allowed-root or
+// dotfile restriction. Authentication is enforced by middleware, and every
+// authenticated user may browse the host filesystem.
 func (s *Server) resolveUserFile(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("path is required")
 	}
-	resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, raw)
-	if err != nil {
-		return "", err
-	}
-	if isSensitivePath(resolved) {
-		return "", errFileForbidden
-	}
-	return resolved, nil
+	return filepath.Abs(filepath.Clean(raw))
 }
 
 func writeFileError(w http.ResponseWriter, err error) {
@@ -268,8 +204,10 @@ func (s *Server) handleFileRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.ReplaceAll(strings.ReplaceAll(filepath.Base(path), "\\", "_"), "\"", "'")
 	download := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
-	// HTML is always downloaded, even without ?download=1.
-	if download || ext == ".html" || ext == ".htm" || ext == ".xhtml" {
+	// HTML/XHTML may be viewed inline; the CSP sandbox above prevents any
+	// script from running in the gateway origin. Explicit downloads still
+	// carry an attachment disposition.
+	if download {
 		h.Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", name))
 	}
 	http.ServeContent(w, r, filepath.Base(path), st.ModTime(), f)
@@ -427,14 +365,13 @@ func (s *Server) handleFileTree(w http.ResponseWriter, r *http.Request) {
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	if dir == "" {
 		dir = s.cfg.AllowedRoot
+		if strings.TrimSpace(dir) == "" {
+			dir = "/"
+		}
 	}
-	resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, dir)
+	resolved, err := filepath.Abs(filepath.Clean(dir))
 	if err != nil {
 		writeFileError(w, err)
-		return
-	}
-	if isSensitivePath(resolved) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
 		return
 	}
 	st, err := os.Stat(resolved)
@@ -456,9 +393,6 @@ func (s *Server) handleFileTree(w http.ResponseWriter, r *http.Request) {
 	files := make([]fileTreeEntry, 0, len(entries))
 	for _, ent := range entries {
 		full := filepath.Join(resolved, ent.Name())
-		if !driver.IsWithinRoot(s.cfg.AllowedRoot, full) || isSensitivePath(full) {
-			continue
-		}
 		info, err := os.Stat(full)
 		if err != nil {
 			continue
@@ -485,7 +419,7 @@ func (s *Server) handleFileTree(w http.ResponseWriter, r *http.Request) {
 	list := append(dirs, files...)
 
 	parent := filepath.Dir(resolved)
-	if parent == resolved || !driver.IsWithinRoot(s.cfg.AllowedRoot, parent) {
+	if parent == resolved {
 		parent = ""
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

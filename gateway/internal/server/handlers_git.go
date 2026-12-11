@@ -52,14 +52,13 @@ func (s *Server) handleFileGit(w http.ResponseWriter, r *http.Request) {
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	if dir == "" {
 		dir = s.cfg.AllowedRoot
+		if strings.TrimSpace(dir) == "" {
+			dir = "/"
+		}
 	}
-	resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, dir)
+	resolved, err := filepath.Abs(filepath.Clean(dir))
 	if err != nil {
 		writeFileError(w, err)
-		return
-	}
-	if isSensitivePath(resolved) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
 		return
 	}
 	st, err := os.Stat(resolved)
@@ -75,13 +74,9 @@ func (s *Server) handleFileGit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, gitStatusResponse{IsRepo: false, Dir: resolved, Files: []gitFileStatus{}})
 		return
 	}
-	root, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, strings.TrimSpace(top))
+	root, err := filepath.Abs(filepath.Clean(strings.TrimSpace(top)))
 	if err != nil {
-		writeError(w, http.StatusForbidden, err.Error())
-		return
-	}
-	if isSensitivePath(root) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -103,10 +98,6 @@ func (s *Server) handleGitDiff(ctx context.Context, w http.ResponseWriter, root,
 	rel, full, err := resolveGitRelative(s.cfg.AllowedRoot, root, rawPath)
 	if err != nil {
 		writeFileError(w, err)
-		return
-	}
-	if isSensitivePath(full) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
 		return
 	}
 	status, untracked, _ := gitFileStage(ctx, root, rel)
@@ -135,20 +126,16 @@ func (s *Server) handleGitDiff(ctx context.Context, w http.ResponseWriter, root,
 }
 
 func resolveGitRelative(allowedRoot, repoRoot, raw string) (string, string, error) {
-	var full string
-	if filepath.IsAbs(raw) {
-		resolved, err := driver.ResolveWithinRoot(allowedRoot, raw)
-		if err != nil {
-			return "", "", err
-		}
-		full = resolved
-	} else {
-		resolved, err := driver.ResolveWithinRoot(allowedRoot, filepath.Join(repoRoot, filepath.FromSlash(raw)))
-		if err != nil {
-			return "", "", err
-		}
-		full = resolved
+	_ = allowedRoot // retained for signature compatibility; no root confinement
+	candidate := raw
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(repoRoot, filepath.FromSlash(raw))
 	}
+	abs, err := filepath.Abs(filepath.Clean(candidate))
+	if err != nil {
+		return "", "", err
+	}
+	full := abs
 	rel, err := filepath.Rel(repoRoot, full)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("%w: %s is outside repository", driver.ErrOutsideAllowedRoot, full)
@@ -180,9 +167,6 @@ func gitStatusFiles(ctx context.Context, root string) ([]gitFileStatus, error) {
 			i++
 		}
 		full := filepath.Join(root, filepath.FromSlash(rel))
-		if isSensitivePath(full) {
-			continue
-		}
 		untracked := code == "??" || code[0] == '?'
 		staged := !untracked && code[0] != ' '
 		status := statusLetter(code)

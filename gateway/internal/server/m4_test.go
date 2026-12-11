@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -60,13 +61,16 @@ func TestCreateSessionAppliesPresets(t *testing.T) {
 	if calls != "model=m2,thought_level=high,mode=read-only" {
 		t.Fatalf("config calls = %q", calls)
 	}
-	// The latest SetConfigOption result is persisted in configOptions.
+	// Mode is still accepted through the compatibility API, but it is no
+	// longer advertised in user-facing configOptions.
 	var opts []map[string]any
 	if err := json.Unmarshal(sess.ConfigOptions, &opts); err != nil {
 		t.Fatalf("configOptions = %s", sess.ConfigOptions)
 	}
-	if len(opts) != 1 || opts[0]["id"] != "mode" || opts[0]["currentValue"] != "read-only" {
-		t.Fatalf("configOptions = %s", sess.ConfigOptions)
+	for _, opt := range opts {
+		if strings.EqualFold(fmt.Sprint(opt["id"]), "mode") || strings.EqualFold(fmt.Sprint(opt["category"]), "mode") {
+			t.Fatalf("mode option leaked into configOptions = %s", sess.ConfigOptions)
+		}
 	}
 }
 

@@ -444,8 +444,8 @@ func TestSessionLifecycleAndPrompt(t *testing.T) {
 	}
 	outside := t.TempDir()
 	resp, _ = env.do(t, http.MethodPost, "/api/sessions", map[string]any{"driverId": "fake", "cwd": outside})
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("outside cwd status = %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusCreated {
+		t.Errorf("outside cwd status = %d, want 201", resp.StatusCode)
 	}
 
 	resp, data = env.do(t, http.MethodPost, "/api/sessions/"+sess.ID+"/config", map[string]any{"configId": "model", "value": "m2"})

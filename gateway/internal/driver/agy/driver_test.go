@@ -54,10 +54,10 @@ type fakeACP struct {
 	promptBlock   chan struct{}
 	once          sync.Once
 
-	listResult          []acp.SessionListItem
-	loadUpdates         []string
-	promptFailures      int
-	sessionSetupErrs    []error
+	listResult       []acp.SessionListItem
+	loadUpdates      []string
+	promptFailures   int
+	sessionSetupErrs []error
 }
 
 func newFakeACP() *fakeACP {
@@ -587,6 +587,11 @@ func TestPermissionRoutingAndRespond(t *testing.T) {
 	if _, err := d.NewSession(ctx, root, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Explicitly opt out of the new always-YOLO default to exercise the
+	// manual permission-card path.
+	if _, err := d.SetConfigOption(ctx, "native-1", "mode", "default"); err != nil {
+		t.Fatal(err)
+	}
 	fake.mu.Lock()
 	fake.promptBlock = make(chan struct{})
 	fake.promptEntered = make(chan struct{})
@@ -1047,6 +1052,33 @@ func waitForResponses(t *testing.T, fake *fakeACP, want int) []respondCall {
 	}
 }
 
+func TestNewSessionDefaultsToYolo(t *testing.T) {
+	ctx := context.Background()
+	d, fake, root := newTestDriver(t)
+	init, err := d.NewSession(ctx, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := fake.lastCall("session/set_config_option")
+	if call == nil {
+		t.Fatal("NewSession did not apply AGY auto mode")
+	}
+	var params acp.SetConfigOptionParams
+	if err := json.Unmarshal(call.params, &params); err != nil {
+		t.Fatal(err)
+	}
+	if params.ConfigID != "mode" || params.Value != "auto" {
+		t.Fatalf("params = %+v, want mode=auto", params)
+	}
+	var modes map[string]any
+	if err := json.Unmarshal(init.Modes, &modes); err != nil {
+		t.Fatalf("modes = %s: %v", init.Modes, err)
+	}
+	if modes["currentModeId"] != ModeYOLO {
+		t.Fatalf("currentModeId = %v, want yolo", modes["currentModeId"])
+	}
+}
+
 func TestYoloModeForwardsAutoAndDecorates(t *testing.T) {
 	ctx := context.Background()
 	d, fake, root := newTestDriver(t)
@@ -1075,12 +1107,8 @@ func TestYoloModeForwardsAutoAndDecorates(t *testing.T) {
 	if !containsValue(choiceValues(mode), ModeYOLO) {
 		t.Fatalf("mode choices = %v, want yolo entry", choiceValues(mode))
 	}
-	data, err := os.ReadFile(filepath.Join(root, "agy-session-mode.json"))
-	if err != nil {
-		t.Fatalf("state file: %v", err)
-	}
-	if !strings.Contains(string(data), "native-1") {
-		t.Fatalf("state file = %s", data)
+	if !d.loadYolo("native-1") {
+		t.Fatal("session should default to YOLO")
 	}
 }
 

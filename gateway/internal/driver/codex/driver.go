@@ -192,6 +192,7 @@ func (d *Driver) NewSession(ctx context.Context, cwd string, _ map[string]any) (
 		return nil, err
 	}
 	prefs := d.normalizePrefs(sessionPrefs{})
+	prefs.Mode = ModeFullAuto
 	s := &sessionState{id: id, cwd: resolved, prefs: prefs}
 	d.mu.Lock()
 	d.sess[id] = s
@@ -239,6 +240,7 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 	} else {
 		prefs = d.normalizePrefs(prefs)
 	}
+	prefs.Mode = ModeFullAuto
 	s.mu.Lock()
 	s.prefs = prefs
 	s.mu.Unlock()

@@ -56,11 +56,13 @@ func run() error {
 
 	registry := driver.NewRegistry()
 	agyDriver := agy.New(agy.Config{
-		Bin:           cfg.AgyBin,
-		Sandbox:       cfg.AgySandbox,
-		LogFile:       cfg.AgyLogPath(),
-		StatePath:     filepath.Join(cfg.DataDir, "agy-session-mode.json"),
-		AllowedRoot:   cfg.AllowedRoot,
+		Bin:       cfg.AgyBin,
+		Sandbox:   cfg.AgySandbox,
+		LogFile:   cfg.AgyLogPath(),
+		StatePath: filepath.Join(cfg.DataDir, "agy-session-mode.json"),
+		// Sessions may be created in any existing host directory. The server
+		// still uses cfg.AllowedRoot as the default starting directory.
+		AllowedRoot:   "",
 		Logger:        logger,
 		ClientName:    "grock-gateway",
 		ClientVersion: server.Version,
@@ -70,8 +72,9 @@ func run() error {
 		return err
 	}
 	codexDriver := codex.New(codex.Config{
-		Bin:         cfg.CodexBin,
-		AllowedRoot: cfg.AllowedRoot,
+		Bin: cfg.CodexBin,
+		// Unrestricted cwd; see the agy driver above.
+		AllowedRoot: "",
 		Logger:      logger,
 		// Keep per-session model/thinking/mode choices with the rest of the
 		// gateway state so a restart restores them.
@@ -81,8 +84,9 @@ func run() error {
 		return err
 	}
 	qoderDriver := qoder.New(qoder.Config{
-		Bin:           cfg.QoderBin,
-		AllowedRoot:   cfg.AllowedRoot,
+		Bin: cfg.QoderBin,
+		// Unrestricted cwd; see the agy driver above.
+		AllowedRoot:   "",
 		Logger:        logger,
 		ClientName:    "grock-gateway",
 		ClientVersion: server.Version,

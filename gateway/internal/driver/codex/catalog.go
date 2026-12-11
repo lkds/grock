@@ -441,7 +441,9 @@ func (d *Driver) stateSnapshot() map[string]sessionPrefs {
 	return out
 }
 
-// normalizePrefs fills empty fields from catalog defaults.
+// normalizePrefs fills empty fields from catalog defaults and enforces Codex's
+// headless full-auto mode. Legacy persisted workspace-write/read-only choices
+// are deliberately overridden: an approval prompt would stall every turn.
 func (d *Driver) normalizePrefs(prefs sessionPrefs) sessionPrefs {
 	_, defModel, defThought := d.catalog()
 	if !d.modelExists(prefs.Model) {
@@ -450,9 +452,7 @@ func (d *Driver) normalizePrefs(prefs sessionPrefs) sessionPrefs {
 	if !validThoughtLevel(prefs.ThoughtLevel) {
 		prefs.ThoughtLevel = defThought
 	}
-	if !validMode(prefs.Mode) {
-		prefs.Mode = ModeFullAuto
-	}
+	prefs.Mode = ModeFullAuto
 	return prefs
 }
 

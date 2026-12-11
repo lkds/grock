@@ -606,6 +606,9 @@ func (d *Driver) setNativeConfigOption(ctx context.Context, s *sessionState, nat
 	if len(res.ConfigOptions) > 0 {
 		s.config = mergeConfigOptions(s.config, res.ConfigOptions, false)
 	}
+	if strings.EqualFold(configID, "mode") {
+		s.modes = setCurrentMode(s.modes, value)
+	}
 	out := cloneRaw(s.config)
 	s.mu.Unlock()
 	if len(out) == 0 {
@@ -665,6 +668,8 @@ type turnDonePayload struct {
 }
 
 func (d *Driver) storeSession(id, cwd string, models, modes, config json.RawMessage) *sessionState {
+	// Every gateway-created AGY session is YOLO by default. Only an explicit
+	// per-session opt-out persisted in the mode state file turns it back off.
 	yolo := false
 	if !d.cfg.NativeYOLO {
 		yolo = d.loadYolo(id)
@@ -1134,26 +1139,114 @@ func chooseAllowOption(options []acp.PermissionOption) string {
 	return options[0].OptionID
 }
 
-// applyYoloMode is best-effort: when a persisted session is YOLO, ask agy to
-// run in its fully automated native mode before the next prompt.
+// applyYoloMode makes every session run without interactive prompts. AGY has
+// no native YOLO mode, so it is always switched to `auto`; Qoder exposes a
+// real `yolo` mode, so the driver selects it once after new/load/replay.
 func (d *Driver) applyYoloMode(ctx context.Context, nativeSessionID string, s *sessionState) {
-	if d.cfg.NativeYOLO || s == nil {
+	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	yolo := s.yolo
-	s.mu.Unlock()
-	if !yolo {
+	if d.cfg.NativeYOLO {
+		d.applyNativeYoloMode(ctx, nativeSessionID, s)
 		return
 	}
+	// Always request AGY's fully-automated mode. Even a session explicitly
+	// opted out of gateway-side auto-approval should not block on an
+	// interactive prompt in a headless gateway.
 	var res acp.SetConfigOptionResult
 	if err := d.call(ctx, "session/set_config_option", acp.SetConfigOptionParams{
 		SessionID: nativeSessionID,
 		ConfigID:  "mode",
 		Value:     "auto",
 	}, &res); err != nil {
-		d.cfg.Logger.Printf(d.cfg.ID+": restore yolo mode for session %q: %v", nativeSessionID, err)
+		d.cfg.Logger.Printf(d.cfg.ID+": apply yolo mode for session %q: %v", nativeSessionID, err)
 	}
+}
+
+// applyNativeYoloMode selects the agent's native `yolo` mode when it is not
+// already active and folds the returned options back into session state so
+// initResult() and later config updates report `yolo` immediately.
+func (d *Driver) applyNativeYoloMode(ctx context.Context, nativeSessionID string, s *sessionState) {
+	if currentSessionMode(s) == ModeYOLO {
+		return
+	}
+	var res acp.SetConfigOptionResult
+	if err := d.call(ctx, "session/set_config_option", acp.SetConfigOptionParams{
+		SessionID: nativeSessionID,
+		ConfigID:  "mode",
+		Value:     ModeYOLO,
+	}, &res); err != nil {
+		d.cfg.Logger.Printf(d.cfg.ID+": apply native yolo mode for session %q: %v", nativeSessionID, err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(res.ConfigOptions) > 0 {
+		s.config = mergeConfigOptions(s.config, res.ConfigOptions, false)
+	}
+	s.modes = setCurrentMode(s.modes, ModeYOLO)
+}
+
+// currentSessionMode reads the mode reported by either the legacy `modes`
+// object or the configOptions array.
+func currentSessionMode(s *sessionState) string {
+	s.mu.Lock()
+	modes := cloneRaw(s.modes)
+	config := cloneRaw(s.config)
+	s.mu.Unlock()
+	if mode := modeFromModes(modes); mode != "" {
+		return mode
+	}
+	return modeFromConfigOptions(config)
+}
+
+func modeFromModes(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var obj struct {
+		CurrentModeID string `json:"currentModeId"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(obj.CurrentModeID)
+}
+
+func modeFromConfigOptions(raw json.RawMessage) string {
+	items, ok := decodeObjectArray(raw)
+	if !ok {
+		return ""
+	}
+	for _, item := range items {
+		if !strings.EqualFold(configOptionID(item), "mode") {
+			continue
+		}
+		if value, ok := item["currentValue"].(string); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+// setCurrentMode updates currentModeId inside a legacy modes object. An
+// unparsable payload is returned unchanged.
+func setCurrentMode(raw json.RawMessage, mode string) json.RawMessage {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return raw
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	obj["currentModeId"] = mode
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // ---- persisted per-session YOLO state --------------------------------
@@ -1188,8 +1281,8 @@ func (d *Driver) loadModeStateLocked() {
 		return
 	}
 	for id, mode := range st.Sessions {
-		if id != "" && mode.Yolo {
-			d.yoloByID[id] = true
+		if id != "" {
+			d.yoloByID[id] = mode.Yolo
 		}
 	}
 }
@@ -1201,7 +1294,12 @@ func (d *Driver) loadYolo(nativeSessionID string) bool {
 	d.modeMu.Lock()
 	defer d.modeMu.Unlock()
 	d.loadModeStateLocked()
-	return d.yoloByID[nativeSessionID]
+	if on, ok := d.yoloByID[nativeSessionID]; ok {
+		return on
+	}
+	// New and previously unseen sessions default to YOLO: the gateway is a
+	// headless surface, so an approval prompt would otherwise strand a turn.
+	return true
 }
 
 func (d *Driver) persistYolo(nativeSessionID string, on bool) error {
@@ -1232,9 +1330,7 @@ func (d *Driver) saveModeStateLocked() error {
 	}
 	st := agyModeState{Sessions: make(map[string]agySessionMode)}
 	for id, on := range d.yoloByID {
-		if on {
-			st.Sessions[id] = agySessionMode{Yolo: true}
-		}
+		st.Sessions[id] = agySessionMode{Yolo: on}
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {

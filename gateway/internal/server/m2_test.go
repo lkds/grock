@@ -243,7 +243,7 @@ func TestWorkspacesAPI(t *testing.T) {
 	if err := json.Unmarshal(data, &ws); err != nil {
 		t.Fatal(err)
 	}
-	if ws.Dir != env.root || ws.Parent != "" {
+	if ws.Dir != env.root || ws.Parent != filepath.Dir(env.root) {
 		t.Fatalf("workspace meta = %+v", ws)
 	}
 	if len(ws.Dirs) != 2 || ws.Dirs[0].Name != "alpha" || ws.Dirs[1].Name != "zeta" {
@@ -258,8 +258,8 @@ func TestWorkspacesAPI(t *testing.T) {
 		t.Fatalf("parent = %q, want %q", ws.Parent, env.root)
 	}
 	outside := t.TempDir()
-	if resp, _ := env.do(t, http.MethodGet, "/api/workspaces?dir="+outside, nil); resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("outside status = %d", resp.StatusCode)
+	if resp, data := env.do(t, http.MethodGet, "/api/workspaces?dir="+outside, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("outside status = %d body=%s", resp.StatusCode, data)
 	}
 }
 

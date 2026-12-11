@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -200,19 +201,59 @@ func (s *Server) decorateConfigOptions(driverID string, raw json.RawMessage) jso
 	if trimmed == "" || trimmed == "null" {
 		return raw
 	}
-	drv, ok := s.registry.Get(driverID)
+	out := raw
+	if drv, ok := s.registry.Get(driverID); ok {
+		if decorator, ok := drv.(driver.ConfigDecorator); ok {
+			if decorated := decorator.DecorateConfigOptions(raw); len(decorated) > 0 {
+				out = decorated
+			}
+		}
+	}
+	// Mode switching is intentionally not part of the user-facing config
+	// surface: every driver now defaults to YOLO/full-auto. Strip the group
+	// here so cached, historical and live payloads all agree.
+	return stripModeConfigOption(out)
+}
+
+// stripModeConfigOption removes any config option whose id or category is
+// "mode" (case-insensitive). Driver SetConfigOption remains callable for
+// compatibility/tests; only the advertised UI/API surface is filtered.
+func stripModeConfigOption(raw json.RawMessage) json.RawMessage {
+	items, ok := decodeConfigOptionObjects(raw)
 	if !ok {
 		return raw
 	}
-	decorator, ok := drv.(driver.ConfigDecorator)
-	if !ok {
+	filtered := make([]map[string]any, 0, len(items))
+	changed := false
+	for _, item := range items {
+		id, _ := item["id"].(string)
+		category, _ := item["category"].(string)
+		if strings.EqualFold(strings.TrimSpace(id), "mode") || strings.EqualFold(strings.TrimSpace(category), "mode") {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	if !changed {
 		return raw
 	}
-	out := decorator.DecorateConfigOptions(raw)
-	if len(out) == 0 {
+	out, err := json.Marshal(filtered)
+	if err != nil {
 		return raw
 	}
 	return out
+}
+
+func decodeConfigOptionObjects(raw json.RawMessage) ([]map[string]any, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, false
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, false
+	}
+	return items, true
 }
 
 func (s *Server) decorateDriverConfigEntry(driverID string, entry driverConfigCacheEntry) driverConfigCacheEntry {
@@ -237,8 +278,11 @@ func (s *Server) probeDriverConfig(ctx context.Context, driverID string, drv dri
 			cwd := strings.TrimSpace(latest.Cwd)
 			if cwd == "" {
 				cwd = s.cfg.AllowedRoot
+				if strings.TrimSpace(cwd) == "" {
+					cwd = "/"
+				}
 			}
-			if resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, cwd); err == nil {
+			if resolved, err := filepath.Abs(filepath.Clean(cwd)); err == nil {
 				if init, lerr := drv.LoadSession(probeCtx, latest.NativeSessionID, resolved); lerr == nil && init != nil {
 					var entry driverConfigCacheEntry
 					if mergeConfigEntry(&entry, init.Models, init.Modes, init.ConfigOptions) {
@@ -253,7 +297,11 @@ func (s *Server) probeDriverConfig(ctx context.Context, driverID string, drv dri
 	}
 	// Last resort: create a throwaway native session purely to read its
 	// configOptions. No Grock session row is written for it.
-	init, err := drv.NewSession(probeCtx, s.cfg.AllowedRoot, nil)
+	probeCwd := strings.TrimSpace(s.cfg.AllowedRoot)
+	if probeCwd == "" {
+		probeCwd = "/"
+	}
+	init, err := drv.NewSession(probeCtx, probeCwd, nil)
 	if err != nil || init == nil {
 		if err != nil {
 			s.log.Printf("probe driver %s new session: %v", driverID, err)
@@ -448,6 +496,12 @@ func (s *Server) restoreSessionConfigOptions(ctx context.Context, drv driver.Age
 		if want == "" {
 			continue
 		}
+		// Never replay a saved 'mode' value: legacy DB rows may still carry
+		// mode=default/ask from before YOLO became the default and must not be
+		// allowed to downgrade a freshly loaded session.
+		if strings.EqualFold(strings.TrimSpace(id), "mode") {
+			continue
+		}
 		key := strings.ToLower(id)
 		if restrictToLoaded {
 			if _, ok := loaded[key]; !ok {
@@ -517,9 +571,12 @@ func (s *Server) handleDriverNativeSessions(w http.ResponseWriter, r *http.Reque
 		cwd := strings.TrimSpace(item.Cwd)
 		if cwd == "" {
 			cwd = s.cfg.AllowedRoot
+			if strings.TrimSpace(cwd) == "" {
+				cwd = "/"
+			}
 		}
-		resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, cwd)
-		if err != nil || isSensitivePath(resolved) {
+		resolved, err := filepath.Abs(filepath.Clean(cwd))
+		if err != nil {
 			continue
 		}
 		out = append(out, nativeSessionItem{
@@ -580,14 +637,13 @@ func (s *Server) handleImportSession(w http.ResponseWriter, r *http.Request) {
 	cwd := strings.TrimSpace(req.Cwd)
 	if cwd == "" {
 		cwd = s.cfg.AllowedRoot
+		if strings.TrimSpace(cwd) == "" {
+			cwd = "/"
+		}
 	}
-	resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, cwd)
+	resolved, err := filepath.Abs(filepath.Clean(cwd))
 	if err != nil {
-		writeError(w, http.StatusForbidden, err.Error())
-		return
-	}
-	if isSensitivePath(resolved) {
-		writeError(w, http.StatusForbidden, errFileForbidden.Error())
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := driver.EnsureDir(resolved); err != nil {

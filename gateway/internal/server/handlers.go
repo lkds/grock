@@ -203,8 +203,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	cwd := strings.TrimSpace(req.Cwd)
 	if cwd == "" {
 		cwd = s.cfg.AllowedRoot
+		if strings.TrimSpace(cwd) == "" {
+			cwd = "/"
+		}
 	}
-	resolved, err := driver.ResolveWithinRoot(s.cfg.AllowedRoot, cwd)
+	resolved, err := filepath.Abs(filepath.Clean(cwd))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

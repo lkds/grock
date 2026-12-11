@@ -96,7 +96,7 @@ func (d *v22Provider) DefaultConfigOptions(context.Context) (json.RawMessage, er
 
 // ---- 1.1 sensitive paths + active-document headers --------------------
 
-func TestSensitivePathsForbiddenAcrossFileAPIs(t *testing.T) {
+func TestAllFilePathsVisibleToAuthenticatedUsers(t *testing.T) {
 	env := newTestEnv(t)
 	files := []string{
 		filepath.Join(env.root, ".ssh", "id_rsa"),
@@ -113,7 +113,7 @@ func TestSensitivePathsForbiddenAcrossFileAPIs(t *testing.T) {
 	for _, path := range files {
 		for _, ep := range []string{"/api/files/raw", "/api/files/preview"} {
 			resp, body := rawGet(t, env.ts.URL, ep+"?path="+url.QueryEscape(path))
-			if resp.StatusCode != http.StatusForbidden {
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "secret") {
 				t.Fatalf("%s %s status = %d body=%s", ep, path, resp.StatusCode, body)
 			}
 		}
@@ -122,7 +122,7 @@ func TestSensitivePathsForbiddenAcrossFileAPIs(t *testing.T) {
 	sshDir := filepath.Join(env.root, ".ssh")
 	for _, ep := range []string{"/api/files/tree", "/api/workspaces"} {
 		resp, body := rawGet(t, env.ts.URL, ep+"?dir="+url.QueryEscape(sshDir))
-		if resp.StatusCode != http.StatusForbidden {
+		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s sensitive dir status = %d body=%s", ep, resp.StatusCode, body)
 		}
 	}
@@ -137,10 +137,13 @@ func TestSensitivePathsForbiddenAcrossFileAPIs(t *testing.T) {
 	if err := json.Unmarshal(body, &tree); err != nil {
 		t.Fatal(err)
 	}
+	seen := make(map[string]bool)
 	for _, entry := range tree.Entries {
-		switch entry.Name {
-		case ".ssh", ".gemini", ".aws", "grock.db", "grock-release.jks", "prod.env", "server.pem":
-			t.Fatalf("sensitive entry listed: %+v", entry)
+		seen[entry.Name] = true
+	}
+	for _, name := range []string{".ssh", ".gemini", ".aws", "grock.db", "grock-release.jks", "prod.env", "server.pem"} {
+		if !seen[name] {
+			t.Fatalf("entry %q missing from tree: %+v", name, tree.Entries)
 		}
 	}
 }
@@ -156,8 +159,8 @@ func TestActiveDocumentHeaders(t *testing.T) {
 		name       string
 		wantAttach bool
 	}{
-		{"page.html", true},
-		{"page.xhtml", true},
+		{"page.html", false},
+		{"page.xhtml", false},
 		{"vector.svg", false},
 		{"data.xml", false},
 	}
@@ -180,6 +183,26 @@ func TestActiveDocumentHeaders(t *testing.T) {
 		if !tc.wantAttach && cd != "" {
 			t.Errorf("%s content-disposition = %q, want empty", tc.name, cd)
 		}
+	}
+}
+
+func TestConfigOptionsStripModeGroup(t *testing.T) {
+	root := t.TempDir()
+	provider := &v22Provider{
+		fakeDriver: newFakeDriver("stream", root),
+		id:         "modeprov",
+		opts:       json.RawMessage(`[{"id":"model","currentValue":"m1"},{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default"}]}]`),
+	}
+	env := newEnvWithDriver(t, provider)
+	resp, data := env.do(t, http.MethodGet, "/api/drivers/"+provider.id+"/config-options", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("config-options = %d %s", resp.StatusCode, data)
+	}
+	if !strings.Contains(string(data), "m1") {
+		t.Fatalf("model option missing: %s", data)
+	}
+	if strings.Contains(string(data), `"mode"`) {
+		t.Fatalf("mode option leaked into configOptions: %s", data)
 	}
 }
 
@@ -545,14 +568,36 @@ func TestNativeSessionsAndImportIdempotentWithReplay(t *testing.T) {
 	if err := json.Unmarshal(data, &native); err != nil {
 		t.Fatal(err)
 	}
-	if !native.Supported || len(native.Sessions) != 2 {
+	if !native.Supported || len(native.Sessions) != 3 {
 		t.Fatalf("native sessions = %+v", native)
 	}
 	if native.Sessions[0].NativeSessionID != "n-already" || native.Sessions[0].ImportedSessionID != imported.ID {
 		t.Fatalf("imported marker = %+v", native.Sessions[0])
 	}
-	if native.Sessions[1].NativeSessionID != "n-empty-cwd" || native.Sessions[1].Cwd != root {
-		t.Fatalf("default cwd = %+v", native.Sessions[1])
+	if native.Sessions[1].NativeSessionID != "n-outside" || native.Sessions[1].Cwd != outside {
+		t.Fatalf("outside cwd = %+v", native.Sessions[1])
+	}
+	if native.Sessions[2].NativeSessionID != "n-empty-cwd" || native.Sessions[2].Cwd != root {
+		t.Fatalf("default cwd = %+v", native.Sessions[2])
+	}
+}
+
+func TestImportSessionOutsideAllowedRoot(t *testing.T) {
+	outside := t.TempDir()
+	imp := newV22Driver(t.TempDir(), "importer-outside")
+	env := newEnvWithDriver(t, imp)
+	resp, data := env.do(t, http.MethodPost, "/api/sessions/import", map[string]any{
+		"driverId": imp.id, "nativeSessionId": "n-outside", "cwd": outside, "title": "Outside",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("import outside = %d %s", resp.StatusCode, data)
+	}
+	var imported sessionResponse
+	if err := json.Unmarshal(data, &imported); err != nil {
+		t.Fatal(err)
+	}
+	if imported.Cwd != outside {
+		t.Fatalf("imported cwd = %q, want %q", imported.Cwd, outside)
 	}
 }
 
@@ -604,11 +649,18 @@ func TestFileGitStatusAndDiff(t *testing.T) {
 	if f, ok := byPath["new.txt"]; !ok || f.Status != "?" || !f.Untracked || f.Added != 2 {
 		t.Fatalf("new.txt status = %+v", byPath["new.txt"])
 	}
-	if _, ok := byPath["secret.pem"]; ok {
-		t.Fatal("sensitive untracked file listed")
+	if _, ok := byPath["secret.pem"]; !ok {
+		t.Fatal("untracked secret.pem should be listed")
 	}
-	if _, ok := byPath[".ssh"]; ok {
-		t.Fatal("sensitive directory listed")
+	foundSSH := false
+	for path := range byPath {
+		if path == ".ssh" || strings.HasPrefix(path, ".ssh/") {
+			foundSSH = true
+			break
+		}
+	}
+	if !foundSSH {
+		t.Fatalf("untracked .ssh directory should be listed: %+v", byPath)
 	}
 
 	resp, data = env.do(t, http.MethodGet, "/api/files/git?dir="+url.QueryEscape(env.root)+"&path=old.txt", nil)
@@ -634,9 +686,9 @@ func TestFileGitStatusAndDiff(t *testing.T) {
 		t.Fatalf("untracked diff = %+v", diff)
 	}
 
-	resp, _ = env.do(t, http.MethodGet, "/api/files/git?dir="+url.QueryEscape(env.root)+"&path=secret.pem", nil)
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("sensitive diff status = %d", resp.StatusCode)
+	resp, data = env.do(t, http.MethodGet, "/api/files/git?dir="+url.QueryEscape(env.root)+"&path=secret.pem", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("secret diff status = %d body=%s", resp.StatusCode, data)
 	}
 
 	nonRepo := newTestEnv(t)

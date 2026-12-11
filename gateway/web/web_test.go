@@ -560,7 +560,7 @@ func TestVideoAudioPreviewFrontend(t *testing.T) {
 	}
 	js := string(jsAsset)
 	for _, want := range []string{
-		`const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|ogv|mkv|avi)$/i;`,
+		`const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|ogv|mkv|avi|3gp|flv|wmv|mpe?g)$/i;`,
 		`const AUDIO_EXT_RE = /\.(mp3|wav|ogg|oga|opus|m4a|aac|flac)$/i;`,
 		`function extractVideoPaths(text)`,
 		`root.__videoPaths`,
@@ -678,6 +678,118 @@ func TestWorkspaceCreationFrontend(t *testing.T) {
 	} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("app.js missing workspace creation handler %q", want)
+		}
+	}
+}
+
+// TestMediaGalleryAndUnifiedViewerContract pins the v2.4 media work: mode
+// selection is gone, the workspace browser has filter/sort/album controls, and
+// one viewer handles both images and videos with native gestures.
+func TestMediaGalleryAndUnifiedViewerContract(t *testing.T) {
+	htmlAsset, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlAsset)
+	for _, gone := range []string{`id="modeChip"`, `id="modeChipValue"`} {
+		if strings.Contains(html, gone) {
+			t.Fatalf("index.html must not contain removed mode selector %q", gone)
+		}
+	}
+	for _, want := range []string{
+		`id="filesToolbar"`,
+		`class="files-toolbar"`,
+		`data-files-filter="all"`,
+		`data-files-filter="media"`,
+		`data-files-filter="dirs"`,
+		`id="filesSortBtn"`,
+		`id="filesViewBtn"`,
+		`id="lightboxCounter"`,
+		`id="lightboxMeta"`,
+		`id="lightboxRateBtn"`,
+		`id="lightboxZoomBtn"`,
+		`id="lightboxCopyBtn"`,
+		`id="lightboxPrev"`,
+		`id="lightboxNext"`,
+		`id="lightboxSlide"`,
+		`id="lightboxVideo"`,
+		`id="lightboxVideoError"`,
+		`id="lightboxStrip"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing media gallery markup %q", want)
+		}
+	}
+
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, gone := range []string{`modeChip`, `body.mode =`, `newPrefs.mode =`} {
+		if strings.Contains(js, gone) {
+			t.Fatalf("app.js must not reference removed mode UI %q", gone)
+		}
+	}
+	for _, want := range []string{
+		`heic|heif|tiff?`,
+		`3gp|flv|wmv|mpe?g`,
+		`function fileThumbURL(path, width)`,
+		`'/api/files/thumb?'`,
+		`function openMediaViewer(items, startIndex)`,
+		`function openLightbox(path, name)`,
+		`function collectMessageMedia(root)`,
+		`grock_files_view_v1`,
+		`grock_files_sort_v1`,
+		`state.filesEntries`,
+		`grid-mode`,
+		`grid-media`,
+		`media-tile `,
+		`is-video`,
+		`lightboxSlide`,
+		`lightboxVideo`,
+		`pointerdown`,
+		`function toggleDoubleTapZoom(`,
+		`function onLightboxPointerMove(`,
+		`ArrowLeft`,
+		`ArrowRight`,
+		`全屏`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing media gallery behavior %q", want)
+		}
+	}
+
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`.files-toolbar`,
+		`.files-filters`,
+		`.files-pill`,
+		`.file-thumb-wrap`,
+		`.file-thumb`,
+		`.file-thumb-badge`,
+		`.files-list.grid-mode`,
+		`.grid-dirs`,
+		`.grid-dir-chip`,
+		`.grid-media`,
+		`.media-tile`,
+		`.media-tile-badge`,
+		`.media-tile-fallback`,
+		`.media-tile-file`,
+		`.lightbox-top`,
+		`.lightbox-counter`,
+		`.lightbox-nav`,
+		`.lightbox-stage`,
+		`.lightbox-strip`,
+		`.lightbox.chrome-hidden`,
+		`repeat(3, minmax(0, 1fr))`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing media gallery rule %q", want)
 		}
 	}
 }

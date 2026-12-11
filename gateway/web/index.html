@@ -127,10 +127,6 @@
               <span class="chip-label" id="thoughtChipValue">思考: 默认</span>
               <svg class="chip-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4" /></svg>
             </button>
-            <button class="chip" id="modeChip" type="button">
-              <span class="chip-label" id="modeChipValue">模式: 默认</span>
-              <svg class="chip-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4" /></svg>
-            </button>
           </div>
         </div>
         <div class="composer" id="composer">
@@ -282,21 +278,50 @@
       </div>
     </div>
 
-    <!-- full-screen image lightbox -->
+    <!-- full-screen unified media viewer (images + video) -->
     <div class="lightbox" id="lightbox" hidden>
-      <div class="lightbox-stage" id="lightboxStage">
-        <img id="lightboxImg" alt="" />
-      </div>
-      <div class="lightbox-bar">
-        <div class="lightbox-info">
-          <strong id="lightboxName">图片</strong>
-          <span id="lightboxPath"></span>
+      <div class="lightbox-top">
+        <button class="lightbox-iconbtn lightbox-close" id="lightboxCloseBtn" type="button" aria-label="关闭查看器">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+        </button>
+        <div class="lightbox-center">
+          <div class="lightbox-headline">
+            <span class="lightbox-counter" id="lightboxCounter">1 / 1</span>
+            <strong id="lightboxName">图片</strong>
+          </div>
+          <span class="lightbox-meta" id="lightboxMeta"></span>
+          <span class="lightbox-path" id="lightboxPath"></span>
         </div>
         <div class="lightbox-actions">
-          <a class="btn ghost sm" id="lightboxDownload" href="#" download aria-label="保存原图（下载）" title="保存原图（下载）">保存原图</a>
-          <button class="btn primary sm" id="lightboxCloseBtn" type="button">关闭</button>
+          <button class="lightbox-iconbtn lightbox-rate" id="lightboxRateBtn" type="button" hidden aria-label="播放速度">1x</button>
+          <button class="lightbox-iconbtn" id="lightboxZoomBtn" type="button" hidden aria-label="重置缩放">1x</button>
+          <button class="lightbox-iconbtn" id="lightboxCopyBtn" type="button" aria-label="复制路径">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9h9v11H9zM6 15H4V4h9v2" /></svg>
+          </button>
+          <a class="lightbox-iconbtn" id="lightboxDownload" href="#" download aria-label="下载" title="下载">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16" /></svg>
+          </a>
         </div>
       </div>
+      <div class="lightbox-stage" id="lightboxStage">
+        <button class="lightbox-nav prev" id="lightboxPrev" type="button" aria-label="上一张">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6" /></svg>
+        </button>
+        <div class="lightbox-slide" id="lightboxSlide">
+          <img id="lightboxImg" alt="" draggable="false" />
+          <video id="lightboxVideo" controls playsinline preload="metadata" hidden></video>
+          <div class="lightbox-video-error" id="lightboxVideoError" hidden>
+            <div class="lightbox-video-error-icon">▶</div>
+            <strong>当前浏览器无法播放此视频</strong>
+            <span>可能是编码不受支持，可下载后使用本地播放器观看。</span>
+            <button class="btn primary sm" id="lightboxVideoDownloadBtn" type="button">下载视频</button>
+          </div>
+        </div>
+        <button class="lightbox-nav next" id="lightboxNext" type="button" aria-label="下一张">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+        </button>
+      </div>
+      <div class="lightbox-strip" id="lightboxStrip" hidden></div>
     </div>
 
     <!-- file preview drawer -->
@@ -345,6 +370,20 @@
         <div class="files-nav" id="filesNav">
           <button class="icon-btn small" id="filesUpBtn" type="button" aria-label="上一级">↑</button>
           <div class="files-crumbs" id="filesCrumbs"></div>
+        </div>
+        <div class="files-toolbar" id="filesToolbar">
+          <div class="files-filters">
+            <button class="files-pill active" type="button" data-files-filter="all">全部</button>
+            <button class="files-pill" type="button" data-files-filter="media">媒体</button>
+            <button class="files-pill" type="button" data-files-filter="dirs">目录</button>
+          </div>
+          <div class="files-tools">
+            <button class="files-sortbtn" id="filesSortBtn" type="button" aria-label="切换排序">名称</button>
+            <button class="files-viewbtn" id="filesViewBtn" type="button" aria-label="切换视图">
+              <span class="files-view-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.4"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.4"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.4"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.4"/></svg></span>
+              <span id="filesViewLabel">网格</span>
+            </button>
+          </div>
         </div>
         <div class="files-list" id="filesList"></div>
         <div class="git-view" id="gitView" hidden>

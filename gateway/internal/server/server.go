@@ -69,6 +69,12 @@ type Server struct {
 	// usage caches the last live quota snapshot shared by every client.
 	usage usageState
 
+	// thumbSem bounds concurrent thumbnail generation (ffmpeg/decode) so
+	// opening a folder with many media files cannot spawn a process storm.
+	thumbSem      chan struct{}
+	thumbMu       sync.Mutex
+	thumbInflight map[string]*thumbFlight
+
 	// quotaProvidersOverride replaces external-provider auto-discovery when
 	// non-nil. Tests use an empty slice to keep quota queries hermetic.
 	quotaProvidersOverride []quotaProviderSource
@@ -97,16 +103,18 @@ func New(cfg Config) *Server {
 		cfg.Addr = "0.0.0.0:8787"
 	}
 	s := &Server{
-		cfg:          cfg,
-		registry:     cfg.Registry,
-		store:        cfg.Store,
-		hub:          NewHub(),
-		mux:          http.NewServeMux(),
-		log:          cfg.Logger,
-		startedAt:    time.Now().UTC(),
+		cfg:             cfg,
+		registry:        cfg.Registry,
+		store:           cfg.Store,
+		hub:             NewHub(),
+		mux:             http.NewServeMux(),
+		log:             cfg.Logger,
+		startedAt:       time.Now().UTC(),
 		loadedNative:    make(map[string]bool),
 		nativeToSession: make(map[string]string),
 		shutdownCh:      make(chan struct{}),
+		thumbSem:        make(chan struct{}, 4),
+		thumbInflight:   make(map[string]*thumbFlight),
 	}
 	s.notifier = permission.NewNotifier(cfg.Store, nil, cfg.Logger)
 	s.permHub = permission.NewHub(permission.Config{
@@ -225,6 +233,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /ws", s.handleWS)
 	s.mux.HandleFunc("GET /download/grock.apk", s.handleAPK)
 	s.mux.HandleFunc("GET /api/files/raw", s.handleFileRaw)
+	s.mux.HandleFunc("GET /api/files/thumb", s.handleFileThumb)
 	s.mux.HandleFunc("GET /api/files/git", s.handleFileGit)
 	s.mux.HandleFunc("GET /api/files/preview", s.handleFilePreview)
 	s.mux.HandleFunc("GET /api/files/tree", s.handleFileTree)

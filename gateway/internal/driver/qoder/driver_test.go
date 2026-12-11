@@ -465,8 +465,8 @@ func TestNewSessionKeepsNativeModesAndModels(t *testing.T) {
 	if got := countModeValue(mode, "dontAsk"); got != 1 {
 		t.Errorf("dontAsk choice count = %d, want 1", got)
 	}
-	if mode.CurrentValue != "default" {
-		t.Errorf("mode currentValue = %q", mode.CurrentValue)
+	if mode.CurrentValue != "yolo" {
+		t.Errorf("mode currentValue = %q, want yolo", mode.CurrentValue)
 	}
 	model := groupByID(t, groups, "model")
 	if model.CurrentValue != "fast" {
@@ -506,6 +506,33 @@ func TestNewSessionKeepsNativeModesAndModels(t *testing.T) {
 	}
 	if models.CurrentModelID != "fast" || len(models.AvailableModels) != 2 {
 		t.Errorf("models = %+v", models)
+	}
+}
+
+func TestNewSessionAppliesNativeYolo(t *testing.T) {
+	d, capture := newTestDriver(t)
+	ctx, cancel := testContext(t)
+	defer cancel()
+
+	if _, err := d.NewSession(ctx, "", nil); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	var sawYolo bool
+	for _, entry := range readCapture(t, capture) {
+		if entry.Method != "session/set_config_option" {
+			continue
+		}
+		var p struct {
+			ConfigID string `json:"configId"`
+			Value    string `json:"value"`
+		}
+		_ = json.Unmarshal(entry.Params, &p)
+		if p.ConfigID == "mode" && p.Value == "yolo" {
+			sawYolo = true
+		}
+	}
+	if !sawYolo {
+		t.Fatal("NewSession did not send session/set_config_option mode=yolo")
 	}
 }
 

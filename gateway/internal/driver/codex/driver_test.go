@@ -484,36 +484,38 @@ func TestSetConfigOptionPersistsAcrossReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cases := []struct{ id, value string }{
-		{"model", "auto"},
-		{"thought_level", "xhigh"},
-		{"mode", "read-only"},
+	cases := []struct{ id, value, want string }{
+		{"model", "auto", "auto"},
+		{"thought_level", "xhigh", "xhigh"},
+		// Persisted legacy modes are overridden to full-auto.
+		{"mode", "read-only", ModeFullAuto},
 	}
 	for _, c := range cases {
 		raw, err := d.SetConfigOption(context.Background(), res.NativeSessionID, c.id, c.value)
 		if err != nil {
 			t.Fatalf("set %s: %v", c.id, err)
 		}
-		if decodeOptions(t, raw)[c.id].CurrentValue != c.value {
-			t.Fatalf("%s not applied: %s", c.id, raw)
+		if got := decodeOptions(t, raw)[c.id].CurrentValue; got != c.want {
+			t.Fatalf("%s not applied: got %q want %q: %s", c.id, got, c.want, raw)
 		}
 	}
 	data, err := os.ReadFile(statePath)
 	if err != nil {
 		t.Fatalf("state file: %v", err)
 	}
-	if !strings.Contains(string(data), "read-only") || !strings.Contains(string(data), "xhigh") {
+	if !strings.Contains(string(data), ModeFullAuto) || !strings.Contains(string(data), "xhigh") {
 		t.Fatalf("state file = %s", data)
 	}
 
-	// A fresh driver (gateway restart) must restore the persisted choices.
+	// A fresh driver (gateway restart) must restore the persisted choices,
+	// while mode remains pinned to full-auto.
 	d2 := New(Config{Bin: "codex", AllowedRoot: root, CatalogPath: catalogPath, ConfigPath: configPath, StatePath: statePath})
 	loaded, err := d2.LoadSession(context.Background(), res.NativeSessionID, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	opts := decodeOptions(t, loaded.ConfigOptions)
-	if opts["model"].CurrentValue != "auto" || opts["thought_level"].CurrentValue != "xhigh" || opts["mode"].CurrentValue != "read-only" {
+	if opts["model"].CurrentValue != "auto" || opts["thought_level"].CurrentValue != "xhigh" || opts["mode"].CurrentValue != ModeFullAuto {
 		t.Fatalf("restored options = %s", loaded.ConfigOptions)
 	}
 }
@@ -622,10 +624,13 @@ echo '{"type":"turn.completed"}'
 		t.Fatal(err)
 	}
 	joined := strings.Join(readArgs(t, argsFile), "\x00")
-	for _, want := range []string{"-s", "workspace-write", "-m", "m2", "model_reasoning_effort=\"xhigh\""} {
+	for _, want := range []string{"--dangerously-bypass-approvals-and-sandbox", "-m", "m2", "model_reasoning_effort=\"xhigh\""} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("prompt args missing %q: %s", want, joined)
 		}
+	}
+	if strings.Contains(joined, "-s\x00workspace-write") {
+		t.Fatalf("legacy workspace-write mode leaked into args: %s", joined)
 	}
 }
 

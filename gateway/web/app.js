@@ -43,6 +43,8 @@ const ICONS = {
   edit: '<path d="M4 20h4L20 8l-4-4L4 16z"/>',
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
   folder: '<path d="M3 7.5h6L11 10h10v9.5H3z"/>',
+  video: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none"/>',
+  audio: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
   check: '<path d="m5 12 4.5 4.5L19 7"/>',
   chevronRight: '<path d="m9 6 6 6-6 6"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
@@ -65,7 +67,7 @@ const state = {
   session: null,
   newDriver: 'agy',
   newCwd: '',
-  newPrefs: { model: '', thought_level: '', mode: '' },
+  newPrefs: { model: '', thought_level: '' },
   creating: null,
   dirCurrent: '',
   dirParent: '',
@@ -110,10 +112,18 @@ const state = {
   filesParent: '',
   filesRoot: '',
   filesTab: 'files',
+  filesEntries: [],
+  filesFilter: 'all',
+  filesView: 'list',
+  filesSort: 'name',
   gitDir: '',
   gitData: null,
-  filePreview: null
+  filePreview: null,
+  mediaViewer: null
 };
+
+const FILES_VIEW_KEY = 'grock_files_view_v1';
+const FILES_SORT_KEY = 'grock_files_sort_v1';
 
 let dom = {};
 
@@ -369,8 +379,8 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|avif)$/i;
-const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|ogv|mkv|avi)$/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|avif|heic|heif|tiff?)$/i;
+const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|ogv|mkv|avi|3gp|flv|wmv|mpe?g)$/i;
 const AUDIO_EXT_RE = /\.(mp3|wav|ogg|oga|opus|m4a|aac|flac)$/i;
 const FILE_EXT_RE = /\.(md|markdown|txt|log|json|jsonl|ya?ml|toml|ini|conf|sh|bash|zsh|py|go|rs|c|h|cc|cpp|java|kt|ts|tsx|js|jsx|mjs|css|scss|html?|xml|svg|pdf|csv|tsv|sql|env)$/i;
 
@@ -445,6 +455,32 @@ function fileRawURL(path, download) {
   if (state.token) q.set('token', state.token);
   if (download) q.set('download', '1');
   return '/api/files/raw?' + q.toString();
+}
+
+function fileThumbURL(path, width) {
+  const q = new URLSearchParams();
+  q.set('path', String(path || ''));
+  q.set('w', String(width || 360));
+  if (state.token) q.set('token', state.token);
+  return '/api/files/thumb?' + q.toString();
+}
+
+function readStoredPref(key, allowed, fallback) {
+  try {
+    const value = localStorage.getItem(key);
+    if (value && allowed.indexOf(value) >= 0) return value;
+  } catch (e) { /* storage unavailable */ }
+  return fallback;
+}
+
+function loadFilesPrefs() {
+  state.filesView = readStoredPref(FILES_VIEW_KEY, ['list', 'grid'], 'list');
+  state.filesSort = readStoredPref(FILES_SORT_KEY, ['name', 'time', 'size'], 'name');
+}
+
+function saveFilesPrefs() {
+  try { localStorage.setItem(FILES_VIEW_KEY, state.filesView); } catch (e) { /* ignore */ }
+  try { localStorage.setItem(FILES_SORT_KEY, state.filesSort); } catch (e) { /* ignore */ }
 }
 
 function fileChipHtml(label, path, range) {
@@ -839,6 +875,25 @@ function addError(message) {
 // preview cards below the body. Missing paths disappear silently (media error
 // handlers remove the card), and Set-based de-duplication keeps streaming or
 // replayed turns from rendering the same asset twice.
+function collectMessageMedia(root) {
+  const out = [];
+  const seen = new Set();
+  if (!root || !root.querySelectorAll) return out;
+  root.querySelectorAll('.md-img[data-lightbox-path], .gallery-item[data-lightbox-path], .msg-image-card[data-lightbox-path], .inline-video-card[data-media-path], .file-chip[data-file-path], .msg-attachment[data-file-path]').forEach((el) => {
+    const path = String(el.dataset.mediaPath || el.dataset.lightboxPath || el.dataset.filePath || '');
+    if (!path || seen.has(path)) return;
+    const video = VIDEO_EXT_RE.test(path.split('?')[0]);
+    if (!video && !IMAGE_EXT_RE.test(path.split('?')[0]) && !el.classList.contains('inline-video-card')) return;
+    seen.add(path);
+    out.push(normalizeMediaItem({
+      path: path,
+      name: el.dataset.fileName || baseName(path),
+      isVideo: video || (!!el.dataset.mediaPath && el.classList.contains('inline-video-card'))
+    }));
+  });
+  return out.filter(Boolean);
+}
+
 function attachInlineGallery(root, raw) {
   if (!root || !raw) return;
 
@@ -889,10 +944,14 @@ function attachInlineGallery(root, raw) {
   videos.forEach((path) => {
     root.__videoPaths.add(path);
     const card = mk('div', 'inline-video-card');
+    card.dataset.mediaPath = path;
+    card.dataset.fileName = baseName(path);
     const video = mk('video');
     video.controls = true;
     video.playsInline = true;
     video.preload = 'metadata';
+    video.dataset.mediaPath = path;
+    video.dataset.fileName = baseName(path);
     video.src = fileRawURL(path);
     video.addEventListener('error', () => {
       card.remove();
@@ -902,10 +961,24 @@ function attachInlineGallery(root, raw) {
 
     const bar = mk('div', 'inline-video-bar');
     bar.appendChild(mk('span', 'inline-video-name', baseName(path)));
-    const open = mk('button', 'inline-video-open', '预览');
+    const open = mk('button', 'inline-video-open', '全屏');
     open.type = 'button';
-    open.dataset.filePath = path;
+    open.dataset.mediaPath = path;
     open.dataset.fileName = baseName(path);
+    open.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      // Pause the inline player so audio never doubles inside the viewer.
+      try { video.pause(); } catch (e) { /* ignore */ }
+      const scope = card.closest('.msg, .msg-assistant, .msg-user') || root;
+      const items = collectMessageMedia(scope);
+      let idx = items.findIndex((item) => item.path === path);
+      if (idx < 0) {
+        items.push(normalizeMediaItem({ path: path, name: baseName(path), isVideo: true }));
+        idx = items.length - 1;
+      }
+      openMediaViewer(items, idx);
+    });
     bar.appendChild(open);
     const dl = mk('a', 'inline-video-open', '下载');
     dl.href = fileRawURL(path, true);
@@ -1931,13 +2004,13 @@ function presetGroups(driverId) {
     // without inventing a thought_level group.
     return [
       { id: 'model', name: 'Model', category: 'model', kind: 'model', current: usePrefs ? (state.newPrefs.model || '') : '', choices: [] },
-      { id: 'mode', name: 'Mode', category: 'mode', kind: 'mode', current: usePrefs ? (state.newPrefs.mode || '') : '', choices: modeChoices('qoder') }
+      { id: 'mode', name: 'Mode', category: 'mode', kind: 'mode', current: '', choices: modeChoices('qoder') }
     ];
   }
   return [
     { id: 'model', name: 'Model', category: 'model', kind: 'model', current: usePrefs ? (state.newPrefs.model || '') : '', choices: [] },
     { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', kind: 'thought_level', current: usePrefs ? (state.newPrefs.thought_level || '') : '', choices: thoughtChoices() },
-    { id: 'mode', name: 'Mode', category: 'mode', kind: 'mode', current: usePrefs ? (state.newPrefs.mode || '') : '', choices: modeChoices(driver) }
+    { id: 'mode', name: 'Mode', category: 'mode', kind: 'mode', current: '', choices: modeChoices(driver) }
   ];
 }
 
@@ -2034,11 +2107,6 @@ function renderChips() {
   const tc = choiceFor(tg);
   dom.thoughtChipValue.textContent = '思考: ' + (tc ? thoughtLabel(tc.value) : '默认');
   if (dom.thoughtChip) dom.thoughtChip.hidden = !tg || !Array.isArray(tg.choices) || !tg.choices.length;
-
-  const g = groupFor('mode', groups);
-  const c = choiceFor(g);
-  dom.modeChipValue.textContent = '模式: ' + (c ? modeLabel(c.value) : '默认');
-  if (dom.modeChip) dom.modeChip.classList.toggle('yolo', !!c && String(c.value).toLowerCase() === 'yolo');
   if (dom.chips) dom.chips.scrollLeft = 0;
 }
 
@@ -2832,9 +2900,14 @@ function openChipSheet(kind) {
 function openAllConfig() {
   const groups = configGroups();
   openSheet('对话配置', 'all');
-  const labels = { model: '模型', thought_level: '思考强度', mode: '执行模式' };
-  for (const kind of ['model', 'thought_level', 'mode']) {
-    const group = groupFor(kind, groups);
+  const labels = { model: '模型', thought_level: '思考强度' };
+  const visible = groups.filter((g) => {
+    const id = String((g && g.id) || '').toLowerCase();
+    const cat = String((g && g.category) || '').toLowerCase();
+    return id !== 'mode' && cat !== 'mode';
+  });
+  for (const kind of ['model', 'thought_level']) {
+    const group = groupFor(kind, visible);
     if (!group) continue;
     sheetSection(labels[kind]);
     const current = choiceFor(group);
@@ -3803,7 +3876,7 @@ function selectDriver(id) {
     return;
   }
   state.newDriver = next;
-  state.newPrefs = { model: '', thought_level: '', mode: '' };
+  state.newPrefs = { model: '', thought_level: '' };
   renderWelcomeDrivers();
   renderHeader();
   renderChips();
@@ -3868,10 +3941,9 @@ async function ensureSession() {
     const body = { driverId: state.newDriver, cwd: state.newCwd || undefined, title: '' };
     if (state.newPrefs.model) body.model = state.newPrefs.model;
     if (state.newPrefs.thought_level) body.thoughtLevel = state.newPrefs.thought_level;
-    if (state.newPrefs.mode) body.mode = state.newPrefs.mode;
     const sess = await api('/api/sessions', { method: 'POST', body: body });
     state.sessions.unshift(sess);
-    state.newPrefs = { model: '', thought_level: '', mode: '' };
+    state.newPrefs = { model: '', thought_level: '' };
     renderSessions();
     await openSession(sess.id);
     return sess.id;
@@ -4230,24 +4302,585 @@ window.__grockCloseDrawer = function () {
 /* image lightbox / file preview / workspace browser                   */
 /* ------------------------------------------------------------------ */
 
-function openLightbox(path, name) {
-  const p = String(path || '');
-  if (!p || !dom.lightbox) return;
-  const remote = /^https?:\/\//i.test(p);
-  dom.lightboxImg.src = remote ? p : fileRawURL(p);
-  dom.lightboxImg.alt = name || baseName(p) || '图片';
-  dom.lightboxName.textContent = name || baseName(p) || '图片';
-  dom.lightboxPath.textContent = p;
-  dom.lightboxDownload.href = remote ? p : fileRawURL(p, true);
-  dom.lightboxDownload.setAttribute('download', name || baseName(p) || 'image');
+function mediaPathIsRemote(path) {
+  return /^https?:\/\//i.test(String(path || ''));
+}
+
+function normalizeMediaItem(raw) {
+  if (!raw) return null;
+  const obj = typeof raw === 'string' ? { path: raw } : raw;
+  const path = String(obj.path || '');
+  if (!path) return null;
+  const clean = path.split('?')[0].split('#')[0];
+  const isVideo = obj.isVideo !== undefined ? !!obj.isVideo : VIDEO_EXT_RE.test(clean);
+  return {
+    path: path,
+    name: String(obj.name || baseName(clean) || (isVideo ? '视频' : '图片')),
+    isVideo: isVideo,
+    remote: mediaPathIsRemote(path),
+    size: Number(obj.size) || 0
+  };
+}
+
+let lbScale = 1;
+let lbTx = 0;
+let lbTy = 0;
+let lbPointers = new Map();
+let lbGesture = null;
+let lbTapTimer = null;
+let lbLastTap = { at: 0, x: 0, y: 0 };
+const LB_MAX_SCALE = 4;
+const LB_DOUBLE_SCALE = 2.5;
+const MEDIA_RATES = [0.75, 1, 1.25, 1.5, 2];
+
+function currentMediaItem() {
+  const mv = state.mediaViewer;
+  return mv && mv.items[mv.index] ? mv.items[mv.index] : null;
+}
+
+function trimScale(value) {
+  return String(Math.round(Number(value) * 100) / 100).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function formatDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+
+function openMediaViewer(items, startIndex) {
+  if (!dom.lightbox) return;
+  const list = (Array.isArray(items) ? items : []).map(normalizeMediaItem).filter(Boolean);
+  if (!list.length) return;
+  const start = Math.max(0, Math.min(Number(startIndex) || 0, list.length - 1));
+  state.mediaViewer = { items: list, index: start, token: 'mv-' + Date.now() };
+  clearTimeout(lbTapTimer);
+  lbTapTimer = null;
+  lbLastTap = { at: 0, x: 0, y: 0 };
+  lbPointers = new Map();
+  lbGesture = null;
+  resetLightboxSurface();
   dom.lightbox.hidden = false;
+  dom.lightbox.classList.remove('chrome-hidden');
+  setLightboxBackdropAlpha(1);
+  renderMediaViewerItem();
+}
+
+// Backward-compatible single-image entry point used by older call sites.
+function openLightbox(path, name) {
+  openMediaViewer([{ path: path, name: name }], 0);
 }
 
 function closeLightbox() {
   if (!dom.lightbox || dom.lightbox.hidden) return;
+  clearTimeout(lbTapTimer);
+  lbTapTimer = null;
+  lbPointers = new Map();
+  lbGesture = null;
+  state.mediaViewer = null;
+  resetLightboxSurface();
+  if (dom.lightboxStrip) {
+    dom.lightboxStrip.hidden = true;
+    dom.lightboxStrip.innerHTML = '';
+  }
+  dom.lightbox.classList.remove('chrome-hidden', 'is-zoomed', 'is-image');
+  dom.lightbox.style.removeProperty('--lb-alpha');
   dom.lightbox.hidden = true;
-  dom.lightboxImg.removeAttribute('src');
-  dom.lightboxImg.removeAttribute('alt');
+}
+
+function resetLightboxSurface() {
+  const v = dom.lightboxVideo;
+  if (v) {
+    try { v.pause(); } catch (e) { /* ignore */ }
+    try { v.currentTime = 0; } catch (e) { /* ignore */ }
+    v.removeAttribute('src');
+    try { v.load(); } catch (e) { /* ignore */ }
+    v.playbackRate = 1;
+    v.hidden = true;
+    v.onloadedmetadata = null;
+    v.onerror = null;
+  }
+  if (dom.lightboxVideoError) dom.lightboxVideoError.hidden = true;
+  if (dom.lightboxRateBtn) {
+    dom.lightboxRateBtn.hidden = true;
+    dom.lightboxRateBtn.textContent = '1x';
+  }
+  if (dom.lightboxImg) {
+    dom.lightboxImg.hidden = false;
+    dom.lightboxImg.style.transform = '';
+    dom.lightboxImg.onload = null;
+    dom.lightboxImg.onerror = null;
+    dom.lightboxImg.removeAttribute('src');
+  }
+  if (dom.lightboxSlide) {
+    dom.lightboxSlide.style.transition = 'none';
+    dom.lightboxSlide.style.transform = '';
+  }
+  lbScale = 1;
+  lbTx = 0;
+  lbTy = 0;
+  updateZoomUi();
+}
+
+function renderMediaViewerItem() {
+  const mv = state.mediaViewer;
+  if (!mv || !dom.lightbox) return;
+  const item = mv.items[mv.index];
+  if (!item) return;
+  const token = mv.token + ':' + mv.index;
+  const active = () => !!(state.mediaViewer && state.mediaViewer.token === mv.token && state.mediaViewer.index === mv.index);
+
+  dom.lightboxName.textContent = item.name;
+  dom.lightboxPath.textContent = item.path;
+  dom.lightboxPath.title = item.path;
+  dom.lightboxMeta.textContent = item.isVideo ? '视频' : '图片';
+  dom.lightboxCounter.textContent = (mv.index + 1) + ' / ' + mv.items.length;
+  dom.lightboxCounter.hidden = mv.items.length <= 1;
+  dom.lightbox.classList.toggle('is-image', !item.isVideo);
+  dom.lightboxDownload.href = item.remote ? item.path : fileRawURL(item.path, true);
+  dom.lightboxDownload.setAttribute('download', item.name);
+  if (dom.lightboxPrev) dom.lightboxPrev.hidden = mv.items.length <= 1;
+  if (dom.lightboxNext) dom.lightboxNext.hidden = mv.items.length <= 1;
+
+  if (item.isVideo) {
+    dom.lightboxImg.hidden = true;
+    dom.lightboxImg.removeAttribute('src');
+    if (dom.lightboxRateBtn) {
+      dom.lightboxRateBtn.hidden = false;
+      dom.lightboxRateBtn.textContent = '1x';
+    }
+    if (dom.lightboxVideoError) dom.lightboxVideoError.hidden = true;
+    const v = dom.lightboxVideo;
+    if (v) {
+      v.hidden = false;
+      v.playbackRate = 1;
+      v.onloadedmetadata = () => {
+        if (!active()) return;
+        if (dom.lightboxMeta) {
+          const bits = [v.videoWidth + '×' + v.videoHeight, formatDuration(v.duration)];
+          if (item.size) bits.push(humanSize(item.size));
+          dom.lightboxMeta.textContent = bits.join(' · ');
+        }
+      };
+      v.onerror = () => {
+        if (!active()) return;
+        v.hidden = true;
+        if (dom.lightboxVideoError) dom.lightboxVideoError.hidden = false;
+        if (dom.lightboxMeta) dom.lightboxMeta.textContent = '编码不支持' + (item.size ? ' · ' + humanSize(item.size) : '');
+      };
+      v.src = item.remote ? item.path : fileRawURL(item.path);
+      try { v.load(); } catch (e) { /* ignore */ }
+    }
+  } else {
+    if (dom.lightboxVideo) dom.lightboxVideo.hidden = true;
+    if (dom.lightboxVideoError) dom.lightboxVideoError.hidden = true;
+    if (dom.lightboxRateBtn) dom.lightboxRateBtn.hidden = true;
+    const img = dom.lightboxImg;
+    img.hidden = false;
+    img.onload = () => {
+      if (!active()) return;
+      if (dom.lightboxMeta) {
+        const bits = [img.naturalWidth + '×' + img.naturalHeight];
+        if (item.size) bits.push(humanSize(item.size));
+        dom.lightboxMeta.textContent = bits.join(' · ');
+      }
+    };
+    img.onerror = () => {
+      if (!active()) return;
+      if (dom.lightboxMeta) dom.lightboxMeta.textContent = '无法加载图片' + (item.size ? ' · ' + humanSize(item.size) : '');
+    };
+    img.src = item.remote ? item.path : fileRawURL(item.path);
+  }
+  lbScale = 1;
+  lbTx = 0;
+  lbTy = 0;
+  updateZoomUi();
+  preloadAdjacentMedia();
+  renderLightboxStrip();
+  void token;
+}
+
+function preloadAdjacentMedia() {
+  const mv = state.mediaViewer;
+  if (!mv) return;
+  [mv.index - 1, mv.index + 1].forEach((idx) => {
+    const item = mv.items[idx];
+    if (!item || item.isVideo) return;
+    try {
+      const im = new Image();
+      im.decoding = 'async';
+      im.src = item.remote ? item.path : fileRawURL(item.path);
+    } catch (e) { /* ignore */ }
+  });
+}
+
+function renderLightboxStrip() {
+  const strip = dom.lightboxStrip;
+  if (!strip) return;
+  const mv = state.mediaViewer;
+  strip.innerHTML = '';
+  if (!mv || mv.items.length <= 1) {
+    strip.hidden = true;
+    return;
+  }
+  strip.hidden = false;
+  mv.items.forEach((item, idx) => {
+    const b = mk('button', 'lightbox-thumb' + (idx === mv.index ? ' active' : ''));
+    b.type = 'button';
+    b.dataset.mediaIndex = String(idx);
+    b.setAttribute('aria-label', item.name);
+    if (item.isVideo) {
+      if (!item.remote) {
+        const img = mk('img');
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.alt = '';
+        img.src = fileThumbURL(item.path, 120);
+        img.addEventListener('error', () => { img.remove(); b.classList.add('no-thumb'); }, { once: true });
+        b.appendChild(img);
+      }
+      b.appendChild(mk('span', 'lightbox-thumb-play', '▶'));
+    } else {
+      const img = mk('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.alt = '';
+      img.src = item.remote ? item.path : fileThumbURL(item.path, 120);
+      let retried = false;
+      img.addEventListener('error', () => {
+        if (!retried && !item.remote) {
+          retried = true;
+          img.src = fileRawURL(item.path);
+          return;
+        }
+        img.remove();
+        b.classList.add('no-thumb');
+      });
+      b.appendChild(img);
+    }
+    b.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      goToMediaIndex(idx);
+    });
+    strip.appendChild(b);
+  });
+  requestAnimationFrame(() => updateLightboxStripActive(true));
+}
+
+function updateLightboxStripActive(scroll) {
+  const strip = dom.lightboxStrip;
+  if (!strip) return;
+  const active = strip.querySelector('.lightbox-thumb.active');
+  if (!active) return;
+  if (scroll) {
+    const left = active.offsetLeft - (strip.clientWidth - active.offsetWidth) / 2;
+    try { strip.scrollTo({ left: Math.max(0, left), behavior: 'smooth' }); } catch (e) { strip.scrollLeft = Math.max(0, left); }
+  }
+}
+
+function goToMediaIndex(next) {
+  const mv = state.mediaViewer;
+  if (!mv) return;
+  const idx = Math.max(0, Math.min(Number(next) || 0, mv.items.length - 1));
+  if (idx === mv.index) return;
+  resetLightboxSurface();
+  mv.index = idx;
+  renderMediaViewerItem();
+}
+
+function stepMedia(delta) {
+  const mv = state.mediaViewer;
+  if (!mv) return;
+  goToMediaIndex(mv.index + delta);
+}
+
+function updateZoomUi() {
+  if (dom.lightboxZoomBtn) {
+    dom.lightboxZoomBtn.hidden = lbScale <= 1.001;
+    dom.lightboxZoomBtn.textContent = trimScale(lbScale) + 'x';
+  }
+  if (dom.lightbox) dom.lightbox.classList.toggle('is-zoomed', lbScale > 1.001);
+}
+
+function clampMediaPan() {
+  const img = dom.lightboxImg;
+  if (!img) return;
+  const maxX = Math.max(0, (img.offsetWidth * (lbScale - 1)) / 2);
+  const maxY = Math.max(0, (img.offsetHeight * (lbScale - 1)) / 2);
+  lbTx = Math.max(-maxX, Math.min(maxX, lbTx));
+  lbTy = Math.max(-maxY, Math.min(maxY, lbTy));
+}
+
+function applyMediaTransform() {
+  const img = dom.lightboxImg;
+  if (!img) return;
+  const has = lbScale !== 1 || lbTx !== 0 || lbTy !== 0;
+  img.style.transform = has ? 'translate3d(' + lbTx.toFixed(2) + 'px, ' + lbTy.toFixed(2) + 'px, 0) scale(' + lbScale.toFixed(3) + ')' : '';
+  updateZoomUi();
+}
+
+function setSlideTransform(x, y, scale, animate) {
+  const el = dom.lightboxSlide;
+  if (!el) return;
+  el.style.transition = animate ? 'transform 190ms cubic-bezier(0.22, 0.61, 0.36, 1)' : 'none';
+  el.style.transform = 'translate3d(' + x.toFixed(2) + 'px, ' + y.toFixed(2) + 'px, 0) scale(' + scale.toFixed(3) + ')';
+}
+
+function setLightboxBackdropAlpha(alpha) {
+  if (!dom.lightbox) return;
+  dom.lightbox.style.setProperty('--lb-alpha', String(Math.max(0, Math.min(1, alpha))));
+}
+
+function resetMediaTransform() {
+  lbScale = 1;
+  lbTx = 0;
+  lbTy = 0;
+  applyMediaTransform();
+}
+
+function toggleDoubleTapZoom(x, y) {
+  const item = currentMediaItem();
+  if (!item || item.isVideo) return;
+  if (lbScale > 1.05) {
+    resetMediaTransform();
+    return;
+  }
+  const img = dom.lightboxImg;
+  if (!img) return;
+  const rect = img.getBoundingClientRect();
+  const cx = x - (rect.left + rect.width / 2);
+  const cy = y - (rect.top + rect.height / 2);
+  lbScale = LB_DOUBLE_SCALE;
+  lbTx = cx * (1 - lbScale);
+  lbTy = cy * (1 - lbScale);
+  clampMediaPan();
+  applyMediaTransform();
+}
+
+function toggleLightboxChrome() {
+  if (!dom.lightbox) return;
+  dom.lightbox.classList.toggle('chrome-hidden');
+}
+
+function cycleLightboxRate() {
+  if (!dom.lightboxVideo || dom.lightboxVideo.hidden) return;
+  let idx = MEDIA_RATES.indexOf(dom.lightboxVideo.playbackRate);
+  if (idx < 0) idx = MEDIA_RATES.indexOf(1);
+  idx = (idx + 1) % MEDIA_RATES.length;
+  const rate = MEDIA_RATES[idx];
+  dom.lightboxVideo.playbackRate = rate;
+  if (dom.lightboxRateBtn) dom.lightboxRateBtn.textContent = trimScale(rate) + 'x';
+}
+
+function lightboxGestureAllowed(target) {
+  if (!state.mediaViewer || !target || !target.closest) return false;
+  if (target.closest('button, a')) return false;
+  // Never hijack the native <video> controls surface; swipe around the video
+  // or on the backdrop instead.
+  if (target.closest('video')) return false;
+  return true;
+}
+
+function startLightboxPinch() {
+  const pts = Array.from(lbPointers.values());
+  if (pts.length < 2) return;
+  const a = pts[0];
+  const b = pts[1];
+  lbGesture = {
+    kind: 'pinch',
+    startDist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    startScale: lbScale,
+    startTx: lbTx,
+    startTy: lbTy,
+    startMid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+    moved: true
+  };
+  if (dom.lightboxSlide) dom.lightboxSlide.style.transform = '';
+}
+
+function onLightboxPointerDown(ev) {
+  if (!lightboxGestureAllowed(ev.target)) return;
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+  lbPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  try { dom.lightboxStage.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+  if (!dom.lightbox) return;
+  dom.lightbox.classList.add('dragging');
+  if (lbPointers.size === 2) {
+    startLightboxPinch();
+    return;
+  }
+  if (lbPointers.size === 1) {
+    lbGesture = {
+      kind: 'single',
+      startX: ev.clientX,
+      startY: ev.clientY,
+      startTime: Date.now(),
+      startTx: lbTx,
+      startTy: lbTy,
+      startScale: lbScale,
+      mode: '',
+      moved: false
+    };
+  }
+}
+
+function onLightboxPointerMove(ev) {
+  if (!lbPointers.has(ev.pointerId) || !lbGesture) return;
+  lbPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  if (lbGesture.kind === 'pinch') {
+    if (lbPointers.size < 2) return;
+    const item = currentMediaItem();
+    if (!item || item.isVideo) return;
+    const pts = Array.from(lbPointers.values());
+    const a = pts[0];
+    const b = pts[1];
+    const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const scale = Math.max(1, Math.min(LB_MAX_SCALE, lbGesture.startScale * (dist / lbGesture.startDist)));
+    if (dom.lightboxSlide) {
+      const rect = dom.lightboxSlide.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const ratio = scale / lbGesture.startScale;
+      lbTx = (mid.x - cx) - ratio * (lbGesture.startMid.x - cx - lbGesture.startTx);
+      lbTy = (mid.y - cy) - ratio * (lbGesture.startMid.y - cy - lbGesture.startTy);
+    }
+    lbScale = scale;
+    if (lbScale <= 1.001) { lbTx = 0; lbTy = 0; }
+    else clampMediaPan();
+    applyMediaTransform();
+    if (ev.cancelable) ev.preventDefault();
+    return;
+  }
+  if (lbGesture.kind !== 'single' || lbPointers.size !== 1) return;
+  const dx = ev.clientX - lbGesture.startX;
+  const dy = ev.clientY - lbGesture.startY;
+  if (!lbGesture.mode) {
+    if (lbScale > 1.001) {
+      lbGesture.mode = 'pan';
+    } else if (Math.abs(dx) > 8 && Math.abs(dx) >= Math.abs(dy)) {
+      lbGesture.mode = 'swipe';
+    } else if (dy > 8 && Math.abs(dy) > Math.abs(dx)) {
+      lbGesture.mode = 'dismiss';
+    } else if (dy < -8 && Math.abs(dy) > Math.abs(dx)) {
+      lbGesture.mode = 'pullup';
+    }
+    if (lbGesture.mode) lbGesture.moved = true;
+  }
+  if (lbGesture.mode === 'pan') {
+    lbTx = lbGesture.startTx + dx;
+    lbTy = lbGesture.startTy + dy;
+    clampMediaPan();
+    applyMediaTransform();
+    if (ev.cancelable) ev.preventDefault();
+    return;
+  }
+  if (lbGesture.mode === 'swipe') {
+    setSlideTransform(dx, 0, 1, false);
+    if (ev.cancelable) ev.preventDefault();
+    return;
+  }
+  if (lbGesture.mode === 'dismiss') {
+    const progress = Math.min(1, Math.max(0, dy) / 520);
+    setSlideTransform(dx * 0.25, Math.max(0, dy), 1 - progress * 0.22, false);
+    setLightboxBackdropAlpha(1 - progress * 0.8);
+    if (ev.cancelable) ev.preventDefault();
+    return;
+  }
+  if (lbGesture.mode === 'pullup') {
+    setSlideTransform(0, Math.max(0, dy) * 0.3, 1, false);
+    if (ev.cancelable) ev.preventDefault();
+  }
+}
+
+function handleLightboxTap(x, y) {
+  const now = Date.now();
+  if (now - lbLastTap.at < 300 && Math.hypot(x - lbLastTap.x, y - lbLastTap.y) < 34) {
+    clearTimeout(lbTapTimer);
+    lbTapTimer = null;
+    lbLastTap = { at: 0, x: 0, y: 0 };
+    toggleDoubleTapZoom(x, y);
+    return;
+  }
+  lbLastTap = { at: now, x: x, y: y };
+  clearTimeout(lbTapTimer);
+  lbTapTimer = window.setTimeout(() => {
+    lbTapTimer = null;
+    toggleLightboxChrome();
+  }, 300);
+}
+
+function onLightboxPointerUp(ev) {
+  if (!lbPointers.has(ev.pointerId)) return;
+  lbPointers.delete(ev.pointerId);
+  if (dom.lightbox) dom.lightbox.classList.remove('dragging');
+  if (!lbGesture) return;
+  if (lbGesture.kind === 'pinch') {
+    if (lbPointers.size >= 2) return;
+    if (lbPointers.size === 1) {
+      const p = Array.from(lbPointers.values())[0];
+      lbGesture = {
+        kind: 'single',
+        startX: p.x,
+        startY: p.y,
+        startTime: Date.now(),
+        startTx: lbTx,
+        startTy: lbTy,
+        startScale: lbScale,
+        mode: '',
+        moved: true
+      };
+    } else {
+      lbGesture = null;
+    }
+    return;
+  }
+  if (lbGesture.kind !== 'single') return;
+  const g = lbGesture;
+  lbGesture = null;
+  if (!g.moved) {
+    handleLightboxTap(ev.clientX, ev.clientY);
+    return;
+  }
+  if (g.mode === 'pan') {
+    clampMediaPan();
+    applyMediaTransform();
+    return;
+  }
+  if (g.mode === 'swipe') {
+    const dx = ev.clientX - g.startX;
+    const dt = Math.max(1, Date.now() - g.startTime);
+    const velocity = Math.abs(dx) / dt;
+    const mv = state.mediaViewer;
+    if (mv && mv.items.length > 1 && (Math.abs(dx) > 60 || velocity > 0.55)) {
+      const target = mv.index + (dx < 0 ? 1 : -1);
+      if (target >= 0 && target < mv.items.length) {
+        setSlideTransform(dx < 0 ? -window.innerWidth * 0.5 : window.innerWidth * 0.5, 0, 0.98, true);
+        window.setTimeout(() => {
+          if (!state.mediaViewer) return;
+          goToMediaIndex(target);
+          setSlideTransform(0, 0, 1, false);
+        }, 110);
+        return;
+      }
+    }
+    setSlideTransform(0, 0, 1, true);
+    return;
+  }
+  if (g.mode === 'dismiss') {
+    const dy = ev.clientY - g.startY;
+    if (dy > 95) {
+      closeLightbox();
+      return;
+    }
+    setSlideTransform(0, 0, 1, true);
+    setLightboxBackdropAlpha(1);
+    return;
+  }
+  setSlideTransform(0, 0, 1, true);
+  setLightboxBackdropAlpha(1);
 }
 
 function fileExtLabel(ext) {
@@ -4313,6 +4946,11 @@ function renderFilePreview() {
     img.src = fileRawURL(d.path || cur.path);
     card.appendChild(img);
     card.appendChild(mk('div', 'preview-hint', '点击图片查看大图 · ' + humanSize(d.size)));
+    const full = mk('button', 'preview-full-btn', '全屏查看');
+    full.type = 'button';
+    full.dataset.lightboxPath = d.path || cur.path;
+    full.dataset.fileName = d.name || baseName(cur.path);
+    card.appendChild(full);
     dom.filePreviewBody.appendChild(card);
     return;
   }
@@ -4333,6 +4971,14 @@ function renderFilePreview() {
     card.appendChild(video);
     card.appendChild(mk('div', 'preview-hint',
       humanSize(d.size) + ' · ' + String(d.ext || '').replace(/^\./, '').toUpperCase() + ' 视频'));
+    const full = mk('button', 'preview-full-btn', '全屏查看');
+    full.type = 'button';
+    full.dataset.mediaPath = d.path || cur.path;
+    full.dataset.fileName = d.name || baseName(cur.path);
+    full.addEventListener('click', () => {
+      try { video.pause(); } catch (e) { /* ignore */ }
+    });
+    card.appendChild(full);
     card.appendChild(fallback);
     dom.filePreviewBody.appendChild(card);
     return;
@@ -4458,6 +5104,7 @@ function applyFilesTabUi(tab) {
     dom.filesTabGit.setAttribute('aria-selected', git ? 'true' : 'false');
   }
   if (dom.filesNav) dom.filesNav.hidden = git;
+  if (dom.filesToolbar) dom.filesToolbar.hidden = git;
   if (dom.filesList) dom.filesList.hidden = git;
   if (dom.gitView) dom.gitView.hidden = !git;
 }
@@ -4511,6 +5158,7 @@ async function openFilesSheet(dir, tab) {
 function closeFilesSheet() {
   if (!dom.filesSheet || dom.filesSheet.hidden) return;
   dom.filesSheet.hidden = true;
+  state.filesEntries = [];
   dom.filesList.innerHTML = '';
   dom.gitSummary.innerHTML = '';
   dom.gitList.innerHTML = '';
@@ -4668,24 +5316,23 @@ async function loadFilesDir(dir) {
   if (!dom.filesSheet || dom.filesSheet.hidden) return;
   state.filesDir = (data && data.dir) || dir || '';
   state.filesParent = (data && data.parent) || '';
-  dom.filesDirLabel.textContent = state.filesDir;
+  if (dom.filesDirLabel) dom.filesDirLabel.textContent = state.filesDir;
   renderFilesCrumbs();
   renderFilesList((data && data.entries) || []);
 }
 
+// renderFilesCrumbs always builds from the true filesystem root so users can
+// tap '/' and reach the host root even when the API default is /root.
 function renderFilesCrumbs() {
-  const root = (state.filesRoot || state.filesDir || '').replace(/\/+$/, '') || '/';
-  const current = state.filesDir || '';
-  let rel = '';
-  if (current === root || current === root + '/') rel = '';
-  else if (current.startsWith(root === '/' ? '/' : root + '/')) rel = current.slice(root === '/' ? 1 : root.length);
+  if (!dom.filesCrumbs) return;
+  const current = String(state.filesDir || '/');
   dom.filesCrumbs.innerHTML = '';
   const rootBtn = mk('button', 'crumb', '/');
   rootBtn.type = 'button';
-  rootBtn.addEventListener('click', () => { loadFilesDir(root).catch(() => {}); });
+  rootBtn.addEventListener('click', () => { loadFilesDir('/').catch(() => {}); });
   dom.filesCrumbs.appendChild(rootBtn);
-  let acc = root === '/' ? '' : root;
-  rel.split('/').filter(Boolean).forEach((seg) => {
+  let acc = '';
+  current.split('/').filter(Boolean).forEach((seg) => {
     acc = acc + '/' + seg;
     const b = mk('button', 'crumb', seg);
     b.type = 'button';
@@ -4696,19 +5343,162 @@ function renderFilesCrumbs() {
   try { dom.filesCrumbs.scrollLeft = dom.filesCrumbs.scrollWidth; } catch (e) { /* ignore */ }
 }
 
+function entryIsMedia(ent) {
+  return !!(ent && (ent.isImage || ent.isVideo));
+}
+
+function compareNames(a, b) {
+  return String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' });
+}
+
+function sortDirEntries(dirs) {
+  return dirs.slice().sort(compareNames);
+}
+
+function sortFileEntries(files, sort) {
+  const list = files.slice();
+  if (sort === 'time') {
+    list.sort((a, b) => (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0) || compareNames(a, b));
+  } else if (sort === 'size') {
+    list.sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0) || compareNames(a, b));
+  } else {
+    list.sort(compareNames);
+  }
+  return list;
+}
+
+function filteredSortedFiles() {
+  const entries = Array.isArray(state.filesEntries) ? state.filesEntries : [];
+  const filter = state.filesFilter || 'all';
+  let dirs = sortDirEntries(entries.filter((e) => e && e.isDir));
+  let files = entries.filter((e) => e && !e.isDir);
+  if (filter === 'media') files = files.filter(entryIsMedia);
+  else if (filter === 'dirs') files = [];
+  else files = files.filter(Boolean);
+  if (filter === 'media') dirs = [];
+  return { dirs: dirs, files: sortFileEntries(files, state.filesSort || 'name') };
+}
+
+function entryMediaItem(ent) {
+  return { path: ent.path, name: ent.name, isVideo: !!ent.isVideo, size: Number(ent.size) || 0 };
+}
+
+function currentMediaItems() {
+  if (state.filesFilter === 'dirs') return [];
+  const list = filteredSortedFiles().files.filter(entryIsMedia);
+  return list.map(entryMediaItem);
+}
+
+function openEntryMedia(ent) {
+  const items = currentMediaItems();
+  let idx = items.findIndex((item) => item.path === ent.path);
+  if (idx < 0) {
+    items.push(entryMediaItem(ent));
+    idx = items.length - 1;
+  }
+  openMediaViewer(items, idx);
+}
+
+function updateFilesToolbar() {
+  if (dom.filesToolbar) {
+    dom.filesToolbar.querySelectorAll('[data-files-filter]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.filesFilter === (state.filesFilter || 'all'));
+    });
+  }
+  if (dom.filesSortBtn) {
+    dom.filesSortBtn.textContent = state.filesSort === 'time' ? '最新' : (state.filesSort === 'size' ? '大小' : '名称');
+  }
+  if (dom.filesViewLabel) dom.filesViewLabel.textContent = state.filesView === 'grid' ? '列表' : '网格';
+  if (dom.filesViewBtn) {
+    const icon = dom.filesViewBtn.querySelector('.files-view-icon');
+    if (icon) {
+      icon.innerHTML = state.filesView === 'grid'
+        ? '<svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4.5" cy="6" r="1.1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.1" fill="currentColor" stroke="none"/></svg>'
+        : '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.4"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.4"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.4"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.4"/></svg>';
+    }
+  }
+}
+
 function renderFilesList(entries) {
+  state.filesEntries = Array.isArray(entries) ? entries.slice() : [];
+  renderFiles();
+}
+
+function renderFiles() {
+  if (!dom.filesList) return;
+  const view = state.filesView === 'grid' ? 'grid' : 'list';
+  dom.filesList.classList.toggle('grid-mode', view === 'grid');
   dom.filesList.innerHTML = '';
-  dom.filesUpBtn.disabled = !state.filesParent;
-  if (!entries.length) {
+  if (dom.filesUpBtn) dom.filesUpBtn.disabled = !state.filesParent;
+  updateFilesToolbar();
+  const groups = filteredSortedFiles();
+  if (state.filesFilter === 'media' && !groups.files.length) {
+    dom.filesList.appendChild(mk('div', 'sheet-note', '当前目录没有图片或视频'));
+    return;
+  }
+  if (state.filesFilter === 'dirs' && !groups.dirs.length) {
+    dom.filesList.appendChild(mk('div', 'sheet-note', '当前目录没有子目录。'));
+    return;
+  }
+  if (!groups.dirs.length && !groups.files.length) {
     dom.filesList.appendChild(mk('div', 'sheet-note', '这个目录是空的。'));
     return;
   }
-  entries.forEach((ent) => {
+  if (view === 'grid') renderFilesGrid(groups.dirs, groups.files);
+  else renderFilesRows(groups.dirs, groups.files);
+}
+
+function thumbFallback(wrap, kind, label) {
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  wrap.classList.add('is-fallback');
+  wrap.appendChild(kind === 'video'
+    ? svg(ICONS.video, 'file-thumb-icon')
+    : mk('span', 'file-thumb-icon', '🖼'));
+  if (label) wrap.setAttribute('title', label);
+}
+
+function attachListThumb(img, ent, wrap) {
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.alt = '';
+  img.src = fileThumbURL(ent.path, 120);
+  let retried = false;
+  img.addEventListener('error', () => {
+    if (ent.isVideo) {
+      thumbFallback(wrap, 'video', ent.name);
+      return;
+    }
+    if (!retried) {
+      retried = true;
+      img.src = fileRawURL(ent.path);
+      return;
+    }
+    thumbFallback(wrap, 'image', ent.name);
+  });
+}
+
+function renderFilesRows(dirs, files) {
+  const all = dirs.concat(files);
+  if (!all.length) {
+    dom.filesList.appendChild(mk('div', 'sheet-note', '这个目录是空的。'));
+    return;
+  }
+  all.forEach((ent) => {
     const row = mk('button', 'file-row' + (ent.isDir ? ' dir' : ''));
     row.type = 'button';
-    const icon = mk('span', 'file-icon',
-      ent.isDir ? '📁' : (ent.isImage ? '🖼' : (ent.isVideo ? '🎬' : (ent.isAudio ? '🎵' : fileExtLabel(ent.ext)))));
-    row.appendChild(icon);
+    if (entryIsMedia(ent)) {
+      const wrap = mk('span', 'file-thumb-wrap');
+      const img = mk('img', 'file-thumb');
+      attachListThumb(img, ent, wrap);
+      wrap.appendChild(img);
+      if (ent.isVideo) wrap.appendChild(mk('span', 'file-thumb-badge', '▶'));
+      row.appendChild(wrap);
+    } else {
+      if (ent.isDir) row.appendChild(svg(ICONS.folder, 'file-icon'));
+      else if (ent.isAudio) row.appendChild(svg(ICONS.audio, 'file-icon'));
+      else row.appendChild(mk('span', 'file-icon', fileExtLabel(ent.ext)));
+    }
     const main = mk('span', 'file-main');
     main.appendChild(mk('span', 'file-name', ent.name || ''));
     const bits = [];
@@ -4725,29 +5515,142 @@ function renderFilesList(entries) {
     if (ent.isDir) row.appendChild(mk('span', 'file-chevron', '›'));
     row.addEventListener('click', () => {
       if (ent.isDir) { loadFilesDir(ent.path).catch(() => {}); return; }
-      if (ent.isImage) { openLightbox(ent.path, ent.name); return; }
+      if (entryIsMedia(ent)) { openEntryMedia(ent); return; }
       openFilePreview(ent.path, { name: ent.name });
     });
     dom.filesList.appendChild(row);
   });
 }
 
+function mediaTileBadge(ent) {
+  const ext = String(ent.ext || ('.' + String(ent.name || '').split('.').pop())).replace(/^\./, '').toUpperCase();
+  return mk('span', 'media-tile-badge', '▶' + (ext ? ' ' + ext.slice(0, 4) : ''));
+}
+
+function renderFilesGrid(dirs, files) {
+  if (state.filesFilter !== 'media' && dirs.length) {
+    const strip = mk('div', 'grid-dirs');
+    dirs.forEach((ent) => {
+      const chip = mk('button', 'grid-dir-chip');
+      chip.type = 'button';
+      chip.appendChild(svg(ICONS.folder, 'grid-dir-icon'));
+      chip.appendChild(mk('span', 'grid-dir-name', ent.name || ''));
+      chip.addEventListener('click', () => { loadFilesDir(ent.path).catch(() => {}); });
+      strip.appendChild(chip);
+    });
+    dom.filesList.appendChild(strip);
+  }
+  if (!files.length) return;
+  const grid = mk('div', 'grid-media');
+  files.forEach((ent) => {
+    if (entryIsMedia(ent)) grid.appendChild(buildMediaTile(ent));
+    else grid.appendChild(buildFileTile(ent));
+  });
+  dom.filesList.appendChild(grid);
+}
+
+function buildMediaTile(ent) {
+  const tile = mk('button', 'media-tile ' + (ent.isVideo ? 'is-video' : 'is-image'));
+  tile.type = 'button';
+  tile.setAttribute('aria-label', ent.name || '');
+  const img = mk('img');
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.alt = '';
+  img.src = fileThumbURL(ent.path, 360);
+  let retried = false;
+  img.addEventListener('error', () => {
+    if (ent.isVideo) {
+      img.remove();
+      tile.classList.add('is-fallback');
+      const ph = mk('div', 'media-tile-fallback');
+      ph.appendChild(svg(ICONS.video, 'media-tile-fallback-icon'));
+      ph.appendChild(mk('span', 'media-tile-fallback-name', ent.name || '视频'));
+      tile.appendChild(ph);
+      return;
+    }
+    if (!retried) {
+      retried = true;
+      img.src = fileRawURL(ent.path);
+      return;
+    }
+    img.remove();
+    tile.classList.add('is-fallback');
+    const ph = mk('div', 'media-tile-fallback');
+    ph.appendChild(mk('span', 'media-tile-fallback-icon', '🖼'));
+    ph.appendChild(mk('span', 'media-tile-fallback-name', ent.name || '图片'));
+    tile.appendChild(ph);
+  });
+  tile.appendChild(img);
+  if (ent.isVideo) tile.appendChild(mediaTileBadge(ent));
+  tile.addEventListener('click', () => openEntryMedia(ent));
+  return tile;
+}
+
+function buildFileTile(ent) {
+  const tile = mk('button', 'media-tile media-tile-file');
+  tile.type = 'button';
+  tile.setAttribute('aria-label', ent.name || '');
+  const ext = String(ent.ext || ('.' + String(ent.name || '').split('.').pop())).replace(/^\./, '').toUpperCase();
+  tile.appendChild(mk('span', 'media-tile-ext', ext ? ext.slice(0, 4) : 'FILE'));
+  tile.appendChild(mk('span', 'media-tile-name', ent.name || ''));
+  tile.appendChild(mk('span', 'media-tile-size', humanSize(ent.size)));
+  tile.addEventListener('click', () => openFilePreview(ent.path, { name: ent.name }));
+  return tile;
+}
+
+function openMediaFromElement(el, fallbackVideo) {
+  const path = String(el.getAttribute('data-media-path') || el.getAttribute('data-lightbox-path') || el.getAttribute('data-file-path') || '');
+  if (!path) return;
+  const name = el.getAttribute('data-file-name') || baseName(path);
+  const scope = el.closest('.msg, .msg-assistant, .msg-user');
+  if (scope) {
+    const items = collectMessageMedia(scope);
+    let idx = items.findIndex((item) => item.path === path);
+    if (idx < 0) {
+      items.push(normalizeMediaItem({ path: path, name: name, isVideo: fallbackVideo }));
+      idx = items.length - 1;
+    }
+    openMediaViewer(items, idx);
+    return;
+  }
+  openMediaViewer([{ path: path, name: name, isVideo: fallbackVideo }], 0);
+}
+
 function bindMediaEvents() {
   document.addEventListener('click', (e) => {
     const target = e.target;
     if (!target || !target.closest) return;
+    // Native video controls must never trigger a viewer on plain taps.
+    if (target.closest('video') && !target.closest('button')) return;
     const lb = target.closest('[data-lightbox-path]');
     if (lb) {
       e.preventDefault();
-      openLightbox(lb.getAttribute('data-lightbox-path'), lb.getAttribute('data-file-name') || '');
+      const path = lb.getAttribute('data-lightbox-path') || '';
+      openMediaFromElement(lb, VIDEO_EXT_RE.test(path.split('?')[0]));
+      return;
+    }
+    const mp = target.closest('[data-media-path]');
+    if (mp) {
+      // Let real download links inside inline video cards keep their behavior.
+      if (target.closest('a') && mp.tagName !== 'A') return;
+      e.preventDefault();
+      const inline = mp.querySelector ? mp.querySelector('video') : null;
+      if (inline) { try { inline.pause(); } catch (err) { /* ignore */ } }
+      openMediaFromElement(mp, true);
       return;
     }
     const fp = target.closest('[data-file-path]');
     if (fp) {
       e.preventDefault();
+      const path = fp.getAttribute('data-file-path') || '';
+      if (IMAGE_EXT_RE.test(path) || VIDEO_EXT_RE.test(path)) {
+        openMediaFromElement(fp, VIDEO_EXT_RE.test(path));
+        return;
+      }
       const start = Number(fp.dataset.lineStart || 0) || 0;
       const end = Number(fp.dataset.lineEnd || start) || start;
-      openFilePreview(fp.getAttribute('data-file-path'), {
+      openFilePreview(path, {
         lineStart: start,
         lineEnd: end,
         name: fp.getAttribute('data-file-name') || ''
@@ -4855,7 +5758,6 @@ function bindEvents() {
 
   dom.modelChip.addEventListener('click', () => openChipSheet('model'));
   dom.thoughtChip.addEventListener('click', () => openChipSheet('thought_level'));
-  dom.modeChip.addEventListener('click', () => openChipSheet('mode'));
   dom.contextMeter.addEventListener('click', () => {
     const detail = contextUsageDetail();
     if (detail) toast(detail);
@@ -4958,10 +5860,26 @@ function bindEvents() {
     try { window.GrockNative.openSettings(); } catch (e) { toast('无法打开原生设置', 'error'); }
   });
 
-  dom.lightboxCloseBtn.addEventListener('click', closeLightbox);
-  dom.lightbox.addEventListener('click', (ev) => {
-    if (ev.target === dom.lightbox || ev.target === dom.lightboxStage) closeLightbox();
+  dom.lightboxCloseBtn.addEventListener('click', (ev) => { ev.preventDefault(); closeLightbox(); });
+  if (dom.lightboxPrev) dom.lightboxPrev.addEventListener('click', (ev) => { ev.preventDefault(); stepMedia(-1); });
+  if (dom.lightboxNext) dom.lightboxNext.addEventListener('click', (ev) => { ev.preventDefault(); stepMedia(1); });
+  if (dom.lightboxRateBtn) dom.lightboxRateBtn.addEventListener('click', (ev) => { ev.preventDefault(); cycleLightboxRate(); });
+  if (dom.lightboxZoomBtn) dom.lightboxZoomBtn.addEventListener('click', (ev) => { ev.preventDefault(); resetMediaTransform(); });
+  if (dom.lightboxCopyBtn) dom.lightboxCopyBtn.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    const item = currentMediaItem();
+    if (item) copyText(item.path);
   });
+  if (dom.lightboxVideoDownloadBtn) dom.lightboxVideoDownloadBtn.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    if (dom.lightboxDownload) dom.lightboxDownload.click();
+  });
+  if (dom.lightboxStage) {
+    dom.lightboxStage.addEventListener('pointerdown', onLightboxPointerDown);
+    dom.lightboxStage.addEventListener('pointermove', onLightboxPointerMove);
+    dom.lightboxStage.addEventListener('pointerup', onLightboxPointerUp);
+    dom.lightboxStage.addEventListener('pointercancel', onLightboxPointerUp);
+  }
   dom.filePreviewCloseBtn.addEventListener('click', closeFilePreview);
   dom.filePreviewModeBtn.addEventListener('click', toggleFilePreviewMode);
   dom.filePreviewCopyBtn.addEventListener('click', copyFilePreview);
@@ -4975,9 +5893,55 @@ function bindEvents() {
   });
   dom.filesTabFiles.addEventListener('click', () => setFilesTab('files'));
   dom.filesTabGit.addEventListener('click', () => setFilesTab('git'));
+  if (dom.filesToolbar) {
+    dom.filesToolbar.addEventListener('click', (ev) => {
+      const pill = ev.target.closest('[data-files-filter]');
+      if (!pill) return;
+      const next = pill.dataset.filesFilter;
+      if (next !== 'all' && next !== 'media' && next !== 'dirs') return;
+      state.filesFilter = next;
+      renderFiles();
+    });
+  }
+  if (dom.filesSortBtn) dom.filesSortBtn.addEventListener('click', () => {
+    state.filesSort = state.filesSort === 'name' ? 'time' : (state.filesSort === 'time' ? 'size' : 'name');
+    saveFilesPrefs();
+    renderFiles();
+  });
+  if (dom.filesViewBtn) dom.filesViewBtn.addEventListener('click', () => {
+    state.filesView = state.filesView === 'grid' ? 'list' : 'grid';
+    saveFilesPrefs();
+    renderFiles();
+  });
   bindMediaEvents();
 
   document.addEventListener('keydown', (ev) => {
+    if (dom.lightbox && !dom.lightbox.hidden) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeLightbox();
+        return;
+      }
+      if (ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        stepMedia(-1);
+        return;
+      }
+      if (ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        stepMedia(1);
+        return;
+      }
+      if (ev.key === ' ' || ev.code === 'Space') {
+        const item = currentMediaItem();
+        if (item && item.isVideo && dom.lightboxVideo) {
+          ev.preventDefault();
+          if (dom.lightboxVideo.paused) dom.lightboxVideo.play().catch(() => {});
+          else dom.lightboxVideo.pause();
+        }
+      }
+      return;
+    }
     if (ev.key === 'Escape') {
       if (window.__grockHandleBack()) ev.preventDefault();
     }
@@ -5024,7 +5988,6 @@ function initDom() {
     contextMeter: $('contextMeter'), contextFill: $('contextFill'),
     modelChip: $('modelChip'), modelChipValue: $('modelChipValue'),
     thoughtChip: $('thoughtChip'), thoughtChipValue: $('thoughtChipValue'),
-    modeChip: $('modeChip'), modeChipValue: $('modeChipValue'),
     slashBtn: $('slashBtn'), attachBtn: $('attachBtn'), voiceBtn: $('voiceBtn'),
     sendBtn: $('sendBtn'), stopBtn: $('stopBtn'), fileInput: $('fileInput'),
     sheet: $('sheet'), sheetTitle: $('sheetTitle'), sheetBody: $('sheetBody'),
@@ -5040,8 +6003,13 @@ function initDom() {
     confirmModal: $('confirmModal'), confirmTitle: $('confirmTitle'), confirmText: $('confirmText'),
     confirmOk: $('confirmOk'), confirmCancel: $('confirmCancel'),
     toast: $('toast'), versionLine: $('versionLine'),
-    lightbox: $('lightbox'), lightboxStage: $('lightboxStage'), lightboxImg: $('lightboxImg'),
-    lightboxName: $('lightboxName'), lightboxPath: $('lightboxPath'),
+    lightbox: $('lightbox'), lightboxStage: $('lightboxStage'), lightboxSlide: $('lightboxSlide'),
+    lightboxImg: $('lightboxImg'), lightboxVideo: $('lightboxVideo'), lightboxVideoError: $('lightboxVideoError'),
+    lightboxVideoDownloadBtn: $('lightboxVideoDownloadBtn'),
+    lightboxName: $('lightboxName'), lightboxPath: $('lightboxPath'), lightboxMeta: $('lightboxMeta'),
+    lightboxCounter: $('lightboxCounter'), lightboxPrev: $('lightboxPrev'), lightboxNext: $('lightboxNext'),
+    lightboxStrip: $('lightboxStrip'), lightboxRateBtn: $('lightboxRateBtn'), lightboxZoomBtn: $('lightboxZoomBtn'),
+    lightboxCopyBtn: $('lightboxCopyBtn'),
     lightboxDownload: $('lightboxDownload'), lightboxCloseBtn: $('lightboxCloseBtn'),
     filePreviewModal: $('filePreviewModal'), filePreviewName: $('filePreviewName'),
     filePreviewPath: $('filePreviewPath'), filePreviewModeBtn: $('filePreviewModeBtn'),
@@ -5050,12 +6018,15 @@ function initDom() {
     filesSheet: $('filesSheet'), filesCloseBtn: $('filesCloseBtn'), filesUpBtn: $('filesUpBtn'),
     filesCrumbs: $('filesCrumbs'), filesList: $('filesList'), filesDirLabel: $('filesDirLabel'),
     filesTabFiles: $('filesTabFiles'), filesTabGit: $('filesTabGit'), filesNav: $('filesNav'),
+    filesToolbar: $('filesToolbar'), filesSortBtn: $('filesSortBtn'), filesViewBtn: $('filesViewBtn'),
+    filesViewLabel: $('filesViewLabel'),
     gitView: $('gitView'), gitSummary: $('gitSummary'), gitList: $('gitList')
   };
 }
 
 async function bootstrap() {
   initDom();
+  loadFilesPrefs();
   resolveToken();
   bindEvents();
   updateApkLink();

@@ -167,13 +167,17 @@ func TestCreateWorkspaceInvalidNames(t *testing.T) {
 func TestCreateWorkspaceOutsideAllowedRoot(t *testing.T) {
 	env := newTestEnv(t)
 	outside := t.TempDir()
-	resp, data := createWorkspace(t, env, map[string]any{"path": outside})
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("outside path = %d %s, want 400", resp.StatusCode, data)
+	target := filepath.Join(outside, "new-project")
+	resp, data := createWorkspace(t, env, map[string]any{"path": target})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("outside path = %d %s, want 201", resp.StatusCode, data)
+	}
+	if st, err := os.Stat(target); err != nil || !st.IsDir() {
+		t.Fatalf("outside workspace missing: %v", err)
 	}
 }
 
-func TestCreateWorkspaceSymlinkEscapeRejected(t *testing.T) {
+func TestCreateWorkspaceFollowsSymlinkOutsideRoot(t *testing.T) {
 	env := newTestEnv(t)
 	root := realRoot(t, env)
 	outside := t.TempDir()
@@ -183,20 +187,25 @@ func TestCreateWorkspaceSymlinkEscapeRejected(t *testing.T) {
 	}
 
 	resp, data := createWorkspace(t, env, map[string]any{"name": "link/newdir"})
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("symlink escape = %d %s, want 400", resp.StatusCode, data)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("symlink path = %d %s, want 201", resp.StatusCode, data)
 	}
-	if _, err := os.Stat(filepath.Join(outside, "newdir")); !os.IsNotExist(err) {
-		t.Fatalf("escape created a directory outside the root: %v", err)
+	if st, err := os.Stat(filepath.Join(outside, "newdir")); err != nil || !st.IsDir() {
+		t.Fatalf("symlink target workspace missing: %v", err)
 	}
 }
 
-func TestCreateWorkspaceSensitiveNamesForbidden(t *testing.T) {
+func TestCreateWorkspaceSensitiveNamesAllowed(t *testing.T) {
 	env := newTestEnv(t)
+	root := realRoot(t, env)
 	for _, name := range []string{".ssh", ".gemini/sub"} {
 		resp, data := createWorkspace(t, env, map[string]any{"name": name})
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("sensitive name %q = %d %s, want 403", name, resp.StatusCode, data)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("name %q = %d %s, want 201", name, resp.StatusCode, data)
+		}
+		want := filepath.Join(root, name)
+		if st, err := os.Stat(want); err != nil || !st.IsDir() {
+			t.Fatalf("workspace %q missing: %v", want, err)
 		}
 	}
 }
