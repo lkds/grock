@@ -260,6 +260,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.markNativeLoaded(sess.DriverID, sess.NativeSessionID)
+	s.cacheNativeSessionID(sess.DriverID, sess.NativeSessionID, sess.ID)
 	s.cacheDriverConfig(context.Background(), sess.DriverID, init.Models, init.Modes, configOptions)
 	writeJSON(w, http.StatusCreated, s.toSessionResponse(r.Context(), sess))
 }

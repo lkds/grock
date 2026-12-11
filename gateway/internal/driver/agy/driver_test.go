@@ -820,6 +820,53 @@ func TestAvailableCommandsBufferedBeforeSessionRegistration(t *testing.T) {
 	}
 }
 
+func TestUnsolicitedEventHandlerReceivesIdleUpdates(t *testing.T) {
+	ctx := context.Background()
+	d, fake, root := newTestDriver(t)
+	if _, err := d.NewSession(ctx, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got []driver.UnifiedEvent
+	var gotIDs []string
+	d.SetUnsolicitedEventHandler(func(nativeSessionID string, ev driver.UnifiedEvent) {
+		gotIDs = append(gotIDs, nativeSessionID)
+		got = append(got, ev)
+	})
+	update := `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"background wakeup"}}`
+	fake.triggerUpdate(acp.SessionUpdateNotification{SessionID: "native-1", Update: json.RawMessage(update)})
+	if len(got) != 1 || gotIDs[0] != "native-1" || got[0].Kind != driver.KindTextDelta {
+		t.Fatalf("unsolicited events = %+v (ids=%v), want 1 text_delta for native-1", got, gotIDs)
+	}
+	if !strings.Contains(string(got[0].Payload), "background wakeup") {
+		t.Fatalf("payload = %s", got[0].Payload)
+	}
+}
+
+func TestUnsolicitedEventHandlerIgnoresLoadSessionReplay(t *testing.T) {
+	ctx := context.Background()
+	d, fake, root := newTestDriver(t)
+	if _, err := d.NewSession(ctx, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	d.SetUnsolicitedEventHandler(func(string, driver.UnifiedEvent) {
+		count++
+	})
+	// Simulate session/load replaying updates while loadingNative is active.
+	d.beginNativeLoad("native-1")
+	update := `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed history"}}`
+	fake.triggerUpdate(acp.SessionUpdateNotification{SessionID: "native-1", Update: json.RawMessage(update)})
+	d.endNativeLoad("native-1")
+	if count != 0 {
+		t.Fatalf("expected replay during LoadSession to be ignored, got %d events", count)
+	}
+	// Once load finishes, genuine background events flow through again.
+	fake.triggerUpdate(acp.SessionUpdateNotification{SessionID: "native-1", Update: json.RawMessage(update)})
+	if count != 1 {
+		t.Fatalf("expected post-load event to be forwarded, got %d", count)
+	}
+}
+
 func TestOnExitClearsSessions(t *testing.T) {
 	ctx := context.Background()
 	d, fake, root := newTestDriver(t)

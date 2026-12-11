@@ -107,6 +107,13 @@ type SessionCommandsProvider interface {
 	AvailableCommands(nativeSessionID string) json.RawMessage
 }
 
+// UnsolicitedEventSink is an optional driver capability: it lets the server
+// subscribe to session updates arriving outside an active Prompt() turn
+// (for example background timer/schedule wakeups after a turn completes).
+type UnsolicitedEventSink interface {
+	SetUnsolicitedEventHandler(fn func(nativeSessionID string, ev UnifiedEvent))
+}
+
 // SessionInitResult is the normalized result of NewSession/LoadSession.
 type SessionInitResult struct {
 	NativeSessionID string          `json:"nativeSessionId"`

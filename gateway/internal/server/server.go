@@ -62,8 +62,9 @@ type Server struct {
 	promptWG sync.WaitGroup
 	notifyWG sync.WaitGroup
 
-	loadedMu     sync.RWMutex
-	loadedNative map[string]bool
+	loadedMu        sync.RWMutex
+	loadedNative    map[string]bool
+	nativeToSession map[string]string
 
 	// usage caches the last live quota snapshot shared by every client.
 	usage usageState
@@ -103,8 +104,9 @@ func New(cfg Config) *Server {
 		mux:          http.NewServeMux(),
 		log:          cfg.Logger,
 		startedAt:    time.Now().UTC(),
-		loadedNative: make(map[string]bool),
-		shutdownCh:   make(chan struct{}),
+		loadedNative:    make(map[string]bool),
+		nativeToSession: make(map[string]string),
+		shutdownCh:      make(chan struct{}),
 	}
 	s.notifier = permission.NewNotifier(cfg.Store, nil, cfg.Logger)
 	s.permHub = permission.NewHub(permission.Config{
@@ -116,7 +118,77 @@ func New(cfg Config) *Server {
 		ExpireFunc: s.expirePermissionFromHub,
 	})
 	s.routes()
+	s.bindUnsolicitedEventSinks()
 	return s
+}
+
+func (s *Server) bindUnsolicitedEventSinks() {
+	for _, driverID := range s.registry.IDs() {
+		drv, ok := s.registry.Get(driverID)
+		if !ok {
+			continue
+		}
+		sink, ok := drv.(driver.UnsolicitedEventSink)
+		if !ok {
+			continue
+		}
+		id := driverID
+		sink.SetUnsolicitedEventHandler(func(nativeSessionID string, ev driver.UnifiedEvent) {
+			if s.closing.Load() || nativeSessionID == "" {
+				return
+			}
+			sessionID := s.resolveGatewaySessionID(id, nativeSessionID)
+			if sessionID == "" {
+				return
+			}
+			s.emitUnified(sessionID, ev)
+		})
+	}
+}
+
+func (s *Server) cacheNativeSessionID(driverID, nativeSessionID, sessionID string) {
+	if driverID == "" || nativeSessionID == "" || sessionID == "" {
+		return
+	}
+	s.loadedMu.Lock()
+	s.nativeToSession[driverID+"\x00"+nativeSessionID] = sessionID
+	s.loadedMu.Unlock()
+}
+
+func (s *Server) forgetNativeSessionID(driverID, nativeSessionID string) {
+	if driverID == "" || nativeSessionID == "" {
+		return
+	}
+	s.loadedMu.Lock()
+	delete(s.nativeToSession, driverID+"\x00"+nativeSessionID)
+	s.loadedMu.Unlock()
+}
+
+func (s *Server) resolveGatewaySessionID(driverID, nativeSessionID string) string {
+	key := driverID + "\x00" + nativeSessionID
+	s.loadedMu.RLock()
+	if sid, ok := s.nativeToSession[key]; ok {
+		s.loadedMu.RUnlock()
+		return sid
+	}
+	s.loadedMu.RUnlock()
+
+	sessions, err := s.store.ListSessions(context.Background())
+	if err != nil {
+		return ""
+	}
+	var matched string
+	s.loadedMu.Lock()
+	for _, sess := range sessions {
+		if sess.DriverID != "" && sess.NativeSessionID != "" {
+			s.nativeToSession[sess.DriverID+"\x00"+sess.NativeSessionID] = sess.ID
+		}
+		if sess.DriverID == driverID && sess.NativeSessionID == nativeSessionID {
+			matched = sess.ID
+		}
+	}
+	s.loadedMu.Unlock()
+	return matched
 }
 
 // Registry exposes the driver registry (used by main for shutdown).

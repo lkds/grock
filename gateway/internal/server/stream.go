@@ -266,6 +266,7 @@ func (s *Server) bindNativeSession(sessionID string, payload json.RawMessage) {
 	// session (not by the gateway session id), so restart recovery can tell
 	// which native sessions are already live in a driver process.
 	s.markNativeLoaded(sess.DriverID, bound.NativeSessionID)
+	s.cacheNativeSessionID(sess.DriverID, bound.NativeSessionID, sess.ID)
 }
 
 func mustJSON(v any) json.RawMessage {

@@ -658,6 +658,7 @@ func (s *Server) handleImportSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.markNativeLoaded(sess.DriverID, sess.NativeSessionID)
+	s.cacheNativeSessionID(sess.DriverID, sess.NativeSessionID, sess.ID)
 	s.cacheDriverConfig(context.Background(), sess.DriverID, init.Models, init.Modes, init.ConfigOptions)
 	if fresh, err := s.store.GetSession(r.Context(), sess.ID); err == nil {
 		sess = fresh

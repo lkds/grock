@@ -101,9 +101,11 @@ type Driver struct {
 	started bool
 	closed  bool
 
-	sessions    map[string]*sessionState
-	pendingCmds map[string][]driver.AvailableCommand
-	permSeq     atomic.Uint64
+	sessions      map[string]*sessionState
+	pendingCmds   map[string][]driver.AvailableCommand
+	loadingNative map[string]int
+	unsolicitedFn func(nativeSessionID string, ev driver.UnifiedEvent)
+	permSeq       atomic.Uint64
 
 	lastActivity atomic.Int64
 	reaperOnce   sync.Once
@@ -321,7 +323,10 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 	}
 	params := acp.LoadSessionParams{SessionID: nativeSessionID, Cwd: resolved, McpServers: []json.RawMessage{}}
 	var res acp.LoadSessionResult
-	if err := d.callSessionSetup(ctx, "session/load", params, &res); err != nil {
+	d.beginNativeLoad(nativeSessionID)
+	err = d.callSessionSetup(ctx, "session/load", params, &res)
+	d.endNativeLoad(nativeSessionID)
+	if err != nil {
 		return nil, err
 	}
 	s := d.storeSession(nativeSessionID, resolved, res.Models, res.Modes, res.ConfigOptions)
@@ -996,7 +1001,43 @@ func (d *Driver) onUpdate(n acp.SessionUpdateNotification) {
 	}
 	if replay != nil {
 		replay(ev)
+		return
 	}
+	d.mu.RLock()
+	unsolicited := d.unsolicitedFn
+	loading := d.loadingNative[n.SessionID] > 0
+	d.mu.RUnlock()
+	if unsolicited != nil && !loading {
+		unsolicited(n.SessionID, ev)
+	}
+}
+
+// SetUnsolicitedEventHandler implements driver.UnsolicitedEventSink.
+func (d *Driver) SetUnsolicitedEventHandler(fn func(nativeSessionID string, ev driver.UnifiedEvent)) {
+	d.mu.Lock()
+	d.unsolicitedFn = fn
+	d.mu.Unlock()
+}
+
+func (d *Driver) beginNativeLoad(nativeSessionID string) {
+	d.mu.Lock()
+	if d.loadingNative == nil {
+		d.loadingNative = make(map[string]int)
+	}
+	d.loadingNative[nativeSessionID]++
+	d.mu.Unlock()
+}
+
+func (d *Driver) endNativeLoad(nativeSessionID string) {
+	d.mu.Lock()
+	if d.loadingNative != nil {
+		if d.loadingNative[nativeSessionID] <= 1 {
+			delete(d.loadingNative, nativeSessionID)
+		} else {
+			d.loadingNative[nativeSessionID]--
+		}
+	}
+	d.mu.Unlock()
 }
 
 func (d *Driver) onPermission(req acp.PermissionRequest) {
