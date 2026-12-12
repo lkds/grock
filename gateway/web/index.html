@@ -129,6 +129,19 @@
             </button>
           </div>
         </div>
+        <div class="queue-tray" id="queueTray" hidden>
+          <div class="queue-head">
+            <div class="queue-title-wrap">
+              <span class="queue-dot" aria-hidden="true"></span>
+              <span class="queue-title" id="queueTitle">等待区</span>
+            </div>
+            <div class="queue-head-actions">
+              <button class="queue-resume-btn" id="queueResumeBtn" type="button" hidden>继续发送</button>
+              <button class="queue-toggle-btn" id="queueToggleBtn" type="button" hidden>收起</button>
+            </div>
+          </div>
+          <div class="queue-list" id="queueList"></div>
+        </div>
         <div class="composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
           <div class="input-row">

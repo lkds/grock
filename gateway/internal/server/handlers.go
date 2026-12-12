@@ -105,21 +105,23 @@ type sessionConfig struct {
 }
 
 type sessionResponse struct {
-	ID                     string             `json:"id"`
-	DriverID               string             `json:"driverId"`
-	NativeSessionID        string             `json:"nativeSessionId"`
-	Cwd                    string             `json:"cwd"`
-	Title                  string             `json:"title"`
-	Status                 string             `json:"status"`
-	Models                 json.RawMessage    `json:"models,omitempty"`
-	Modes                  json.RawMessage    `json:"modes,omitempty"`
-	ConfigOptions          json.RawMessage    `json:"configOptions,omitempty"`
-	AvailableCommands      json.RawMessage    `json:"availableCommands,omitempty"`
-	PendingPermissionCount int                `json:"pendingPermissionCount"`
-	PendingPermissions     []store.Permission `json:"pendingPermissions"`
-	LastSeq                uint64             `json:"lastSeq"`
-	CreatedAt              time.Time          `json:"createdAt"`
-	UpdatedAt              time.Time          `json:"updatedAt"`
+	ID                     string                `json:"id"`
+	DriverID               string                `json:"driverId"`
+	NativeSessionID        string                `json:"nativeSessionId"`
+	Cwd                    string                `json:"cwd"`
+	Title                  string                `json:"title"`
+	Status                 string                `json:"status"`
+	Models                 json.RawMessage       `json:"models,omitempty"`
+	Modes                  json.RawMessage       `json:"modes,omitempty"`
+	ConfigOptions          json.RawMessage       `json:"configOptions,omitempty"`
+	AvailableCommands      json.RawMessage       `json:"availableCommands,omitempty"`
+	PendingPermissionCount int                   `json:"pendingPermissionCount"`
+	PendingPermissions     []store.Permission    `json:"pendingPermissions"`
+	QueuedMessages         []store.QueuedMessage `json:"queuedMessages"`
+	QueuePaused            bool                  `json:"queuePaused"`
+	LastSeq                uint64                `json:"lastSeq"`
+	CreatedAt              time.Time             `json:"createdAt"`
+	UpdatedAt              time.Time             `json:"updatedAt"`
 }
 
 func (s *Server) toSessionResponse(ctx context.Context, sess store.Session) sessionResponse {
@@ -143,6 +145,14 @@ func (s *Server) toSessionResponse(ctx context.Context, sess store.Session) sess
 		commands = nil
 	}
 	configOptions := s.decorateConfigOptions(sess.DriverID, cfg.ConfigOptions)
+	queued, qerr := s.store.ListQueuedMessages(ctx, sess.ID)
+	if qerr != nil {
+		s.log.Printf("list queued messages for %s: %v", sess.ID, qerr)
+		queued = nil
+	}
+	if queued == nil {
+		queued = []store.QueuedMessage{}
+	}
 	return sessionResponse{
 		ID:                     sess.ID,
 		DriverID:               sess.DriverID,
@@ -156,6 +166,8 @@ func (s *Server) toSessionResponse(ctx context.Context, sess store.Session) sess
 		AvailableCommands:      commands,
 		PendingPermissionCount: pending,
 		PendingPermissions:     []store.Permission{},
+		QueuedMessages:         queued,
+		QueuePaused:            s.isQueuePaused(sess.ID),
 		LastSeq:                sess.LastSeq,
 		CreatedAt:              sess.CreatedAt,
 		UpdatedAt:              sess.UpdatedAt,
@@ -379,8 +391,20 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.startPrompt(r.Context(), id, input); err != nil {
+	result, err := s.submitPrompt(r.Context(), id, input)
+	if err != nil {
 		writePromptError(w, err)
+		return
+	}
+	if result.Queued {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":  true,
+			"queued":    true,
+			"sessionId": id,
+			"item":      result.Item,
+			"items":     result.Items,
+			"paused":    result.Paused,
+		})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, promptResponse{Accepted: true, SessionID: id})
@@ -449,6 +473,17 @@ func (s *Server) startPrompt(ctx context.Context, sessionID string, input driver
 }
 
 func (s *Server) runPrompt(ctx context.Context, sess store.Session, input driver.PromptInput) {
+	s.runDriverTurn(ctx, sess, input, false)
+}
+
+// runSteer executes a native mid-turn steering prompt (AGY). The turn that was
+// handed off returns driver.ErrTurnSteered and must not emit turn_done.
+func (s *Server) runSteer(ctx context.Context, sess store.Session, input driver.PromptInput) {
+	s.runDriverTurn(ctx, sess, input, true)
+}
+
+// runDriverTurn owns one driver turn plus the auto-drain completion hook.
+func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input driver.PromptInput, nativeSteer bool) {
 	drv, ok := s.registry.Get(sess.DriverID)
 	if !ok {
 		s.emitUnified(sess.ID, driver.Event(driver.KindError, map[string]string{"message": "driver no longer registered: " + sess.DriverID}))
@@ -476,8 +511,27 @@ func (s *Server) runPrompt(ctx context.Context, sess store.Session, input driver
 		}
 		s.emitUnified(sess.ID, ev)
 	}
-	err := drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, input, emit)
-	if err != nil && !done.Load() && !emitted.Load() && !errors.Is(err, context.Canceled) {
+
+	var err error
+	if nativeSteer {
+		steerer, ok := drv.(driver.SteerableDriver)
+		if ok && steerer.SupportsSteer() {
+			err = steerer.Steer(ctx, sess.NativeSessionID, sess.Cwd, input, emit)
+		} else {
+			err = driver.ErrSteerUnsupported
+		}
+		if errors.Is(err, driver.ErrNoActiveTurn) {
+			// Race: the active turn finished in the microseconds before Steer
+			// took the lock. user_msg was already persisted (steered:true), so
+			// run the input as a normal prompt without duplicating it.
+			err = drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, input, emit)
+		}
+	} else {
+		err = drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, input, emit)
+	}
+
+	if err != nil && !done.Load() && !emitted.Load() && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, driver.ErrTurnSteered) && !errors.Is(err, driver.ErrSteerUnsupported) {
 		// A lazy driver (e.g. after an agent process restart) may have dropped
 		// the in-memory session; reload once and retry the turn. We only retry
 		// when no events were emitted, so nothing is duplicated.
@@ -485,6 +539,13 @@ func (s *Server) runPrompt(ctx context.Context, sess store.Session, input driver
 			err = drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, input, emit)
 		}
 	}
+
+	if errors.Is(err, driver.ErrTurnSteered) {
+		// Turn ownership was handed to the steering goroutine. Do NOT emit
+		// turn_done, mark idle, or consume the next queued item.
+		return
+	}
+
 	if err != nil && !done.Load() {
 		// Exactly one KindError reaches clients even if the driver already
 		// emitted its own error before returning.
@@ -496,6 +557,8 @@ func (s *Server) runPrompt(ctx context.Context, sess store.Session, input driver
 			"error":      err.Error(),
 		}))
 	}
+
+	s.onTurnFinished(sess)
 }
 
 type permissionRequestPayload struct {
@@ -523,12 +586,14 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "driver no longer registered")
 		return
 	}
+	s.noteUserCancel(id)
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	if err := drv.Cancel(ctx, sess.NativeSessionID); err != nil {
 		writeError(w, http.StatusBadGateway, "cancel: "+err.Error())
 		return
 	}
+	s.pauseQueueIfNotEmpty(id)
 	writeJSON(w, http.StatusAccepted, cancelResponse{Cancelled: true, SessionID: id})
 }
 

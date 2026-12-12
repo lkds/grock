@@ -62,6 +62,10 @@ type Server struct {
 	promptWG sync.WaitGroup
 	notifyWG sync.WaitGroup
 
+	// queueMu guards per-session waiting-area control state.
+	queueMu     sync.Mutex
+	queueStates map[string]*sessionQueueState
+
 	loadedMu        sync.RWMutex
 	loadedNative    map[string]bool
 	nativeToSession map[string]string
@@ -115,6 +119,7 @@ func New(cfg Config) *Server {
 		shutdownCh:      make(chan struct{}),
 		thumbSem:        make(chan struct{}, 4),
 		thumbInflight:   make(map[string]*thumbFlight),
+		queueStates:     make(map[string]*sessionQueueState),
 	}
 	s.notifier = permission.NewNotifier(cfg.Store, nil, cfg.Logger)
 	s.permHub = permission.NewHub(permission.Config{
@@ -223,6 +228,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/sessions/{id}/uploads", s.handleUpload)
 	s.mux.HandleFunc("POST /api/sessions/{id}/prompt", s.handlePrompt)
 	s.mux.HandleFunc("POST /api/sessions/{id}/cancel", s.handleCancel)
+	s.mux.HandleFunc("GET /api/sessions/{id}/queue", s.handleGetQueue)
+	s.mux.HandleFunc("POST /api/sessions/{id}/queue", s.handleEnqueue)
+	s.mux.HandleFunc("POST /api/sessions/{id}/queue/resume", s.handleResumeQueue)
+	s.mux.HandleFunc("PATCH /api/sessions/{id}/queue/{itemId}", s.handleUpdateQueueItem)
+	s.mux.HandleFunc("DELETE /api/sessions/{id}/queue/{itemId}", s.handleDeleteQueueItem)
+	s.mux.HandleFunc("POST /api/sessions/{id}/queue/{itemId}/steer", s.handleSteerQueueItem)
 	s.mux.HandleFunc("POST /api/sessions/{id}/config", s.handleConfig)
 	s.mux.HandleFunc("GET /api/permissions", s.handleListPermissions)
 	s.mux.HandleFunc("POST /api/permissions/{reqId}/decide", s.handlePermissionDecide)

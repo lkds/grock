@@ -224,6 +224,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.DeleteSession(id)
+	s.dropQueueState(id)
 	s.forgetNativeSessionID(sess.DriverID, sess.NativeSessionID)
 	if s.cfg.DataDir != "" {
 		_ = os.RemoveAll(filepath.Join(s.cfg.DataDir, "uploads", sanitizePathSegment(id)))

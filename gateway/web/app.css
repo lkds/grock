@@ -3614,3 +3614,247 @@ svg.ctx-ring,
   .files-sortbtn, .files-viewbtn { padding: 0 7px; }
   .files-pill { padding: 0 9px; }
 }
+
+/* ---------------- waiting queue tray (等待区) ---------------- */
+
+.queue-tray {
+  background: rgba(20, 20, 26, 0.88);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  margin-bottom: 8px;
+  overflow: hidden;
+  box-shadow: var(--specular);
+  transition: border-color 160ms ease;
+}
+.queue-tray.paused { border-color: rgba(245, 158, 11, 0.35); }
+
+.queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px 6px;
+}
+.queue-title-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.queue-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10B981;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.8);
+}
+.queue-tray.paused .queue-dot {
+  background: #F59E0B;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.8);
+}
+.queue-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.queue-resume-btn,
+.queue-toggle-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 90ms ease, background 140ms ease;
+}
+.queue-resume-btn {
+  color: #FBBF24;
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.1);
+}
+.queue-resume-btn:active,
+.queue-toggle-btn:active { transform: scale(0.96); }
+
+.queue-list {
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--line);
+}
+.queue-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.queue-item:last-child { border-bottom: 0; }
+.queue-item.editing { flex-direction: column; gap: 6px; }
+
+.queue-idx {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+.queue-text-wrap { flex: 1 1 auto; min-width: 0; }
+.queue-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.queue-att-badge {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-3);
+  font-size: 10px;
+}
+
+.queue-actions { flex: none; display: flex; align-items: center; gap: 4px; }
+.queue-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 90ms ease, background 140ms ease, color 140ms ease;
+}
+.queue-act svg { width: 14px; height: 14px; }
+.queue-act:active { transform: scale(0.92); }
+.queue-act:disabled { opacity: 0.45; }
+.queue-act.steer {
+  padding: 0 10px;
+  border-color: rgba(245, 158, 11, 0.32);
+  background: rgba(245, 158, 11, 0.13);
+  color: #FBBF24;
+}
+.queue-act.edit { width: 28px; padding: 0; }
+.queue-act.del {
+  width: 28px;
+  padding: 0;
+  border-color: rgba(244, 63, 94, 0.22);
+  background: rgba(244, 63, 94, 0.08);
+  color: #FB7185;
+}
+
+.queue-edit-input {
+  width: 100%;
+  min-height: 54px;
+  max-height: 120px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: rgba(9, 9, 11, 0.72);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: none;
+}
+.queue-edit-input:focus {
+  outline: none;
+  border-color: rgba(var(--agent-rgb), 0.55);
+  box-shadow: 0 0 0 2px rgba(var(--agent-rgb), 0.16);
+}
+.queue-item-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.queue-save-btn,
+.queue-cancel-btn {
+  height: 26px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.queue-save-btn { background: var(--white); color: var(--on-white); border-color: transparent; }
+.queue-cancel-btn { background: rgba(255, 255, 255, 0.05); color: var(--text-2); }
+.queue-save-btn:active,
+.queue-cancel-btn:active { transform: scale(0.96); }
+
+/* Send button stays visible while busy, styled as a queue pill beside stop. */
+.send-btn.queue-mode {
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.12);
+  color: #6EE7B7;
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.12), 0 2px 12px rgba(16, 185, 129, 0.16);
+}
+.send-btn.queue-mode:disabled {
+  border-color: rgba(16, 185, 129, 0.18);
+  background: rgba(16, 185, 129, 0.06);
+  color: rgba(110, 231, 183, 0.5);
+  box-shadow: none;
+}
+
+/* Steered interjections get a distinct amber pill in chat history. */
+.steer-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+  padding: 1px 7px;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #FBBF24;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.2px;
+}
+.steer-tag-icon svg {
+  width: 11px;
+  height: 11px;
+  stroke: currentColor;
+  fill: none;
+}
+.msg-user.steered .bubble p:first-of-type,
+.msg.user.steered .bubble p:first-of-type {
+  margin-top: 0;
+}
+.msg-user.steered .bubble,
+.msg.user .bubble .steer-tag {
+  border-color: rgba(245, 158, 11, 0.32);
+}
+.msg-user.steered .bubble {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 16px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(245, 158, 11, 0.08);
+}
+
+@media (max-width: 380px) {
+  .queue-act.steer { padding: 0 8px; font-size: 10.5px; }
+  .queue-item { gap: 6px; padding: 7px 8px; }
+}

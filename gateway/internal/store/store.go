@@ -5,8 +5,11 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -54,6 +57,27 @@ type Event struct {
 	Kind      string          `json:"kind"`
 	Payload   json.RawMessage `json:"payload"`
 	CreatedAt time.Time       `json:"createdAt"`
+}
+
+// QueuedMessage is one message waiting for the session's active turn to
+// finish. Queued messages are persisted so a gateway restart never loses the
+// user's waiting area. Seq ordering is internal to the store and not exposed.
+type QueuedMessage struct {
+	ID          string          `json:"id"`
+	SessionID   string          `json:"sessionId"`
+	Text        string          `json:"text"`
+	Attachments json.RawMessage `json:"attachments,omitempty"`
+	CreatedAt   time.Time       `json:"createdAt"`
+	UpdatedAt   time.Time       `json:"updatedAt"`
+}
+
+// newQueueID generates a stable-prefixed random identifier for queued items.
+func newQueueID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("q_%d", time.Now().UnixNano())
+	}
+	return "q_" + hex.EncodeToString(buf[:])
 }
 
 // UsageEventRow is one persisted turn_done event joined with its session's
@@ -125,6 +149,14 @@ type Store interface {
 
 	AppendAuditLog(ctx context.Context, entry AuditLog) (AuditLog, error)
 	ListAuditLogs(ctx context.Context, sessionID string, limit int) ([]AuditLog, error)
+
+	// Waiting-area message queue. Items are ordered FIFO per session.
+	ListQueuedMessages(ctx context.Context, sessionID string) ([]QueuedMessage, error)
+	EnqueueMessage(ctx context.Context, msg QueuedMessage) (QueuedMessage, error)
+	UpdateQueuedMessage(ctx context.Context, sessionID, id, text string) (QueuedMessage, error)
+	DeleteQueuedMessage(ctx context.Context, sessionID, id string) error
+	PopNextQueuedMessage(ctx context.Context, sessionID string) (QueuedMessage, bool, error)
+	PopQueuedMessageByID(ctx context.Context, sessionID, id string) (QueuedMessage, bool, error)
 
 	Close() error
 }

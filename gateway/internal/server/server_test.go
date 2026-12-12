@@ -39,13 +39,17 @@ type fakeDriver struct {
 	permDecided      chan struct{}
 	permDecidedOne   sync.Once
 
-	responds    []fakeRespond
-	cancels     int
-	loadCalls   int
-	configCalls []string
-	promptCalls int
-	promptInput driver.PromptInput
-	commands    json.RawMessage
+	responds     []fakeRespond
+	cancels      int
+	loadCalls    int
+	configCalls  []string
+	promptCalls  int
+	promptInput  driver.PromptInput
+	promptInputs []driver.PromptInput
+	commands     json.RawMessage
+
+	cancelCh   chan struct{}
+	cancelOnce sync.Once
 }
 
 func newFakeDriver(mode, root string) *fakeDriver {
@@ -55,6 +59,7 @@ func newFakeDriver(mode, root string) *fakeDriver {
 		promptStarted: make(chan struct{}),
 		promptRelease: make(chan struct{}),
 		permDecided:   make(chan struct{}),
+		cancelCh:      make(chan struct{}),
 	}
 }
 
@@ -98,6 +103,7 @@ func (f *fakeDriver) Prompt(_ context.Context, _, _ string, input driver.PromptI
 	mode := f.mode
 	f.promptCalls++
 	f.promptInput = input
+	f.promptInputs = append(f.promptInputs, input)
 	f.mu.Unlock()
 	f.promptStartedOne.Do(func() { close(f.promptStarted) })
 
@@ -118,6 +124,13 @@ func (f *fakeDriver) Prompt(_ context.Context, _, _ string, input driver.PromptI
 			emit(driver.Event(driver.KindTextDelta, map[string]string{"text": chunk}))
 		}
 		emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "end_turn"}))
+	case "cancelable":
+		select {
+		case <-f.cancelCh:
+			emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "cancelled"}))
+		case <-time.After(5 * time.Second):
+			return errors.New("cancel timeout")
+		}
 	case "permission":
 		emit(driver.UnifiedEvent{Kind: driver.KindPermissionRequest, Payload: json.RawMessage(`{
 			"reqId":"perm-1","rpcId":"1","sessionId":"native-1",
@@ -143,6 +156,7 @@ func (f *fakeDriver) Cancel(context.Context, string) error {
 	f.mu.Lock()
 	f.cancels++
 	f.mu.Unlock()
+	f.cancelOnce.Do(func() { close(f.cancelCh) })
 	return nil
 }
 
@@ -173,6 +187,7 @@ func (f *fakeDriver) release() {
 	default:
 		close(f.promptRelease)
 	}
+	f.cancelOnce.Do(func() { close(f.cancelCh) })
 }
 
 func (f *fakeDriver) respondSnapshot() []fakeRespond {
@@ -498,12 +513,14 @@ func TestSessionLifecycleAndPrompt(t *testing.T) {
 	}
 }
 
-func TestPromptBusyConflict(t *testing.T) {
+func TestPromptWhileBusyQueuesAndAutoDrains(t *testing.T) {
 	env := newTestEnv(t)
 	env.drv.mu.Lock()
 	env.drv.mode = "block"
 	env.drv.mu.Unlock()
 	sess := env.createSession(t)
+
+	conn := env.dialWS(t, sess.ID, "")
 
 	resp, data := env.do(t, http.MethodPost, "/api/sessions/"+sess.ID+"/prompt", map[string]any{"text": "long"})
 	if resp.StatusCode != http.StatusAccepted {
@@ -514,15 +531,75 @@ func TestPromptBusyConflict(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("prompt did not start")
 	}
-	resp, _ = env.do(t, http.MethodPost, "/api/sessions/"+sess.ID+"/prompt", map[string]any{"text": "second"})
-	if resp.StatusCode != http.StatusConflict {
-		t.Errorf("second prompt status = %d, want 409", resp.StatusCode)
+
+	// A second prompt while busy joins the waiting area instead of 409.
+	resp, data = env.do(t, http.MethodPost, "/api/sessions/"+sess.ID+"/prompt", map[string]any{"text": "second"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("second prompt status = %d body=%s", resp.StatusCode, data)
 	}
+	var queued struct {
+		Accepted  bool                  `json:"accepted"`
+		Queued    bool                  `json:"queued"`
+		SessionID string                `json:"sessionId"`
+		Item      store.QueuedMessage   `json:"item"`
+		Items     []store.QueuedMessage `json:"items"`
+		Paused    bool                  `json:"paused"`
+	}
+	if err := json.Unmarshal(data, &queued); err != nil {
+		t.Fatal(err)
+	}
+	if !queued.Queued || !queued.Accepted || queued.SessionID != sess.ID || queued.Item.Text != "second" || len(queued.Items) != 1 {
+		t.Fatalf("queue response = %+v", queued)
+	}
+
+	// queue_updated reaches connected clients immediately (after any pending
+	// user_msg/session_status frames from the already-running turn).
+	var frame wsFrame
+	for i := 0; i < 20; i++ {
+		frame = readFrame(t, conn)
+		if frame.Type == "queue_updated" {
+			break
+		}
+	}
+	if frame.Type != "queue_updated" {
+		t.Fatalf("ws frame = %s, want queue_updated", frame.Type)
+	}
+	var qstate struct {
+		Items  []store.QueuedMessage `json:"items"`
+		Paused bool                  `json:"paused"`
+	}
+	if err := json.Unmarshal(frame.Payload, &qstate); err != nil {
+		t.Fatal(err)
+	}
+	if len(qstate.Items) != 1 || qstate.Items[0].Text != "second" || qstate.Paused {
+		t.Fatalf("queue_updated payload = %+v", qstate)
+	}
+
+	// GET exposes the same waiting area.
+	resp, data = env.do(t, http.MethodGet, "/api/sessions/"+sess.ID+"/queue", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get queue status = %d body=%s", resp.StatusCode, data)
+	}
+
 	env.drv.release()
-	waitFor(t, 3*time.Second, "idle", func() bool {
+	waitFor(t, 5*time.Second, "second turn drained", func() bool {
+		env.drv.mu.Lock()
+		calls := env.drv.promptCalls
+		input := env.drv.promptInput
+		env.drv.mu.Unlock()
+		if calls < 2 || input.Text != "second" {
+			return false
+		}
 		s, err := env.st.GetSession(context.Background(), sess.ID)
 		return err == nil && s.Status == store.StatusIdle
 	})
+	items, err := env.st.ListQueuedMessages(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("queue not drained: %+v", items)
+	}
 }
 
 func TestWebSocketPromptPingAndFrames(t *testing.T) {

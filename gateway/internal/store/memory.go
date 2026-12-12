@@ -18,6 +18,7 @@ type Memory struct {
 	settings  map[string]string
 	audits    []AuditLog
 	nextAudit int64
+	queued    map[string][]QueuedMessage
 }
 
 // NewMemory returns an empty in-memory store.
@@ -27,6 +28,7 @@ func NewMemory() *Memory {
 		events:   make(map[string][]Event),
 		perms:    make(map[string]*Permission),
 		settings: make(map[string]string),
+		queued:   make(map[string][]QueuedMessage),
 	}
 }
 
@@ -136,6 +138,7 @@ func (m *Memory) DeleteSession(ctx context.Context, id string) error {
 	}
 	delete(m.sessions, id)
 	delete(m.events, id)
+	delete(m.queued, id)
 	for reqID, p := range m.perms {
 		if p.SessionID == id {
 			delete(m.perms, reqID)
@@ -458,6 +461,107 @@ func (m *Memory) ListAuditLogs(ctx context.Context, sessionID string, limit int)
 }
 
 // Close implements Store.
+func (m *Memory) ListQueuedMessages(ctx context.Context, sessionID string) ([]QueuedMessage, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	items := m.queued[sessionID]
+	out := make([]QueuedMessage, 0, len(items))
+	for _, it := range items {
+		out = append(out, *cloneQueuedMessage(&it))
+	}
+	return out, nil
+}
+
+func (m *Memory) EnqueueMessage(ctx context.Context, msg QueuedMessage) (QueuedMessage, error) {
+	if err := ctxErr(ctx); err != nil {
+		return QueuedMessage{}, err
+	}
+	now := time.Now().UTC()
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = now
+	}
+	msg.UpdatedAt = msg.CreatedAt
+	if msg.ID == "" {
+		msg.ID = newQueueID()
+	}
+	if len(msg.Attachments) == 0 {
+		msg.Attachments = json.RawMessage("[]")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.queued[msg.SessionID] = append(m.queued[msg.SessionID], *cloneQueuedMessage(&msg))
+	return *cloneQueuedMessage(&msg), nil
+}
+
+func (m *Memory) UpdateQueuedMessage(ctx context.Context, sessionID, id, text string) (QueuedMessage, error) {
+	if err := ctxErr(ctx); err != nil {
+		return QueuedMessage{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := m.queued[sessionID]
+	for i := range items {
+		if items[i].ID == id {
+			items[i].Text = text
+			items[i].UpdatedAt = time.Now().UTC()
+			m.queued[sessionID] = items
+			return *cloneQueuedMessage(&items[i]), nil
+		}
+	}
+	return QueuedMessage{}, ErrNotFound
+}
+
+func (m *Memory) DeleteQueuedMessage(ctx context.Context, sessionID, id string) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := m.queued[sessionID]
+	for i := range items {
+		if items[i].ID == id {
+			m.queued[sessionID] = append(items[:i:i], items[i+1:]...)
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
+func (m *Memory) PopNextQueuedMessage(ctx context.Context, sessionID string) (QueuedMessage, bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return QueuedMessage{}, false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := m.queued[sessionID]
+	if len(items) == 0 {
+		return QueuedMessage{}, false, nil
+	}
+	item := items[0]
+	m.queued[sessionID] = append([]QueuedMessage(nil), items[1:]...)
+	return *cloneQueuedMessage(&item), true, nil
+}
+
+func (m *Memory) PopQueuedMessageByID(ctx context.Context, sessionID, id string) (QueuedMessage, bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return QueuedMessage{}, false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := m.queued[sessionID]
+	for i := range items {
+		if items[i].ID == id {
+			item := items[i]
+			m.queued[sessionID] = append(items[:i:i], items[i+1:]...)
+			return *cloneQueuedMessage(&item), true, nil
+		}
+	}
+	return QueuedMessage{}, false, nil
+}
+
 func (m *Memory) Close() error { return nil }
 
 func cloneSession(s *Session) *Session {
@@ -477,6 +581,15 @@ func clonePermission(p *Permission) *Permission {
 	c.RPCID = cloneRaw(p.RPCID)
 	c.Tool = cloneRaw(p.Tool)
 	c.Options = cloneRaw(p.Options)
+	return &c
+}
+
+func cloneQueuedMessage(q *QueuedMessage) *QueuedMessage {
+	if q == nil {
+		return nil
+	}
+	c := *q
+	c.Attachments = cloneRaw(q.Attachments)
 	return &c
 }
 

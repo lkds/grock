@@ -321,10 +321,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer s.hub.Remove(c)
 
 	// 2. Replay outside the lock using blocking sends (never drop / close).
+	sessionResp := s.toSessionResponse(r.Context(), sess)
 	state := map[string]any{
-		"session":            s.toSessionResponse(r.Context(), sess),
+		"session":            sessionResp,
 		"pendingPermissions": pending,
 		"lastSeq":            snapshotSeq,
+		"queuedMessages":     sessionResp.QueuedMessages,
+		"queuePaused":        sessionResp.QueuePaused,
 	}
 	stateRaw, _ := json.Marshal(state)
 	bgctx := context.Background()
@@ -442,8 +445,20 @@ func (s *Server) handleWSMessage(c *wsConn, sessionID string, in wsInbound) {
 			c.sendFrame(wsFrame{Type: "error", SessionID: sessionID, RequestID: in.RequestID, Error: err.Error()})
 			return
 		}
-		if err := s.startPrompt(context.Background(), sessionID, input); err != nil {
+		result, err := s.submitPrompt(context.Background(), sessionID, input)
+		if err != nil {
 			c.sendFrame(wsFrame{Type: "error", SessionID: sessionID, RequestID: in.RequestID, Error: err.Error()})
+			return
+		}
+		if result.Queued {
+			// Do not error: the prompt joined the waiting area. queue_updated
+			// was already broadcast; acknowledge the enqueue to the sender too.
+			c.sendFrame(wsFrame{
+				Type:      "queue_ack",
+				SessionID: sessionID,
+				RequestID: in.RequestID,
+				Payload:   mustJSON(map[string]any{"item": result.Item, "items": result.Items, "paused": result.Paused}),
+			})
 		}
 	case "cancel":
 		sess, err := s.store.GetSession(context.Background(), sessionID)
@@ -456,12 +471,14 @@ func (s *Server) handleWSMessage(c *wsConn, sessionID string, in wsInbound) {
 			c.sendFrame(wsFrame{Type: "error", SessionID: sessionID, RequestID: in.RequestID, Error: "driver no longer registered"})
 			return
 		}
+		s.noteUserCancel(sessionID)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := drv.Cancel(ctx, sess.NativeSessionID); err != nil {
 			c.sendFrame(wsFrame{Type: "error", SessionID: sessionID, RequestID: in.RequestID, Error: "cancel: " + err.Error()})
 			return
 		}
+		s.pauseQueueIfNotEmpty(sessionID)
 		s.appendEvent(sessionID, kindSessionStatus, mustJSON(map[string]string{"status": "cancelling"}))
 	case "permission_decision":
 		reqID := strings.TrimSpace(in.ReqID)

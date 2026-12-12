@@ -125,6 +125,16 @@ func (s *SQLite) migrate(ctx context.Context) error {
 			detail_json TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS queued_messages (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			text TEXT NOT NULL,
+			attachments TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_queued_messages_session_seq ON queued_messages(session_id, seq)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_permissions_status ON pending_permissions(status, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_permissions_session ON pending_permissions(session_id, status)`,
@@ -313,6 +323,9 @@ func (s *SQLite) DeleteSession(ctx context.Context, id string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_permissions WHERE session_id = ?`, id); err != nil {
 		return fmt.Errorf("store: delete session permissions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM queued_messages WHERE session_id = ?`, id); err != nil {
+		return fmt.Errorf("store: delete session queued messages: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: commit delete session: %w", err)
@@ -685,6 +698,167 @@ func (s *SQLite) ListAuditLogs(ctx context.Context, sessionID string, limit int)
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+const queuedColumns = `id, session_id, text, attachments, created_at, updated_at`
+
+func scanQueuedMessage(scanner interface{ Scan(...any) error }) (QueuedMessage, error) {
+	var (
+		q              QueuedMessage
+		attachments    string
+		created, updat string
+	)
+	if err := scanner.Scan(&q.ID, &q.SessionID, &q.Text, &attachments, &created, &updat); err != nil {
+		return QueuedMessage{}, err
+	}
+	if attachments == "" {
+		attachments = "[]"
+	}
+	q.Attachments = json.RawMessage(attachments)
+	q.CreatedAt = parseTime(created)
+	q.UpdatedAt = parseTime(updat)
+	return q, nil
+}
+
+func (s *SQLite) ListQueuedMessages(ctx context.Context, sessionID string) ([]QueuedMessage, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+queuedColumns+` FROM queued_messages
+		WHERE session_id = ? ORDER BY seq ASC`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list queued messages: %w", err)
+	}
+	defer rows.Close()
+	out := make([]QueuedMessage, 0)
+	for rows.Next() {
+		q, err := scanQueuedMessage(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan queued message: %w", err)
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLite) EnqueueMessage(ctx context.Context, msg QueuedMessage) (QueuedMessage, error) {
+	now := time.Now().UTC()
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = now
+	}
+	msg.UpdatedAt = msg.CreatedAt
+	if msg.ID == "" {
+		msg.ID = newQueueID()
+	}
+	attachments := rawString(msg.Attachments)
+	if strings.TrimSpace(attachments) == "" {
+		attachments = "[]"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return QueuedMessage{}, fmt.Errorf("store: begin enqueue message: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var seq int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) + 1 FROM queued_messages WHERE session_id = ?`, msg.SessionID).Scan(&seq); err != nil {
+		return QueuedMessage{}, fmt.Errorf("store: next queue seq: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO queued_messages
+		(id, session_id, seq, text, attachments, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.SessionID, seq, msg.Text, attachments, formatTime(msg.CreatedAt), formatTime(msg.UpdatedAt)); err != nil {
+		return QueuedMessage{}, fmt.Errorf("store: insert queued message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return QueuedMessage{}, fmt.Errorf("store: commit queued message: %w", err)
+	}
+	msg.Attachments = json.RawMessage(attachments)
+	return msg, nil
+}
+
+func (s *SQLite) getQueuedMessage(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, sessionID, id string) (QueuedMessage, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+queuedColumns+` FROM queued_messages WHERE session_id = ? AND id = ?`, sessionID, id)
+	msg, err := scanQueuedMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return QueuedMessage{}, ErrNotFound
+	}
+	if err != nil {
+		return QueuedMessage{}, fmt.Errorf("store: get queued message: %w", err)
+	}
+	return msg, nil
+}
+
+func (s *SQLite) UpdateQueuedMessage(ctx context.Context, sessionID, id, text string) (QueuedMessage, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE queued_messages SET text = ?, updated_at = ? WHERE session_id = ? AND id = ?`,
+		text, formatTime(time.Now().UTC()), sessionID, id)
+	if err != nil {
+		return QueuedMessage{}, fmt.Errorf("store: update queued message: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return QueuedMessage{}, ErrNotFound
+	}
+	return s.getQueuedMessage(ctx, s.db, sessionID, id)
+}
+
+func (s *SQLite) DeleteQueuedMessage(ctx context.Context, sessionID, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM queued_messages WHERE session_id = ? AND id = ?`, sessionID, id)
+	if err != nil {
+		return fmt.Errorf("store: delete queued message: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLite) PopNextQueuedMessage(ctx context.Context, sessionID string) (QueuedMessage, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: begin pop queued message: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	row := tx.QueryRowContext(ctx, `SELECT `+queuedColumns+` FROM queued_messages
+		WHERE session_id = ? ORDER BY seq ASC LIMIT 1`, sessionID)
+	msg, err := scanQueuedMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return QueuedMessage{}, false, nil
+	}
+	if err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: select queued message: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM queued_messages WHERE id = ?`, msg.ID); err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: pop queued message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: commit pop queued message: %w", err)
+	}
+	return msg, true, nil
+}
+
+func (s *SQLite) PopQueuedMessageByID(ctx context.Context, sessionID, id string) (QueuedMessage, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: begin pop queued message: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	row := tx.QueryRowContext(ctx, `SELECT `+queuedColumns+` FROM queued_messages WHERE session_id = ? AND id = ?`, sessionID, id)
+	msg, err := scanQueuedMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return QueuedMessage{}, false, nil
+	}
+	if err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: select queued message: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM queued_messages WHERE id = ?`, msg.ID); err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: pop queued message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return QueuedMessage{}, false, fmt.Errorf("store: commit pop queued message: %w", err)
+	}
+	return msg, true, nil
 }
 
 func isUniqueViolation(err error) bool {

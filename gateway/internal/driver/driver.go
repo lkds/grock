@@ -52,6 +52,16 @@ var (
 	ErrDriverClosed = errors.New("driver: driver is closed")
 	// ErrEmptyPrompt is returned for an empty text/attachment prompt.
 	ErrEmptyPrompt = errors.New("driver: prompt is empty")
+	// ErrTurnSteered is returned by Prompt/Steer when the turn was superseded
+	// by a newer steering prompt. The superseding turn owns the stream now, so
+	// the caller must not emit turn_done, mark idle or drain the queue.
+	ErrTurnSteered = errors.New("driver: turn superseded by steering prompt")
+	// ErrSteerUnsupported is returned when a driver has no native mid-turn
+	// steering and the caller must fall back to cancel + next prompt.
+	ErrSteerUnsupported = errors.New("driver: native steering unsupported")
+	// ErrNoActiveTurn is returned by Steer when no turn is in flight to hand
+	// off to (usually a benign race with a turn that just finished).
+	ErrNoActiveTurn = errors.New("driver: no active turn to steer")
 )
 
 // DriverCapabilities describes the optional behaviours of a driver.
@@ -150,6 +160,13 @@ type AgentDriver interface {
 	Cancel(ctx context.Context, nativeSessionID string) error
 	SetConfigOption(ctx context.Context, nativeSessionID, configID, value string) (json.RawMessage, error)
 	RespondPermission(ctx context.Context, nativeSessionID string, rpcID json.RawMessage, optionID string, cancelled bool) error
+}
+
+// SteerableDriver is an optional driver capability that supports handing an
+// in-flight turn over to a newer prompt without cancelling the agent.
+type SteerableDriver interface {
+	SupportsSteer() bool
+	Steer(ctx context.Context, nativeSessionID, cwd string, input PromptInput, emit func(UnifiedEvent)) error
 }
 
 // QuotaBucket represents one remaining-quota or credit pool reported by a CLI.

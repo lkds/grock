@@ -793,3 +793,109 @@ func TestMediaGalleryAndUnifiedViewerContract(t *testing.T) {
 		}
 	}
 }
+
+// TestWaitingQueueTrayContract pins the waiting-queue tray (等待区) surface:
+// the tray markup, the WS/HTTP queue protocol wiring, edit/delete/steer
+// actions in app.js, and the Obsidian Glass tray styling in app.css.
+func TestWaitingQueueTrayContract(t *testing.T) {
+	htmlAsset, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlAsset)
+	for _, want := range []string{
+		`id="queueTray"`,
+		`id="queueTitle"`,
+		`id="queueList"`,
+		`id="queueResumeBtn"`,
+		`id="queueToggleBtn"`,
+		`class="queue-tray"`,
+		`class="queue-dot"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing queue tray markup %q", want)
+		}
+	}
+	// The tray must sit above the composer card, not inside it.
+	tray := strings.Index(html, `id="queueTray"`)
+	card := strings.Index(html, `class="composer" id="composer"`)
+	if tray < 0 || card < 0 || tray > card {
+		t.Fatalf("queueTray must sit above the composer card: tray=%d card=%d", tray, card)
+	}
+	// #sendBtn and #stopBtn must coexist so a busy turn offers both.
+	if !strings.Contains(html, `id="sendBtn"`) || !strings.Contains(html, `id="stopBtn"`) {
+		t.Fatal("sendBtn and stopBtn must both remain in the composer")
+	}
+
+	jsAsset, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsAsset)
+	for _, want := range []string{
+		`queueItems: []`,
+		`queuePaused: false`,
+		`queueCollapsed: false`,
+		`queueEditingId: null`,
+		`queue_updated`,
+		`queue_ack`,
+		`function onQueueUpdated(frame)`,
+		`function onQueueAck(frame)`,
+		`function renderQueueTray()`,
+		`function steerQueuedItem(itemId, btn)`,
+		`function saveQueueEdit(itemId, newText)`,
+		`function deleteQueuedItem(itemId, btn)`,
+		`function resumeQueue()`,
+		`/queue/`,
+		`/queue/resume`,
+		`/steer`,
+		`classList.toggle('queue-mode', state.busy)`,
+		`dom.sendBtn.hidden = false`,
+		`dom.sendBtn.disabled = !hasContent`,
+		`'已加入等待区'`,
+		`'已插话注入当前回合'`,
+		`'已更新等待区消息'`,
+		`steer-tag`,
+		`payload.steered`,
+		`bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',`,
+		`svg(ICONS.bolt, 'steer-tag-icon')`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing queue tray behavior %q", want)
+		}
+	}
+
+	cssAsset, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssAsset)
+	for _, want := range []string{
+		`.queue-tray {`,
+		`background: rgba(20, 20, 26, 0.88);`,
+		`backdrop-filter: blur(16px);`,
+		`border-radius: 14px;`,
+		`box-shadow: var(--specular);`,
+		`.queue-tray.paused`,
+		`rgba(245, 158, 11, 0.35)`,
+		`.queue-dot {`,
+		`.queue-list {`,
+		`max-height: 180px;`,
+		`overflow-y: auto;`,
+		`-webkit-line-clamp: 2;`,
+		`.queue-act.steer`,
+		`.queue-act.edit`,
+		`.queue-act.del`,
+		`.queue-edit-input`,
+		`.send-btn.queue-mode`,
+		`.steer-tag`,
+		`.steer-tag-icon svg {`,
+		`.msg-user.steered .bubble p:first-of-type`,
+		`font-size: 10.5px;`,
+		`color: #FBBF24;`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing queue tray rule %q", want)
+		}
+	}
+}

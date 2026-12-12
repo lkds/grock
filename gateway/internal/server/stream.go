@@ -170,7 +170,11 @@ func (s *Server) persistUnifiedLocked(sessionID string, stream *sessionStream, e
 			s.notifyPermission(perm)
 		}
 	case driver.KindTurnDone:
-		s.notifyTurnDone(sessionID)
+		// Only ping when the session truly settles into idle; intermediate
+		// queued/steered turns keep the client busy in-place.
+		if s.shouldNotifyTurnDone(sessionID) {
+			s.notifyTurnDone(sessionID)
+		}
 	}
 }
 

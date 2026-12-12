@@ -47,6 +47,7 @@ const ICONS = {
   audio: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
   check: '<path d="m5 12 4.5 4.5L19 7"/>',
   chevronRight: '<path d="m9 6 6 6-6 6"/>',
+  bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
   dot: '<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>'
 };
@@ -100,6 +101,10 @@ const state = {
   sessionSearch: '',
   contextUsage: null,
   pendingPrompt: null,
+  queueItems: [],
+  queuePaused: false,
+  queueCollapsed: false,
+  queueEditingId: null,
   historySessionId: '',
   historyOldestSeq: 0,
   historyHasMore: false,
@@ -1797,6 +1802,10 @@ async function deleteSession(sessionOrId) {
     const res = await api('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' });
     state.sessions = state.sessions.filter((s) => s.id !== id);
     if (state.sessionId === id) {
+      state.queueItems = [];
+      state.queuePaused = false;
+      state.queueEditingId = null;
+      renderQueueTray();
       startNewChat();
       clearDraft(id);
     } else {
@@ -2129,6 +2138,9 @@ function applySession(sess) {
       at: Date.now()
     };
   }
+  if (Array.isArray(sess.queuedMessages)) state.queueItems = sess.queuedMessages;
+  if (typeof sess.queuePaused === 'boolean') state.queuePaused = sess.queuePaused;
+  renderQueueTray();
   renderHeader();
   renderChips();
   applyStatus(state.session.status || 'idle');
@@ -2139,7 +2151,20 @@ function applyStatus(status) {
   if (state.session) state.session.status = value;
   state.busy = value === 'running' || value === 'waiting_permission' || value === 'cancelling';
   if (dom.stopBtn) dom.stopBtn.hidden = !state.busy;
-  if (dom.sendBtn) dom.sendBtn.hidden = state.busy;
+  if (dom.sendBtn) {
+    // Keep the send button visible while busy: the user can either stop the
+    // current turn or push another message straight into the waiting area.
+    dom.sendBtn.hidden = false;
+    dom.sendBtn.classList.toggle('queue-mode', state.busy);
+    dom.sendBtn.setAttribute('aria-label', state.busy ? '加入等待区' : '发送');
+    dom.sendBtn.title = state.busy ? '加入等待区' : '发送';
+  }
+  if (dom.promptInput) {
+    dom.promptInput.placeholder = state.busy
+      ? '运行中可继续发消息，将进入等待区…'
+      : '输入消息，或输入 / 查看指令…';
+  }
+  renderQueueTray();
   updateSendEnabled();
   const live = state.sessions.find((s) => s.id === state.sessionId);
   if (live) live.status = value;
@@ -2328,6 +2353,10 @@ async function openSession(id) {
     state.queuedPerms = [];
     state.attachments = [];
     state.pendingPrompt = null;
+    state.queueItems = [];
+    state.queuePaused = false;
+    state.queueEditingId = null;
+    renderQueueTray();
     state.contextUsage = null;
     state.historySessionId = '';
     state.historyOldestSeq = 0;
@@ -2502,6 +2531,8 @@ function handleFrame(frame) {
     case 'event': onEventFrame(frame); break;
     case 'permission_request': onPermissionRequest(frame); break;
     case 'turn_done': onTurnDone(frame); break;
+    case 'queue_updated': onQueueUpdated(frame); break;
+    case 'queue_ack': onQueueAck(frame); break;
     case 'pong': break;
     case 'error': {
       const pending = state.pendingPrompt;
@@ -2570,6 +2601,21 @@ function onSessionState(frame) {
   }
   applyStatus(state.authoritativeStatus || (state.session && state.session.status) || 'idle');
 
+  const queued = payload.queuedMessages !== undefined
+    ? payload.queuedMessages
+    : (payload.session && payload.session.queuedMessages);
+  if (Array.isArray(queued)) state.queueItems = queued;
+  const paused = payload.queuePaused !== undefined
+    ? payload.queuePaused
+    : (payload.session && payload.session.queuePaused);
+  if (typeof paused === 'boolean') state.queuePaused = paused;
+  if (Array.isArray(queued) || typeof paused === 'boolean') {
+    if (state.queueEditingId && !state.queueItems.some((it) => it && it.id === state.queueEditingId)) {
+      state.queueEditingId = null;
+    }
+    renderQueueTray();
+  }
+
   const pending = Array.isArray(payload.pendingPermissions) ? payload.pendingPermissions : [];
   const serverLast = Number(payload.lastSeq || 0);
   if (serverLast > 0 && serverLast < state.lastSeq) state.lastSeq = serverLast;
@@ -2585,6 +2631,32 @@ function onSessionState(frame) {
     state.hydrateUntil = serverLast;
     queuePendingPermissions(pending);
   }
+}
+
+function onQueueUpdated(frame) {
+  const p = parseEventPayload(frame);
+  state.queueItems = Array.isArray(p.items) ? p.items : [];
+  state.queuePaused = !!p.paused;
+  if (state.queueEditingId && !state.queueItems.some((it) => it && it.id === state.queueEditingId)) {
+    // The item being edited was auto-popped and sent: drop the stale editor.
+    state.queueEditingId = null;
+  }
+  renderQueueTray();
+  updateSendEnabled();
+}
+
+function onQueueAck(frame) {
+  const p = parseEventPayload(frame);
+  if (state.pendingPrompt && (!frame.requestId || frame.requestId === state.pendingPrompt.requestId)) {
+    state.pendingPrompt = null;
+  }
+  state.queueItems = Array.isArray(p.items) ? p.items : [];
+  state.queuePaused = !!p.paused;
+  if (state.queueEditingId && !state.queueItems.some((it) => it && it.id === state.queueEditingId)) {
+    state.queueEditingId = null;
+  }
+  renderQueueTray();
+  updateSendEnabled();
 }
 
 function onDelta(frame) {
@@ -2718,8 +2790,17 @@ function isImageAttachment(a) {
 }
 
 function renderUserMessage(payload) {
-  const { bubble } = messageRow('user');
+  const steered = !!(payload && payload.steered);
+  const { row, bubble } = messageRow('user');
   bubble.innerHTML = renderMarkdown(payload.text || '');
+  if (steered) {
+    row.classList.add('steered');
+    bubble.classList.add('steered');
+    const tag = mk('span', 'steer-tag');
+    tag.appendChild(svg(ICONS.bolt, 'steer-tag-icon'));
+    tag.appendChild(document.createTextNode('插话'));
+    bubble.insertBefore(tag, bubble.firstChild);
+  }
   decorateRendered(bubble);
   const list = Array.isArray(payload.attachments) ? payload.attachments : [];
   if (list.length) {
@@ -3968,7 +4049,8 @@ function syncComposerInputMode() {
 function updateSendEnabled() {
   if (!dom.sendBtn) return;
   const hasContent = !!dom.promptInput.value.trim() || state.attachments.length > 0;
-  dom.sendBtn.disabled = state.busy || !hasContent;
+  // Never disable while busy: sending during a turn queues into 等待区.
+  dom.sendBtn.disabled = !hasContent;
 }
 
 function restorePendingPrompt(pending) {
@@ -3986,7 +4068,6 @@ function restorePendingPrompt(pending) {
 }
 
 async function sendPrompt() {
-  if (state.busy) { toast('当前回合仍在进行'); return; }
   const text = dom.promptInput.value.trim();
   if (!text && !state.attachments.length) return;
 
@@ -4002,22 +4083,64 @@ async function sendPrompt() {
   if (sentFromWelcome) clearDraft(null);
   state.attachments = [];
   renderAttachments();
+  updateSendEnabled();
   state.usageSinceTurn = false;
 
   const requestId = 'prompt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
 
+  const applyQueuedResult = (res) => {
+    if (res && Array.isArray(res.items)) {
+      state.queueItems = res.items;
+      state.queuePaused = !!res.paused;
+    }
+    if (state.queueEditingId && !state.queueItems.some((it) => it && it.id === state.queueEditingId)) {
+      state.queueEditingId = null;
+    }
+    renderQueueTray();
+    updateSendEnabled();
+  };
+
   try {
     if (!state.sessionId) await ensureSession();
     if (!state.sessionId) throw new Error('无法创建会话');
+
+    // While a turn is running, go straight to the deterministic HTTP queue
+    // path: the server returns 202 + { queued, items, paused } immediately,
+    // even if the WS is reconnecting. If the turn finished just before the
+    // request landed, the server simply starts the message instead.
+    if (state.busy) {
+      const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/prompt', {
+        method: 'POST',
+        body: { text: prevText, attachments: attachments }
+      });
+      if (res && res.queued) {
+        state.queueCollapsed = false;
+        applyQueuedResult(res);
+        toast('已加入等待区');
+      } else {
+        state.pendingPrompt = null;
+        applyQueuedResult(res);
+        applyStatus('running');
+      }
+      return;
+    }
+
     applyStatus('running');
     state.pendingPrompt = { requestId: requestId, text: prevText, attachments: prevAttachments, sessionId: state.sessionId, at: Date.now() };
     const payload = { text: prevText, attachments: attachments };
     if (!sendWS({ type: 'prompt', prompt: payload, requestId: requestId })) {
       state.pendingPrompt = null;
-      await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/prompt', {
+      const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/prompt', {
         method: 'POST',
         body: payload
       });
+      if (res && res.queued) {
+        state.queueCollapsed = false;
+        applyQueuedResult(res);
+        toast('已加入等待区');
+      } else {
+        applyQueuedResult(res);
+      }
     }
   } catch (e) {
     state.pendingPrompt = null;
@@ -4037,6 +4160,234 @@ async function stopTurn() {
     toast('正在停止当前回合…');
   } catch (e) {
     toast('停止失败：' + e.message, 'error');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* waiting queue tray (等待区)                                         */
+/* ------------------------------------------------------------------ */
+
+function queueItemAttachments(item) {
+  if (!item) return [];
+  let list = item.attachments;
+  if (typeof list === 'string') {
+    try { list = JSON.parse(list); } catch (e) { list = []; }
+  }
+  return Array.isArray(list) ? list : [];
+}
+
+function renderQueueTray() {
+  if (!dom.queueTray) return;
+  const items = Array.isArray(state.queueItems) ? state.queueItems : [];
+  if (!items.length) {
+    dom.queueTray.hidden = true;
+    dom.queueTray.classList.remove('paused');
+    if (dom.queueList) dom.queueList.innerHTML = '';
+    state.queueEditingId = null;
+    return;
+  }
+  dom.queueTray.hidden = false;
+  dom.queueTray.classList.toggle('paused', !!state.queuePaused);
+  if (dom.queueTitle) {
+    dom.queueTitle.textContent = (state.queuePaused ? '等待区已暂停 · ' : '等待区 · ') + items.length + ' 条';
+  }
+  if (dom.queueResumeBtn) dom.queueResumeBtn.hidden = !(state.queuePaused && !state.busy);
+  if (dom.queueToggleBtn) {
+    dom.queueToggleBtn.hidden = items.length <= 1;
+    dom.queueToggleBtn.textContent = state.queueCollapsed ? '展开' : '收起';
+  }
+  if (!dom.queueList) return;
+
+  // Capture the live inline editor before rebuilding, so background WS
+  // updates never wipe what the user is typing (or their caret position).
+  let draft = null;
+  const current = dom.queueList.querySelector('.queue-edit-input');
+  if (current && state.queueEditingId) {
+    draft = {
+      id: state.queueEditingId,
+      value: current.value,
+      start: current.selectionStart,
+      end: current.selectionEnd,
+      focused: document.activeElement === current
+    };
+  }
+
+  dom.queueList.hidden = !!state.queueCollapsed;
+  dom.queueList.innerHTML = '';
+
+  items.forEach((item, idx) => {
+    if (!item || !item.id) return;
+    const row = mk('div', 'queue-item');
+
+    if (state.queueEditingId === item.id) {
+      row.classList.add('editing');
+      const ta = document.createElement('textarea');
+      ta.className = 'queue-edit-input';
+      ta.rows = 2;
+      ta.value = draft && draft.id === item.id ? draft.value : (item.text || '');
+      row.appendChild(ta);
+
+      const actionRow = mk('div', 'queue-item-actions');
+      const saveBtn = mk('button', 'queue-save-btn', '保存');
+      saveBtn.type = 'button';
+      const cancelBtn = mk('button', 'queue-cancel-btn', '取消');
+      cancelBtn.type = 'button';
+
+      const cancelEdit = () => { state.queueEditingId = null; renderQueueTray(); };
+      const commit = () => saveQueueEdit(item.id, ta.value);
+
+      saveBtn.addEventListener('click', commit);
+      cancelBtn.addEventListener('click', cancelEdit);
+      ta.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelEdit();
+        } else if (e.key === 'Enter' && !e.shiftKey && !isMobileComposer()) {
+          e.preventDefault();
+          commit();
+        }
+      });
+      actionRow.appendChild(saveBtn);
+      actionRow.appendChild(cancelBtn);
+      row.appendChild(actionRow);
+      dom.queueList.appendChild(row);
+
+      requestAnimationFrame(() => {
+        try {
+          if (draft && draft.id === item.id) {
+            ta.setSelectionRange(draft.start, draft.end);
+            if (!draft.focused) return;
+          } else {
+            const n = ta.value.length;
+            ta.setSelectionRange(n, n);
+          }
+          ta.focus();
+        } catch (e) { /* ignore */ }
+      });
+      return;
+    }
+
+    row.appendChild(mk('span', 'queue-idx', String(idx + 1)));
+    const textWrap = mk('div', 'queue-text-wrap');
+    textWrap.appendChild(mk('div', 'queue-text', item.text || '(仅附件)'));
+    const atts = queueItemAttachments(item);
+    if (atts.length) textWrap.appendChild(mk('span', 'queue-att-badge', '📎 ' + atts.length));
+    row.appendChild(textWrap);
+
+    const actions = mk('div', 'queue-actions');
+
+    const steerBtn = mk('button', 'queue-act steer', state.busy ? '插话' : '发送');
+    steerBtn.type = 'button';
+    steerBtn.title = '立即插话发送';
+    steerBtn.setAttribute('aria-label', '立即插话发送');
+    steerBtn.addEventListener('click', () => steerQueuedItem(item.id, steerBtn));
+
+    const editBtn = mk('button', 'queue-act edit');
+    editBtn.type = 'button';
+    editBtn.title = '编辑';
+    editBtn.setAttribute('aria-label', '编辑等待区消息');
+    editBtn.appendChild(svg(ICONS.edit));
+    editBtn.addEventListener('click', () => {
+      state.queueEditingId = item.id;
+      renderQueueTray();
+    });
+
+    const delBtn = mk('button', 'queue-act del');
+    delBtn.type = 'button';
+    delBtn.title = '删除';
+    delBtn.setAttribute('aria-label', '删除等待区消息');
+    delBtn.appendChild(svg(ICONS.x));
+    delBtn.addEventListener('click', () => deleteQueuedItem(item.id, delBtn));
+
+    actions.appendChild(steerBtn);
+    actions.appendChild(editBtn);
+    actions.appendChild(delBtn);
+    row.appendChild(actions);
+    dom.queueList.appendChild(row);
+  });
+}
+
+async function saveQueueEdit(itemId, newText) {
+  if (!state.sessionId || !itemId) return;
+  const text = String(newText == null ? '' : newText).trim();
+  const existing = state.queueItems.find((it) => it && it.id === itemId);
+  if (!text && !(existing && queueItemAttachments(existing).length)) {
+    toast('消息内容不能为空', 'error');
+    return;
+  }
+  try {
+    const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/queue/' + encodeURIComponent(itemId), {
+      method: 'PATCH',
+      body: { text: text }
+    });
+    if (res && Array.isArray(res.items)) state.queueItems = res.items;
+    if (res && typeof res.paused === 'boolean') state.queuePaused = res.paused;
+    state.queueEditingId = null;
+    renderQueueTray();
+    toast('已更新等待区消息');
+  } catch (e) {
+    toast('更新失败：' + e.message, 'error');
+  }
+}
+
+async function steerQueuedItem(itemId, btn) {
+  if (!state.sessionId || !itemId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/queue/' + encodeURIComponent(itemId) + '/steer', {
+      method: 'POST',
+      body: {}
+    });
+    const mode = res && res.mode;
+    if (mode === 'steered') toast('已插话注入当前回合');
+    else if (mode === 'interrupt_and_run') toast('已打断当前回合，立即执行插话');
+    else toast('已立即发送');
+    if (res && Array.isArray(res.items)) {
+      state.queueItems = res.items;
+      if (typeof res.paused === 'boolean') state.queuePaused = res.paused;
+    } else {
+      state.queueItems = state.queueItems.filter((it) => it && it.id !== itemId);
+    }
+    if (state.queueEditingId === itemId) state.queueEditingId = null;
+    renderQueueTray();
+  } catch (e) {
+    if (btn && btn.isConnected) btn.disabled = false;
+    toast('插话失败：' + e.message, 'error');
+  }
+}
+
+async function deleteQueuedItem(itemId, btn) {
+  if (!state.sessionId || !itemId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/queue/' + encodeURIComponent(itemId), {
+      method: 'DELETE'
+    });
+    if (res && Array.isArray(res.items)) state.queueItems = res.items;
+    else state.queueItems = state.queueItems.filter((it) => it && it.id !== itemId);
+    if (res && typeof res.paused === 'boolean') state.queuePaused = res.paused;
+    if (state.queueEditingId === itemId) state.queueEditingId = null;
+    renderQueueTray();
+    toast('已删除等待区消息');
+  } catch (e) {
+    if (btn && btn.isConnected) btn.disabled = false;
+    toast('删除失败：' + e.message, 'error');
+  }
+}
+
+async function resumeQueue() {
+  if (!state.sessionId) return;
+  try {
+    const res = await api('/api/sessions/' + encodeURIComponent(state.sessionId) + '/queue/resume', {
+      method: 'POST',
+      body: {}
+    });
+    if (res && Array.isArray(res.items)) state.queueItems = res.items;
+    state.queuePaused = !!(res && res.paused);
+    renderQueueTray();
+    toast('已继续发送等待区');
+  } catch (e) {
+    toast('继续发送失败：' + e.message, 'error');
   }
 }
 
@@ -5682,6 +6033,10 @@ function startNewChat() {
   state.pendingPerms.clear();
   state.authoritativeStatus = '';
   state.pendingPrompt = null;
+  state.queueItems = [];
+  state.queuePaused = false;
+  state.queueEditingId = null;
+  renderQueueTray();
   state.contextUsage = null;
   state.historySessionId = '';
   state.historyOldestSeq = 0;
@@ -5774,6 +6129,11 @@ function bindEvents() {
   dom.voiceBtn.addEventListener('click', startVoiceInput);
   dom.sendBtn.addEventListener('click', sendPrompt);
   dom.stopBtn.addEventListener('click', stopTurn);
+  if (dom.queueResumeBtn) dom.queueResumeBtn.addEventListener('click', () => { resumeQueue(); });
+  if (dom.queueToggleBtn) dom.queueToggleBtn.addEventListener('click', () => {
+    state.queueCollapsed = !state.queueCollapsed;
+    renderQueueTray();
+  });
   dom.promptInput.addEventListener('input', () => {
     resizeInput();
     updateSendEnabled();
@@ -5985,6 +6345,8 @@ function initDom() {
     banner: $('banner'), messages: $('messages'), welcome: $('welcome'), welcomeDrivers: $('welcomeDrivers'),
     welcomeDirBtn: $('welcomeDirBtn'), welcomeDir: $('welcomeDir'), welcomePrompts: $('welcomePrompts'),
     promptInput: $('promptInput'), attachments: $('attachments'), composer: $('composer'), chips: $('chips'),
+    queueTray: $('queueTray'), queueTitle: $('queueTitle'), queueResumeBtn: $('queueResumeBtn'),
+    queueToggleBtn: $('queueToggleBtn'), queueList: $('queueList'),
     contextMeter: $('contextMeter'), contextFill: $('contextFill'),
     modelChip: $('modelChip'), modelChipValue: $('modelChipValue'),
     thoughtChip: $('thoughtChip'), thoughtChipValue: $('thoughtChipValue'),

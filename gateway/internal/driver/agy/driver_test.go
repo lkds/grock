@@ -58,6 +58,13 @@ type fakeACP struct {
 	loadUpdates      []string
 	promptFailures   int
 	sessionSetupErrs []error
+
+	// promptHook, when set, fully controls each session/prompt RPC. idx is the
+	// zero-based call index for this fake, letting tests simulate agy's
+	// mid-turn handoff where an earlier prompt resolves as soon as a steering
+	// prompt arrives.
+	promptHook func(ctx context.Context, idx int, params acp.PromptParams) (map[string]any, error)
+	promptIdx  int
 }
 
 func newFakeACP() *fakeACP {
@@ -139,6 +146,26 @@ func (f *fakeACP) Call(ctx context.Context, method string, params any, out any) 
 
 	if setupErr != nil {
 		return setupErr
+	}
+
+	if method == "session/prompt" {
+		f.mu.Lock()
+		hook := f.promptHook
+		idx := f.promptIdx
+		f.promptIdx++
+		f.mu.Unlock()
+		if hook != nil {
+			p, _ := params.(acp.PromptParams)
+			result, err := hook(ctx, idx, p)
+			if err != nil {
+				return err
+			}
+			if out == nil || result == nil {
+				return nil
+			}
+			body, _ := json.Marshal(result)
+			return json.Unmarshal(body, out)
+		}
 	}
 
 	if method == "session/prompt" && block != nil {

@@ -138,7 +138,8 @@ type sessionState struct {
 
 	mu           sync.Mutex
 	active       bool
-	yolo         bool // per-session YOLO: auto-approve every permission
+	turnGen      uint64 // bumped on begin and every steering handoff
+	yolo         bool   // per-session YOLO: auto-approve every permission
 	emit         func(driver.UnifiedEvent)
 	replayEmit   func(driver.UnifiedEvent)  // set only while ImportSession replays history
 	pendingPerms map[string]json.RawMessage // canonical rpc id -> raw id
@@ -484,15 +485,13 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	if s == nil {
 		return driver.ErrSessionNotFound
 	}
-	if err := s.beginTurn(emit); err != nil {
+	myGen, err := s.beginTurn(emit)
+	if err != nil {
 		return err
 	}
-	ended := false
-	defer func() {
-		if !ended {
-			s.endTurn()
-		}
-	}()
+	// Never clear a newer steering turn that took ownership while we awaited
+	// the JSON-RPC reply.
+	defer s.endTurnIfGen(myGen)
 
 	blocks, err := d.buildPrompt(input)
 	if err != nil {
@@ -501,9 +500,15 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 		return err
 	}
 	var res acp.PromptResult
-	if err := d.call(ctx, "session/prompt", acp.PromptParams{SessionID: nativeSessionID, Prompt: blocks}, &res); err != nil {
+	callErr := d.call(ctx, "session/prompt", acp.PromptParams{SessionID: nativeSessionID, Prompt: blocks}, &res)
+	if !s.isCurrentTurn(myGen) {
+		// A Steer() call handed this turn off. agy resolves the superseded
+		// prompt early; the steering goroutine now owns turn_done.
+		return driver.ErrTurnSteered
+	}
+	if callErr != nil {
 		// Same contract as above: return the error only.
-		return err
+		return callErr
 	}
 	payload := turnDonePayload{StopReason: res.StopReason, Usage: res.Usage}
 	if payload.StopReason == "" {
@@ -511,9 +516,65 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	}
 	// Clear the in-flight flag before announcing turn_done. Clients that
 	// immediately send the next turn on receiving turn_done must never race
-	// with the deferred endTurn() below and hit ErrPromptInProgress.
-	s.endTurn()
-	ended = true
+	// with the deferred endTurnIfGen() below and hit ErrPromptInProgress.
+	if !s.endTurnIfGen(myGen) {
+		// Lost a race to a just-arrived Steer(): it owns the turn now.
+		return driver.ErrTurnSteered
+	}
+	emit(driver.Event(driver.KindTurnDone, payload))
+	return nil
+}
+
+// SupportsSteer implements driver.SteerableDriver. Agents with a native
+// steering semantics (agy) opt in; agents reusing this driver with native
+// modes (Qoder) fall back to cancel + immediate-next.
+func (d *Driver) SupportsSteer() bool { return !d.cfg.NativeYOLO }
+
+// Steer hands the active turn over to a new prompt without cancelling the
+// agent. The first in-flight Prompt() call returns driver.ErrTurnSteered while
+// this call owns streaming and the final KindTurnDone.
+func (d *Driver) Steer(ctx context.Context, nativeSessionID, cwd string, input driver.PromptInput, emit func(driver.UnifiedEvent)) error {
+	d.touchActivity()
+	defer d.touchActivity()
+	if d.cfg.NativeYOLO {
+		return driver.ErrSteerUnsupported
+	}
+	if emit == nil {
+		emit = func(driver.UnifiedEvent) {}
+	}
+	if err := d.Start(ctx); err != nil {
+		return err
+	}
+	s := d.getSession(nativeSessionID)
+	if s == nil {
+		return driver.ErrSessionNotFound
+	}
+	blocks, err := d.buildPrompt(input)
+	if err != nil {
+		return err
+	}
+	newGen, ok := s.handoffTurn(emit)
+	if !ok {
+		return driver.ErrNoActiveTurn
+	}
+	defer s.endTurnIfGen(newGen)
+
+	var res acp.PromptResult
+	callErr := d.call(ctx, "session/prompt", acp.PromptParams{SessionID: nativeSessionID, Prompt: blocks}, &res)
+	if !s.isCurrentTurn(newGen) {
+		// Superseded by yet another Steer().
+		return driver.ErrTurnSteered
+	}
+	if callErr != nil {
+		return callErr
+	}
+	payload := turnDonePayload{StopReason: res.StopReason, Usage: res.Usage}
+	if payload.StopReason == "" {
+		payload.StopReason = "end_turn"
+	}
+	if !s.endTurnIfGen(newGen) {
+		return driver.ErrTurnSteered
+	}
 	emit(driver.Event(driver.KindTurnDone, payload))
 	return nil
 }
@@ -711,15 +772,50 @@ func (s *sessionState) initResult() *driver.SessionInitResult {
 	}
 }
 
-func (s *sessionState) beginTurn(emit func(driver.UnifiedEvent)) error {
+func (s *sessionState) beginTurn(emit func(driver.UnifiedEvent)) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active {
-		return driver.ErrPromptInProgress
+		return 0, driver.ErrPromptInProgress
 	}
 	s.active = true
+	s.turnGen++
 	s.emit = emit
-	return nil
+	return s.turnGen, nil
+}
+
+// handoffTurn transfers ownership of the active turn to a new emit sink and
+// returns the new generation. It reports false when no turn is active.
+func (s *sessionState) handoffTurn(emit func(driver.UnifiedEvent)) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active {
+		return 0, false
+	}
+	s.turnGen++
+	s.emit = emit
+	return s.turnGen, true
+}
+
+// endTurnIfGen ends the turn only when gen still owns it, so a superseded
+// turn never clears a newer steering turn. It reports whether it ended.
+func (s *sessionState) endTurnIfGen(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active || s.turnGen != gen {
+		return false
+	}
+	s.active = false
+	s.emit = nil
+	s.pendingPerms = make(map[string]json.RawMessage)
+	return true
+}
+
+// isCurrentTurn reports whether gen still owns the active turn.
+func (s *sessionState) isCurrentTurn(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active && s.turnGen == gen
 }
 
 func (s *sessionState) endTurn() {
