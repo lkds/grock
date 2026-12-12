@@ -79,6 +79,15 @@ type Server struct {
 	thumbMu       sync.Mutex
 	thumbInflight map[string]*thumbFlight
 
+	// Companion brain/state. companionMu serializes profile.json
+	// read-modify-write; companionPulseMu guards the in-flight silent pulse so
+	// a real user message can pre-empt it instantly.
+	companionMu           sync.Mutex
+	companionPulseMu      sync.Mutex
+	companionPulse        *companionPulseState
+	companionLoopOnce     sync.Once
+	companionTickInterval time.Duration
+
 	// quotaProvidersOverride replaces external-provider auto-discovery when
 	// non-nil. Tests use an empty slice to keep quota queries hermetic.
 	quotaProvidersOverride []quotaProviderSource
@@ -241,6 +250,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/settings/push", s.handleGetPushSettings)
 	s.mux.HandleFunc("PUT /api/settings/push", s.handlePutPushSettings)
 	s.mux.HandleFunc("POST /api/settings/push/test", s.handleTestPush)
+	s.mux.HandleFunc("GET /api/companion", s.handleGetCompanion)
+	s.mux.HandleFunc("PUT /api/companion/profile", s.handlePutCompanionProfile)
+	s.mux.HandleFunc("GET /api/companion/memory", s.handleGetCompanionMemory)
+	s.mux.HandleFunc("PUT /api/companion/memory/{key}", s.handlePutCompanionMemory)
+	s.mux.HandleFunc("POST /api/companion/read", s.handleCompanionRead)
+	s.mux.HandleFunc("POST /api/companion/pulse", s.handleCompanionPulse)
+	s.mux.HandleFunc("POST /api/companion/chat", s.handleCompanionChat)
 	s.mux.HandleFunc("GET /ws", s.handleWS)
 	s.mux.HandleFunc("GET /download/grock.apk", s.handleAPK)
 	s.mux.HandleFunc("GET /api/files/raw", s.handleFileRaw)
@@ -258,9 +274,13 @@ func (s *Server) Handler() http.Handler {
 	return s.withCORS(s.withAuth(s.mux))
 }
 
-// StartBackground starts the permission expiry sweeper. It is idempotent and
-// safe to call from tests that do not use ListenAndServe.
-func (s *Server) StartBackground() { s.permHub.Start() }
+// StartBackground starts the permission expiry sweeper and the Companion
+// autonomous pulse scheduler. It is idempotent and safe to call from tests
+// that do not use ListenAndServe.
+func (s *Server) StartBackground() {
+	s.permHub.Start()
+	s.startCompanionScheduler()
+}
 
 // PermissionHub exposes the approval expiry hub for diagnostics/tests.
 func (s *Server) PermissionHub() *permission.Hub { return s.permHub }

@@ -116,6 +116,10 @@ func run() error {
 	logger.Printf("starting version=%s addr=%s dataDir=%s db=%s allowedRoot=%s sandbox=%t auth=%t drivers=%v",
 		server.Version, cfg.Addr, cfg.DataDir, dbPath, cfg.AllowedRoot, cfg.AgySandbox, cfg.Token != "", registry.IDs())
 
+	// Start permission expiry + the Companion autonomous pulse scheduler
+	// before accepting traffic. (ListenAndServe also calls this idempotently.)
+	srv.StartBackground()
+
 	serveErr := srv.ListenAndServe(ctx)
 	logger.Printf("http server stopped; stopping agent processes")
 	stopErr := registry.StopAll()

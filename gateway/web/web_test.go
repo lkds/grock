@@ -899,3 +899,85 @@ func TestWaitingQueueTrayContract(t *testing.T) {
 		}
 	}
 }
+
+// TestCompanionFrontendContract pins the independent Companion entry: the
+// pinned drawer card, topbar avatar, profile/brain sheet and the WeChat-style
+// bubble renderer must all stay embedded in the PWA assets.
+func TestCompanionFrontendContract(t *testing.T) {
+	htmlData, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlData)
+	for _, want := range []string{
+		`id="drawerCompanionBtn"`,
+		`id="companionTopBtn"`,
+		`id="companionProfileBtn"`,
+		`id="companionSheet"`,
+		`id="companionSheetBody"`,
+		`id="companionTabProfile"`,
+		`id="companionTabBrain"`,
+		`id="headerCompanionAvatar"`,
+		`id="drawerCompanionUnread"`,
+		`id="topCompanionDot"`,
+		`data-close-companion`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing companion markup %q", want)
+		}
+	}
+	// The pinned card must live between the drawer head and session search.
+	head := strings.Index(html, `class="drawer-head"`)
+	entry := strings.Index(html, `id="drawerCompanionBtn"`)
+	search := strings.Index(html, `class="session-search"`)
+	if !(head >= 0 && head < entry && entry < search) {
+		t.Fatalf("drawer companion card misplaced: head=%d entry=%d search=%d", head, entry, search)
+	}
+
+	jsData, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsData)
+	for _, want := range []string{
+		`const COMPANION_SESSION_ID = 'companion_main';`,
+		`openCompanion`,
+		`splitCompanionBubbles`,
+		`cleanCompanionText`,
+		`humanizeToolActivity`,
+		`renderCompanionAssistantBubbles`,
+		`renderCompanionWelcome`,
+		`/api/companion`,
+		`/api/companion/profile`,
+		`/api/companion/memory`,
+		`/api/companion/pulse`,
+		`companion_updated`,
+		`dataset.companion =`,
+		`dataset.companionInternals =`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing companion contract %q", want)
+		}
+	}
+
+	cssData, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssData)
+	for _, want := range []string{
+		`.companion-entry`,
+		`.companion-avatar`,
+		`.companion-bubble`,
+		`.companion-welcome`,
+		`.companion-sheet-body`,
+		`.companion-mind-editor`,
+		`data-companion="true"`,
+		`--companion-rgb`,
+		`display: none !important;`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing companion rule %q", want)
+		}
+	}
+}

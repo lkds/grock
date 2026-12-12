@@ -279,6 +279,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "sessionId query parameter is required")
 		return
 	}
+	if sessionID == CompanionSessionID {
+		if _, _, err := s.ensureCompanionSession(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if _, err := s.store.GetSession(r.Context(), sessionID); err != nil {
 		writeError(w, http.StatusNotFound, "session not found")
 		return

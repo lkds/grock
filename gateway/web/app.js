@@ -124,11 +124,19 @@ const state = {
   gitDir: '',
   gitData: null,
   filePreview: null,
-  mediaViewer: null
+  mediaViewer: null,
+  companionMode: false,
+  companionProfile: null,
+  companionPulseLog: [],
+  companionLiveActivity: '',
+  companionTab: 'profile',
+  companionMemoryFiles: [],
+  companionActiveMindKey: 'soul'
 };
 
 const FILES_VIEW_KEY = 'grock_files_view_v1';
 const FILES_SORT_KEY = 'grock_files_sort_v1';
+const COMPANION_SESSION_ID = 'companion_main';
 
 let dom = {};
 
@@ -837,19 +845,41 @@ function messageRow(role) {
   return createAssistantBlock();
 }
 
-function addTextMessage(role, text) {
+function addTextMessage(role, text, opts) {
+  const proactive = !!(opts && opts.proactive);
   if (role === 'user') {
+    removeCompanionWelcome();
     const { bubble } = messageRow('user');
     bubble.innerHTML = renderMarkdown(text || '');
     decorateRendered(bubble);
     scrollBottom(true);
     return;
   }
+  if (state.companionMode) {
+    removeCompanionWelcome();
+    // WeChat-style replay: merge adjacent persisted `text` events into the
+    // same assistant group (raw stored on the root) and re-split cleanly.
+    // A closed turn or a proactive message must always start a fresh group.
+    const prev = dom.messages.lastElementChild;
+    if (!proactive && prev && prev.classList.contains('msg-assistant') && prev.dataset.companionRaw !== undefined && prev.dataset.turnClosed !== '1') {
+      const raw = String(prev.dataset.companionRaw || '') + String(text || '');
+      renderCompanionAssistantBubbles(prev, raw);
+      return;
+    }
+    const rec = createAssistantBlock();
+    if (proactive) {
+      rec.root.dataset.turnClosed = '1';
+      rec.root.classList.add('is-proactive');
+    }
+    renderCompanionAssistantBubbles(rec.root, String(text || ''));
+    return;
+  }
   // Persisted text can be split into several adjacent `text` events when the
   // stream flushes a partial delta. Merge them so a replayed turn renders as
-  // one uninterrupted markdown block (never duplicated, never broken).
+  // one uninterrupted markdown block (never duplicated, never broken). Never
+  // merge across a finished turn or into a proactive (unsolicited) message.
   const last = dom.messages.lastElementChild;
-  if (last && last.classList.contains('msg-assistant')) {
+  if (!proactive && last && last.classList.contains('msg-assistant') && last.dataset.turnClosed !== '1') {
     const md = last.querySelector('.md');
     if (md) {
       const raw = String(md.dataset.raw || '') + String(text || '');
@@ -862,11 +892,23 @@ function addTextMessage(role, text) {
     }
   }
   const rec = createAssistantBlock();
+  if (proactive) {
+    rec.root.dataset.turnClosed = '1';
+    rec.root.classList.add('is-proactive');
+  }
   rec.md.dataset.raw = String(text || '');
   rec.md.innerHTML = renderMarkdown(text || '');
   decorateRendered(rec.md);
   attachInlineGallery(rec.root, rec.md.dataset.raw);
   scrollBottom(true);
+}
+
+// markLastAssistantTurnClosed seals the current assistant bubble group so the
+// next turn (or a proactive message) starts a clean block with its own avatar.
+function markLastAssistantTurnClosed() {
+  if (!dom.messages) return;
+  const last = dom.messages.lastElementChild;
+  if (last && last.classList.contains('msg-assistant')) last.dataset.turnClosed = '1';
 }
 
 function addError(message) {
@@ -1020,6 +1062,8 @@ function createThoughtBlock(text, streaming) {
 
 function addThought(text) {
   const chunk = String(text === undefined || text === null ? '' : text);
+  if (state.companionMode) removeCompanionWelcome();
+  if (state.companionMode && state.busy) setCompanionLiveActivity('正在思考…');
   const last = dom.messages.lastElementChild;
   // SQLite flushes long thoughts as multiple adjacent `thought` events.
   // Merge them into the existing block instead of stacking duplicate titles.
@@ -1056,6 +1100,11 @@ function streamBubble(kind) {
 
 function renderStream(rec) {
   if (!rec || !rec.el || !rec.el.isConnected) return;
+  if (rec.kind === 'text' && state.companionMode) {
+    renderCompanionAssistantBubbles(rec.el, rec.raw, false);
+    scrollBottom();
+    return;
+  }
   rec.body.innerHTML = renderMarkdown(rec.raw);
   rec.body.dataset.raw = rec.raw;
   decorateRendered(rec.body);
@@ -1069,9 +1118,11 @@ function appendDelta(kind, text) {
   rec.raw += chunk;
   if (kind === 'thought') {
     rec.body.textContent = rec.raw;
+    if (state.companionMode && state.busy) setCompanionLiveActivity('正在思考…');
     scrollBottom();
     return;
   }
+  if (state.companionMode) setCompanionLiveActivity('对方正在输入…');
   rec.body.dataset.raw = rec.raw;
   if (!rec.timer) {
     rec.timer = setTimeout(() => {
@@ -1437,6 +1488,10 @@ function mergeTool(rec, payload) {
 }
 
 function upsertTool(payload) {
+  if (state.companionMode) {
+    if (state.busy) setCompanionLiveActivity(humanizeToolActivity(payload));
+    removeCompanionWelcome();
+  }
   const info = toolData(payload);
   const key = info.id || 'tool-anon-' + (++state.codeSeq);
   let rec = state.toolCards.get(key);
@@ -1821,8 +1876,9 @@ async function deleteSession(sessionOrId) {
 
 function updateMenuBadge() {
   if (!dom.menuDot) return;
-  const any = state.sessions.some((s) => Number(s.pendingPermissionCount || 0) > 0 || s.status === 'waiting_permission');
-  dom.menuDot.hidden = !any;
+  const anyPerm = state.sessions.some((s) => Number(s.pendingPermissionCount || 0) > 0 || s.status === 'waiting_permission');
+  const companionUnread = !!(state.companionProfile && Number(state.companionProfile.unreadCount || 0) > 0);
+  dom.menuDot.hidden = !(anyPerm || companionUnread);
 }
 
 function parseMaybeJSON(value) {
@@ -2083,6 +2139,7 @@ function applyAgentTint(driverId) {
 
 function renderHeader() {
   if (!dom.sessionTitle) return;
+  if (state.companionMode) { renderCompanionHeader(); return; }
   const s = state.session;
   applyAgentTint(s ? s.driverId : state.newDriver);
   dom.sessionTitle.textContent = s ? (s.title || '未命名会话') : 'Grock';
@@ -2160,12 +2217,16 @@ function applyStatus(status) {
     dom.sendBtn.title = state.busy ? '加入等待区' : '发送';
   }
   if (dom.promptInput) {
-    dom.promptInput.placeholder = state.busy
-      ? '运行中可继续发消息，将进入等待区…'
-      : '输入消息，或输入 / 查看指令…';
+    dom.promptInput.placeholder = state.companionMode
+      ? (state.busy ? '可以直接发，会先放进等待区…' : '发条消息聊聊…')
+      : (state.busy ? '运行中可继续发消息，将进入等待区…' : '输入消息，或输入 / 查看指令…');
   }
   renderQueueTray();
   updateSendEnabled();
+  if (state.companionMode && (value === 'idle' || value === 'error')) {
+    state.companionLiveActivity = '';
+    renderHeader();
+  }
   const live = state.sessions.find((s) => s.id === state.sessionId);
   if (live) live.status = value;
   renderSessions();
@@ -2331,6 +2392,9 @@ async function loadOlderMessages() {
 async function openSession(id) {
   if (!id) return;
   const changed = state.sessionId !== id;
+  const companion = isCompanionSession(id);
+  state.companionMode = companion;
+  applyCompanionModeUI();
   closeDrawer();
 
   if (!changed && state.ws && state.ws.readyState <= OPEN) return;
@@ -2400,6 +2464,9 @@ async function openSession(id) {
   if (changed) await tailPromise;
   if (state.sessionId !== id) return;
   setWelcome(false);
+  if (state.companionMode && dom.messages && !dom.messages.children.length) {
+    renderCompanionWelcome();
+  }
   connectWS();
   refreshSessionsSoon();
 }
@@ -2533,6 +2600,7 @@ function handleFrame(frame) {
     case 'turn_done': onTurnDone(frame); break;
     case 'queue_updated': onQueueUpdated(frame); break;
     case 'queue_ack': onQueueAck(frame); break;
+    case 'companion_updated': onCompanionUpdated(frame); break;
     case 'pong': break;
     case 'error': {
       const pending = state.pendingPrompt;
@@ -2665,6 +2733,7 @@ function onDelta(frame) {
     // blinking dots immediately instead of waiting for turn_done.
     if (state.streamBubbles.thought) finalizeStream('thought');
     appendDelta('text', frame.payload && frame.payload.text);
+    if (state.companionMode && state.sessionId === COMPANION_SESSION_ID) markCompanionRead();
   } else if (frame.kind === 'thought_delta') {
     appendDelta('thought', frame.payload && frame.payload.text);
   }
@@ -2689,6 +2758,7 @@ function onEventFrame(frame) {
   if (kind !== 'thought' && kind !== 'text') finalizeStreams();
   if (seq && seq <= state.lastSeq) return;
   renderEventKind(kind, frame.payload || {}, seq);
+  if (kind === 'text' && state.companionMode && state.sessionId === COMPANION_SESSION_ID) markCompanionRead();
   if (seq) state.lastSeq = seq;
   maybeFinishHydration();
   maybeFlushQueuedPerms();
@@ -2725,7 +2795,15 @@ function onTurnDone(frame) {
     state.authoritativeStatus = 'idle';
     applyStatus('idle');
     state.pendingPrompt = null;
+    if (state.companionMode) {
+      setCompanionLiveActivity('');
+      if (state.sessionId === COMPANION_SESSION_ID) {
+        markCompanionRead();
+        loadCompanion().catch(() => {});
+      }
+    }
   }
+  markLastAssistantTurnClosed();
   maybeFinishHydration();
   maybeFlushQueuedPerms();
   refreshSessionsSoon();
@@ -2734,7 +2812,7 @@ function onTurnDone(frame) {
 function renderEventKind(kind, payload, seq) {
   switch (kind) {
     case 'user_msg': renderUserMessage(payload); break;
-    case 'text': addTextMessage('assistant', payload.text || payload.content || ''); break;
+    case 'text': addTextMessage('assistant', payload.text || payload.content || '', { proactive: !!(payload && payload.proactive) }); break;
     case 'thought': addThought(payload.text || payload.content || ''); break;
     case 'tool_call': upsertTool(payload); break;
     case 'tool_update': upsertTool(payload); break;
@@ -2751,6 +2829,7 @@ function renderEventKind(kind, payload, seq) {
     case 'turn_done':
       if (payload && payload.usage && !state.usageSinceTurn) renderUsage(payload.usage);
       state.usageSinceTurn = false;
+      markLastAssistantTurnClosed();
       break;
     case 'error': addError(payload.message || payload.error || '发生错误'); break;
     case 'session_info':
@@ -2790,6 +2869,7 @@ function isImageAttachment(a) {
 }
 
 function renderUserMessage(payload) {
+  if (state.companionMode) removeCompanionWelcome();
   const steered = !!(payload && payload.steered);
   const { row, bubble } = messageRow('user');
   bubble.innerHTML = renderMarkdown(payload.text || '');
@@ -2838,6 +2918,530 @@ function renderUserMessage(payload) {
   scrollBottom(true);
 }
 
+
+
+/* ------------------------------------------------------------------ */
+/* companion — independent WeChat-style human-like AI friend           */
+/* ------------------------------------------------------------------ */
+
+const COMPANION_ACCENTS = ['amber', 'emerald', 'violet', 'sky', 'rose'];
+const COMPANION_PRESETS = [
+  { id: 'friend', title: '松弛毒舌老友', desc: '不端着、会接梗，关键时刻特别靠谱' },
+  { id: 'butler', title: '靠谱私人幕僚', desc: '冷静敏锐，提前半步替你想好' },
+  { id: 'curious', title: '温暖好奇搭子', desc: '好奇心旺盛，喜欢一起拆开新东西' }
+];
+const COMPANION_MIND_LABELS = {
+  soul: '性格 (SOUL)',
+  user: '眼中的你 (USER)',
+  memory: '长期记忆 (MEMORY)',
+  mood: '当下心境 (MOOD)',
+  knowledge: '自学笔记 (KNOWLEDGE)',
+  lessons: '自我反思 (LESSONS)'
+};
+
+function isCompanionSession(id) {
+  return String(id || '') === COMPANION_SESSION_ID;
+}
+
+function companionPreviewText(p) {
+  const profile = p || state.companionProfile || {};
+  return profile.lastMessagePreview || '随时聊，不打扰的时候我在自己逛世界';
+}
+
+function setCompanionAvatarEl(el, avatar, accent) {
+  if (!el) return;
+  el.textContent = avatar || '澈';
+  el.dataset.accent = accent || 'amber';
+}
+
+// updateCompanionChrome mirrors the profile into every entry point: drawer
+// card, topbar avatar, unread badges, sheet header and the menu dot.
+function updateCompanionChrome() {
+  const p = state.companionProfile || {};
+  const name = p.name || '林澈';
+  const avatar = p.avatarText || '澈';
+  const accent = p.avatarAccent || 'amber';
+  const unread = Number(p.unreadCount || 0);
+  setCompanionAvatarEl(dom.drawerCompanionAvatar, avatar, accent);
+  setCompanionAvatarEl(dom.topCompanionAvatar, avatar, accent);
+  setCompanionAvatarEl(dom.sheetCompanionAvatar, avatar, accent);
+  setCompanionAvatarEl(dom.headerCompanionAvatar, avatar, accent);
+  if (dom.drawerCompanionName) dom.drawerCompanionName.textContent = name;
+  if (dom.drawerCompanionPreview) dom.drawerCompanionPreview.textContent = companionPreviewText(p);
+  if (dom.drawerCompanionUnread) {
+    dom.drawerCompanionUnread.hidden = unread <= 0;
+    dom.drawerCompanionUnread.textContent = unread > 99 ? '99+' : String(unread);
+  }
+  if (dom.topCompanionDot) dom.topCompanionDot.hidden = unread <= 0;
+  if (dom.sheetCompanionName) dom.sheetCompanionName.textContent = name;
+  if (dom.sheetCompanionMood) dom.sheetCompanionMood.textContent = p.mood || '正在自己琢磨点东西';
+  updateMenuBadge();
+}
+
+async function loadCompanion() {
+  const data = await api('/api/companion');
+  if (data && data.profile) {
+    state.companionProfile = data.profile;
+    state.companionPulseLog = Array.isArray(data.pulseLog) ? data.pulseLog : [];
+    updateCompanionChrome();
+    if (state.companionMode) applyCompanionModeUI();
+  }
+  return data;
+}
+
+// applyCompanionModeUI toggles the whole workbench chrome. When off, every
+// developer affordance returns exactly as it was.
+function applyCompanionModeUI() {
+  if (!dom.main) return;
+  const on = !!state.companionMode;
+  const p = state.companionProfile || {};
+  dom.main.dataset.companion = on ? 'true' : 'false';
+  dom.main.dataset.companionInternals = p.showInternals ? 'true' : 'false';
+  dom.main.dataset.companionAccent = p.avatarAccent || 'amber';
+  if (dom.companionProfileBtn) dom.companionProfileBtn.hidden = !on;
+  if (dom.companionTopBtn) dom.companionTopBtn.hidden = on;
+  if (dom.filesBtn) dom.filesBtn.hidden = on;
+  if (dom.newChatBtn) dom.newChatBtn.hidden = on;
+  if (dom.moreBtn) dom.moreBtn.hidden = on;
+  if (dom.headerCompanionAvatar) {
+    dom.headerCompanionAvatar.hidden = !on;
+    setCompanionAvatarEl(dom.headerCompanionAvatar, p.avatarText || '澈', p.avatarAccent || 'amber');
+  }
+  if (dom.agentBadge && on) dom.agentBadge.hidden = true;
+  if (dom.promptInput) {
+    dom.promptInput.placeholder = on
+      ? (state.busy ? '可以直接发，会先放进等待区…' : '发条消息聊聊…')
+      : (state.busy ? '运行中可继续发消息，将进入等待区…' : '输入消息，或输入 / 查看指令…');
+  }
+  if (dom.sessionTitle) renderHeader();
+}
+
+function companionLiveStatus() {
+  if (state.companionLiveActivity) return state.companionLiveActivity;
+  if (state.busy) return '正在处理…';
+  const p = state.companionProfile || {};
+  return p.mood || '在线';
+}
+
+function renderCompanionHeader() {
+  const p = state.companionProfile || {};
+  applyAgentTint(p.driverId || state.newDriver || 'agy');
+  if (dom.sessionTitle) dom.sessionTitle.textContent = p.name || '林澈';
+  if (dom.headerCompanionAvatar) {
+    dom.headerCompanionAvatar.hidden = false;
+    setCompanionAvatarEl(dom.headerCompanionAvatar, p.avatarText || '澈', p.avatarAccent || 'amber');
+  }
+  if (dom.agentBadge) dom.agentBadge.hidden = true;
+  if (dom.modelSummary) dom.modelSummary.textContent = companionLiveStatus();
+  setConn(state.wsState || 'offline');
+}
+
+function setCompanionLiveActivity(phrase) {
+  if (!state.companionMode) return;
+  const next = phrase || '';
+  if (state.companionLiveActivity === next) return;
+  state.companionLiveActivity = next;
+  renderHeader();
+}
+
+// humanizeToolActivity turns backend tool payloads into the natural Chinese
+// status line a friend would show ("正在翻资料…"), never raw tool names.
+function humanizeToolActivity(payload) {
+  const info = toolData(payload || {});
+  const hay = [info.name, info.kind, info.command, info.path, info.title].join(' ').toLowerCase();
+  if (/(web|search|fetch|http|url|browse|crawl|mcp)/.test(hay)) return '正在翻资料…';
+  if (/(bash|exec|terminal|command|shell|run\b|cmd)/.test(hay)) return '正在帮你处理…';
+  if (/(read|grep|find|glob|cat\b|ls\b|list)/.test(hay)) return '正在翻笔记…';
+  if (/(write|edit|patch|apply|save|create)/.test(hay)) return '正在记点东西…';
+  if (/(image|video|speech|audio|media|photo|draw|picture)/.test(hay)) return '正在捣鼓点素材…';
+  return '正在帮你处理…';
+}
+
+// cleanCompanionText removes the hidden <companion_meta> block and SILENT
+// marker. The trailing open-tag rule prevents raw tags flashing mid-stream.
+function cleanCompanionText(raw) {
+  let out = String(raw === undefined || raw === null ? '' : raw);
+  out = out.replace(/<companion_meta>[\s\S]*?<\/companion_meta>/gi, '');
+  out = out.replace(/<companion_meta[\s\S]*$/i, '');
+  out = out.replace(/\[\[SILENT\]\]/g, '');
+  return out;
+}
+
+function splitCompanionBubbles(raw) {
+  return cleanCompanionText(raw)
+    .split(/\n?\s*\|\|\|\s*\n?/)
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0);
+}
+
+// renderCompanionAssistantBubbles renders one WeChat-style group beneath the
+// assistant row: each `|||` segment becomes its own crisp bubble, with the
+// mini avatar only on the first. It is idempotent so streaming ticks and
+// replayed `text` events never duplicate bubbles.
+function renderCompanionAssistantBubbles(root, raw, attachMedia) {
+  if (!root) return;
+  const value = String(raw === undefined || raw === null ? '' : raw);
+  root.dataset.companionRaw = value;
+  const cleaned = cleanCompanionText(value);
+  const rawEl = root.querySelector('.md');
+  if (rawEl) rawEl.dataset.raw = cleaned;
+  Array.from(root.children).forEach((child) => {
+    if (child.classList.contains('md')) child.remove();
+  });
+  let group = null;
+  Array.from(root.children).forEach((child) => {
+    if (child.classList.contains('companion-group')) group = child;
+  });
+  if (!group) {
+    group = mk('div', 'companion-group');
+    root.insertBefore(group, root.firstChild);
+  }
+  group.innerHTML = '';
+  const p = state.companionProfile || {};
+  const avatar = p.avatarText || '澈';
+  const accent = p.avatarAccent || 'amber';
+  const bubbles = splitCompanionBubbles(value);
+  bubbles.forEach((seg, idx) => {
+    const row = mk('div', 'companion-row');
+    if (idx === 0) {
+      const av = mk('span', 'companion-avatar mini');
+      av.dataset.accent = accent;
+      av.textContent = avatar;
+      row.appendChild(av);
+    } else {
+      row.appendChild(mk('span', 'companion-avatar-spacer'));
+    }
+    const bubble = mk('div', 'companion-bubble');
+    bubble.innerHTML = renderMarkdown(seg);
+    decorateRendered(bubble);
+    row.appendChild(bubble);
+    group.appendChild(row);
+  });
+  if (bubbles.length && attachMedia !== false) attachInlineGallery(root, cleaned);
+  scrollBottom();
+}
+
+function removeCompanionWelcome() {
+  if (!dom.messages) return;
+  dom.messages.querySelectorAll('.companion-welcome').forEach((el) => el.remove());
+}
+
+function renderCompanionWelcome() {
+  if (!dom.messages) return;
+  removeCompanionWelcome();
+  const p = state.companionProfile || {};
+  const card = mk('div', 'companion-welcome');
+  const av = mk('span', 'companion-avatar lg');
+  av.dataset.accent = p.avatarAccent || 'amber';
+  av.textContent = p.avatarText || '澈';
+  card.appendChild(av);
+  card.appendChild(mk('h2', 'companion-welcome-name', p.name || '林澈'));
+  card.appendChild(mk('div', 'companion-welcome-mood', p.mood || '正在自己琢磨点东西'));
+  card.appendChild(mk('p', 'companion-welcome-greet', '嗨，我在这儿呢。有事直接甩给我，没事也可以随便扯两句。'));
+  const starters = mk('div', 'companion-starters');
+  ['最近有什么好玩的新鲜事？', '帮我顺手看看服务器状态', '记住我的一些习惯'].forEach((text) => {
+    const pill = mk('button', 'companion-starter', text);
+    pill.type = 'button';
+    pill.addEventListener('click', () => {
+      if (!dom.promptInput) return;
+      dom.promptInput.value = text;
+      resizeInput();
+      updateSendEnabled();
+      removeCompanionWelcome();
+      sendPrompt();
+    });
+    starters.appendChild(pill);
+  });
+  card.appendChild(starters);
+  dom.messages.appendChild(card);
+  scrollBottom(true);
+}
+
+async function openCompanion() {
+  closeDrawer();
+  try { await loadCompanion(); } catch (e) { /* keep going with defaults */ }
+  state.companionMode = true;
+  applyCompanionModeUI();
+  await openSession(COMPANION_SESSION_ID);
+  markCompanionRead();
+}
+
+function markCompanionRead() {
+  const p = state.companionProfile;
+  if (!p || Number(p.unreadCount || 0) === 0) return;
+  p.unreadCount = 0;
+  updateCompanionChrome();
+  api('/api/companion/read', { method: 'POST', body: {} }).catch(() => {});
+}
+
+function onCompanionUpdated(frame) {
+  const raw = frame && frame.payload ? frame.payload : null;
+  const p = raw && (raw.profile || raw);
+  if (!p || (!p.name && !p.avatarText && p.mood === undefined)) return;
+  state.companionProfile = p;
+  updateCompanionChrome();
+  if (state.companionMode) applyCompanionModeUI();
+}
+
+/* ---- companion profile & brain sheet ----------------------------- */
+
+async function openCompanionSheet() {
+  if (!state.companionProfile) {
+    try { await loadCompanion(); } catch (e) { /* ignore */ }
+  }
+  if (!state.companionTab) state.companionTab = 'profile';
+  updateCompanionChrome();
+  if (dom.companionSheet) dom.companionSheet.hidden = false;
+  renderCompanionSheet().catch(() => {});
+}
+
+function closeCompanionSheet() {
+  if (dom.companionSheet) dom.companionSheet.hidden = true;
+}
+
+function setCompanionTab(tab) {
+  state.companionTab = tab === 'brain' ? 'brain' : 'profile';
+  renderCompanionSheet().catch(() => {});
+}
+
+async function renderCompanionSheet() {
+  if (!dom.companionSheetBody) return;
+  const active = state.companionTab === 'brain' ? 'brain' : 'profile';
+  if (dom.companionTabProfile) {
+    dom.companionTabProfile.classList.toggle('active', active === 'profile');
+    dom.companionTabProfile.setAttribute('aria-selected', active === 'profile' ? 'true' : 'false');
+  }
+  if (dom.companionTabBrain) {
+    dom.companionTabBrain.classList.toggle('active', active === 'brain');
+    dom.companionTabBrain.setAttribute('aria-selected', active === 'brain' ? 'true' : 'false');
+  }
+  updateCompanionChrome();
+  dom.companionSheetBody.innerHTML = '';
+  if (active === 'brain') await renderCompanionBrainTab();
+  else renderCompanionProfileTab();
+}
+
+async function ensureCompanionMemory() {
+  if (state.companionMemoryFiles && state.companionMemoryFiles.length) return;
+  const data = await api('/api/companion/memory');
+  const list = Array.isArray(data && data.files) ? data.files : [];
+  state.companionMemoryFiles = list;
+  if (list.length && !list.some((f) => f.key === state.companionActiveMindKey)) {
+    state.companionActiveMindKey = list[0].key;
+  }
+}
+
+async function renderCompanionBrainTab() {
+  const body = dom.companionSheetBody;
+  if (!body) return;
+  body.innerHTML = '<div class="companion-loading">正在读取 TA 的大脑…</div>';
+  try {
+    await ensureCompanionMemory();
+  } catch (e) {
+    body.innerHTML = '';
+    body.appendChild(mk('div', 'companion-loading', '读取记忆失败：' + e.message));
+    return;
+  }
+  body.innerHTML = '';
+  const pills = mk('div', 'companion-mind-pills');
+  const byKey = {};
+  state.companionMemoryFiles.forEach((f) => { byKey[f.key] = f; });
+  if (!state.companionMemoryFiles.some((f) => f.key === state.companionActiveMindKey) && state.companionMemoryFiles.length) {
+    state.companionActiveMindKey = state.companionMemoryFiles[0].key;
+  }
+  state.companionMemoryFiles.forEach((f) => {
+    const pill = mk('button', 'companion-mind-pill' + (f.key === state.companionActiveMindKey ? ' active' : ''),
+      COMPANION_MIND_LABELS[f.key] || f.title || f.key);
+    pill.type = 'button';
+    pill.dataset.mindKey = f.key;
+    pill.addEventListener('click', () => {
+      state.companionActiveMindKey = f.key;
+      renderCompanionBrainTab().catch(() => {});
+    });
+    pills.appendChild(pill);
+  });
+  body.appendChild(pills);
+  const activeFile = byKey[state.companionActiveMindKey] || state.companionMemoryFiles[0] || null;
+  const editor = mk('textarea', 'companion-mind-editor');
+  editor.spellcheck = false;
+  editor.value = activeFile ? (activeFile.content || '') : '';
+  editor.setAttribute('aria-label', '编辑记忆文件');
+  body.appendChild(editor);
+  const save = mk('button', 'btn primary wide companion-mind-save', '保存这份记忆');
+  save.type = 'button';
+  if (!activeFile) save.disabled = true;
+  save.addEventListener('click', async () => {
+    if (!activeFile) return;
+    save.disabled = true;
+    try {
+      const res = await api('/api/companion/memory/' + encodeURIComponent(activeFile.key), {
+        method: 'PUT',
+        body: { content: editor.value }
+      });
+      if (res && res.file) {
+        const idx = state.companionMemoryFiles.findIndex((f) => f.key === activeFile.key);
+        if (idx >= 0) state.companionMemoryFiles[idx] = res.file;
+      }
+      toast('已保存');
+    } catch (e) {
+      toast('保存失败：' + e.message, 'error');
+    } finally {
+      save.disabled = false;
+    }
+  });
+  body.appendChild(save);
+}
+
+function renderCompanionProfileTab() {
+  const body = dom.companionSheetBody;
+  if (!body) return;
+  const p = state.companionProfile || {};
+  const accent = p.avatarAccent || 'amber';
+  const preset = p.preset || 'friend';
+  const swatches = COMPANION_ACCENTS.map((a) =>
+    `<button class="companion-swatch${a === accent ? ' active' : ''}" data-accent="${a}" type="button" aria-label="${a}"></button>`
+  ).join('');
+  const presets = COMPANION_PRESETS.map((pre) =>
+    `<button class="companion-preset${pre.id === preset ? ' active' : ''}" data-preset="${pre.id}" type="button"><strong>${pre.title}</strong><span>${pre.desc}</span></button>`
+  ).join('');
+  const entries = (state.companionPulseLog || []).slice(0, 8).map((e) => {
+    const when = e.timestamp ? formatWhen(e.timestamp) : '';
+    const head = [when, e.trigger, e.outcome].filter(Boolean).join(' · ');
+    const text = e.preview || e.reason || '';
+    return `<div class="companion-pulse-entry"><div class="companion-pulse-entry-head">${escapeHtml(head)}</div>${text ? `<div class="companion-pulse-entry-body">${escapeHtml(text)}</div>` : ''}</div>`;
+  }).join('');
+  body.innerHTML = `
+    <div class="companion-field">
+      <label class="companion-label" for="companionNameInput">名字</label>
+      <input class="text-input" id="companionNameInput" maxlength="24" value="${escapeHtml(p.name || '林澈')}" />
+    </div>
+    <div class="companion-field">
+      <label class="companion-label" for="companionAvatarInput">头像字（单字）</label>
+      <input class="text-input" id="companionAvatarInput" maxlength="1" value="${escapeHtml(p.avatarText || '澈')}" />
+    </div>
+    <div class="companion-field">
+      <span class="companion-label">头像颜色</span>
+      <div class="companion-swatches">${swatches}</div>
+    </div>
+    <div class="companion-field">
+      <span class="companion-label">性格预设</span>
+      <div class="companion-presets">${presets}</div>
+      <label class="companion-check"><input type="checkbox" id="companionApplyPreset" /> 应用预设性格到 SOUL.md</label>
+    </div>
+    <label class="companion-toggle-row">
+      <span class="companion-toggle-text">
+        <strong>自主主动发消息</strong>
+        <small>开启后由 TA 自己决定何时自学、何时找你聊天，不按固定规律打卡</small>
+      </span>
+      <input type="checkbox" id="companionProactiveToggle" ${p.proactiveEnabled ? 'checked' : ''} />
+    </label>
+    <label class="companion-toggle-row">
+      <span class="companion-toggle-text">
+        <strong>透视后台执行过程</strong>
+        <small>开启后能看到 TA 在后台的思考和工具调用</small>
+      </span>
+      <input type="checkbox" id="companionShowInternalsToggle" ${p.showInternals ? 'checked' : ''} />
+    </label>
+    <div class="companion-field">
+      <label class="companion-label" for="companionMaxPulses">每日后台自转熔断上限</label>
+      <input class="text-input" id="companionMaxPulses" type="number" min="1" max="48" value="${Number(p.maxDailyPulses) || 12}" />
+      <small class="companion-hint">防异常循环烧 Token，超过上限当天自动休息。</small>
+    </div>
+    <button class="btn primary wide" id="companionSaveProfileBtn" type="button">保存资料</button>
+    <div class="companion-pulse-card">
+      <div class="companion-pulse-head">
+        <span class="companion-pulse-mood">${escapeHtml(p.mood || '正在自己琢磨点东西')}</span>
+        <span class="companion-pulse-count">未回应的主动消息 ${Number(p.unansweredProactiveCount) || 0}</span>
+      </div>
+      <button class="btn ghost wide" id="companionPulseBtn" type="button">现在唤醒 TA 逛一圈</button>
+      <details class="companion-pulse-details">
+        <summary>最近的自主轨迹</summary>
+        <div class="companion-pulse-log">${entries || '<div class="companion-pulse-empty">还没有自主轨迹，TA 可能正在安静地发呆。</div>'}</div>
+      </details>
+    </div>
+  `;
+
+  let pendingPreset = '';
+  body.querySelectorAll('.companion-swatch').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.accent;
+      if (!next) return;
+      state.companionProfile = state.companionProfile || {};
+      state.companionProfile.avatarAccent = next;
+      body.querySelectorAll('.companion-swatch').forEach((b) => b.classList.toggle('active', b.dataset.accent === next));
+      updateCompanionChrome();
+      applyCompanionModeUI();
+    });
+  });
+  body.querySelectorAll('.companion-preset').forEach((card) => {
+    card.addEventListener('click', () => {
+      pendingPreset = card.dataset.preset || '';
+      body.querySelectorAll('.companion-preset').forEach((c) => c.classList.toggle('active', c === card));
+    });
+  });
+  const internalsToggle = body.querySelector('#companionShowInternalsToggle');
+  if (internalsToggle) {
+    internalsToggle.addEventListener('change', () => {
+      state.companionProfile = state.companionProfile || {};
+      state.companionProfile.showInternals = internalsToggle.checked;
+      applyCompanionModeUI();
+    });
+  }
+  const saveBtn = body.querySelector('#companionSaveProfileBtn');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', async () => {
+      const name = (body.querySelector('#companionNameInput').value || '').trim();
+      const avatarText = (body.querySelector('#companionAvatarInput').value || '').trim();
+      const maxDailyPulses = Number(body.querySelector('#companionMaxPulses').value) || 12;
+      const proactiveEnabled = body.querySelector('#companionProactiveToggle').checked;
+      const showInternals = body.querySelector('#companionShowInternalsToggle').checked;
+      const applyPreset = body.querySelector('#companionApplyPreset').checked && !!pendingPreset;
+      const payload = {
+        name: name || '林澈',
+        avatarText: avatarText || '澈',
+        avatarAccent: (state.companionProfile && state.companionProfile.avatarAccent) || 'amber',
+        proactiveEnabled,
+        showInternals,
+        maxDailyPulses
+      };
+      if (pendingPreset) payload.preset = pendingPreset;
+      if (applyPreset) payload.applyPreset = true;
+      saveBtn.disabled = true;
+      try {
+        const res = await api('/api/companion/profile', { method: 'PUT', body: payload });
+        if (res && res.profile) state.companionProfile = res.profile;
+        updateCompanionChrome();
+        applyCompanionModeUI();
+        renderCompanionProfileTab();
+        toast('已保存');
+      } catch (e) {
+        toast('保存失败：' + e.message, 'error');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+  }
+  const pulseBtn = body.querySelector('#companionPulseBtn');
+  if (pulseBtn) {
+    pulseBtn.addEventListener('click', async () => {
+      pulseBtn.disabled = true;
+      pulseBtn.textContent = '正在唤醒…';
+      try {
+        await api('/api/companion/pulse', { method: 'POST', body: {} });
+        toast('已经唤醒 TA，稍等它逛一圈');
+        setTimeout(() => {
+          loadCompanion().then(() => {
+            if (state.companionTab === 'profile' && dom.companionSheet && !dom.companionSheet.hidden) renderCompanionProfileTab();
+          }).catch(() => {});
+        }, 2600);
+      } catch (e) {
+        toast('唤醒失败：' + e.message, 'error');
+        pulseBtn.disabled = false;
+        pulseBtn.textContent = '现在唤醒 TA 逛一圈';
+      }
+    });
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* sheets                                                              */
@@ -4590,8 +5194,10 @@ async function loadAll() {
     }
   }
   await loadSessions();
+  loadCompanion().catch(() => {});
   const deep = parseHashSession();
   if (deep) {
+    if (isCompanionSession(deep)) { await openCompanion(); return; }
     await openSession(deep);
     return;
   }
@@ -4621,6 +5227,7 @@ window.__grockOnVoiceResult = function (text) {
 window.__grockOpenSession = function (sessionId) {
   const id = String(sessionId || '').trim();
   if (!id) return;
+  if (isCompanionSession(id)) { openCompanion(); return; }
   if (state.sessions.some((s) => s.id === id)) {
     openSession(id);
     return;
@@ -4632,6 +5239,7 @@ window.__grockHandleBack = function () {
   if (dom.lightbox && !dom.lightbox.hidden) { closeLightbox(); return true; }
   if (dom.filePreviewModal && !dom.filePreviewModal.hidden) { closeFilePreview(); return true; }
   if (dom.filesSheet && !dom.filesSheet.hidden) { closeFilesSheet(); return true; }
+  if (dom.companionSheet && !dom.companionSheet.hidden) { closeCompanionSheet(); return true; }
   if (dom.sheet && !dom.sheet.hidden) { closeSheet(); return true; }
   for (const modal of [dom.confirmModal, dom.renameModal, dom.pushModal, dom.dirModal, dom.unlockModal]) {
     if (modal && !modal.hidden) {
@@ -6020,6 +6628,8 @@ function bindMediaEvents() {
 /* ------------------------------------------------------------------ */
 
 function startNewChat() {
+  state.companionMode = false;
+  applyCompanionModeUI();
   saveCurrentDraft();
   closeWS();
   state.sessionId = null;
@@ -6109,7 +6719,19 @@ function bindEvents() {
   dom.newChatBtn.addEventListener('click', startNewChat);
   dom.moreBtn.addEventListener('click', openMoreMenu);
   dom.filesBtn.addEventListener('click', () => { openFilesSheet(); });
-  dom.titleBtn.addEventListener('click', () => { if (state.sessionId) openAllConfig(); else openChipSheet('model'); });
+  dom.titleBtn.addEventListener('click', () => {
+    if (state.companionMode) { openCompanionSheet(); return; }
+    if (state.sessionId) openAllConfig(); else openChipSheet('model');
+  });
+  if (dom.drawerCompanionBtn) dom.drawerCompanionBtn.addEventListener('click', () => { openCompanion(); });
+  if (dom.companionTopBtn) dom.companionTopBtn.addEventListener('click', () => { openCompanion(); });
+  if (dom.companionProfileBtn) dom.companionProfileBtn.addEventListener('click', () => { openCompanionSheet(); });
+  if (dom.companionSheetCloseBtn) dom.companionSheetCloseBtn.addEventListener('click', closeCompanionSheet);
+  if (dom.companionSheet) dom.companionSheet.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-close-companion]')) closeCompanionSheet();
+  });
+  if (dom.companionTabProfile) dom.companionTabProfile.addEventListener('click', () => setCompanionTab('profile'));
+  if (dom.companionTabBrain) dom.companionTabBrain.addEventListener('click', () => setCompanionTab('brain'));
 
   dom.modelChip.addEventListener('click', () => openChipSheet('model'));
   dom.thoughtChip.addEventListener('click', () => openChipSheet('thought_level'));
@@ -6322,10 +6944,12 @@ function bindEvents() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') { saveCurrentDraft(); return; }
+    loadCompanion().catch(() => {});
     if (!state.sessionId) { refreshSessionsSoon(); return; }
     checkConnectionNow();
     refreshSessionsSoon();
   });
+  window.addEventListener('focus', () => { loadCompanion().catch(() => {}); });
   window.addEventListener('pagehide', saveCurrentDraft);
   window.addEventListener('beforeunload', saveCurrentDraft);
   window.addEventListener('online', () => { hideBanner(); checkConnectionNow(); refreshSessionsSoon(); });
@@ -6342,6 +6966,17 @@ function initDom() {
     sessionTitle: $('sessionTitle'), agentBadge: $('agentBadge'), modelSummary: $('modelSummary'),
     connDot: $('connDot'), titleBtn: $('titleBtn'), newChatBtn: $('newChatBtn'), moreBtn: $('moreBtn'),
     filesBtn: $('filesBtn'),
+    companionTopBtn: $('companionTopBtn'), companionProfileBtn: $('companionProfileBtn'),
+    headerCompanionAvatar: $('headerCompanionAvatar'),
+    drawerCompanionBtn: $('drawerCompanionBtn'), drawerCompanionAvatar: $('drawerCompanionAvatar'),
+    drawerCompanionName: $('drawerCompanionName'), drawerCompanionPreview: $('drawerCompanionPreview'),
+    drawerCompanionUnread: $('drawerCompanionUnread'),
+    topCompanionAvatar: $('topCompanionAvatar'), topCompanionDot: $('topCompanionDot'),
+    companionSheet: $('companionSheet'), companionSheetCloseBtn: $('companionSheetCloseBtn'),
+    companionSheetBody: $('companionSheetBody'),
+    companionTabProfile: $('companionTabProfile'), companionTabBrain: $('companionTabBrain'),
+    sheetCompanionAvatar: $('sheetCompanionAvatar'), sheetCompanionName: $('sheetCompanionName'),
+    sheetCompanionMood: $('sheetCompanionMood'),
     banner: $('banner'), messages: $('messages'), welcome: $('welcome'), welcomeDrivers: $('welcomeDrivers'),
     welcomeDirBtn: $('welcomeDirBtn'), welcomeDir: $('welcomeDir'), welcomePrompts: $('welcomePrompts'),
     promptInput: $('promptInput'), attachments: $('attachments'), composer: $('composer'), chips: $('chips'),
@@ -6406,10 +7041,14 @@ async function bootstrap() {
   if (await authGate()) {
     await loadAll();
   }
+  loadCompanion().catch(() => {});
 
   state.refreshTimer = setInterval(() => {
     if (document.visibilityState === 'visible') loadSessions().catch(() => {});
   }, 30000);
+  state.companionTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') loadCompanion().catch(() => {});
+  }, 45000);
 }
 
 if (document.readyState === 'loading') {

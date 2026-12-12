@@ -40,6 +40,17 @@
           </button>
         </div>
       </div>
+      <button class="companion-entry" id="drawerCompanionBtn" type="button">
+        <span class="companion-avatar" id="drawerCompanionAvatar" data-accent="amber">澈</span>
+        <span class="companion-entry-main">
+          <span class="companion-entry-top">
+            <strong id="drawerCompanionName">林澈</strong>
+            <span class="companion-entry-tag">伙伴</span>
+          </span>
+          <span class="companion-entry-sub" id="drawerCompanionPreview">随时聊，不打扰的时候我在自己逛世界</span>
+        </span>
+        <span class="companion-unread" id="drawerCompanionUnread" hidden>0</span>
+      </button>
       <div class="session-search">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></svg>
         <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
@@ -75,7 +86,7 @@
           <span class="badge-dot" id="menuDot" hidden></span>
         </button>
         <button class="title-block" id="titleBtn" type="button" aria-label="打开配置面板">
-          <span class="title-line"><h1 id="sessionTitle">Grock</h1></span>
+          <span class="title-line"><span class="companion-avatar sm" id="headerCompanionAvatar" data-accent="amber" hidden>澈</span><h1 id="sessionTitle">Grock</h1></span>
           <span class="sub-line">
             <span class="agent-badge" id="agentBadge" hidden>AGY</span>
             <span class="model-summary" id="modelSummary">Obsidian Studio</span>
@@ -83,6 +94,13 @@
           </span>
         </button>
         <div class="top-actions">
+          <button class="icon-btn companion-top-btn" id="companionTopBtn" type="button" aria-label="打开私人伙伴">
+            <span class="companion-avatar mini" id="topCompanionAvatar" data-accent="amber">澈</span>
+            <span class="badge-dot" id="topCompanionDot" hidden></span>
+          </button>
+          <button class="icon-btn" id="companionProfileBtn" type="button" aria-label="伙伴档案与记忆" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.5" /><path d="M5 19.5c1.5-3.3 4-4.8 7-4.8s5.5 1.5 7 4.8" /></svg>
+          </button>
           <button class="icon-btn" id="filesBtn" type="button" aria-label="浏览工作区文件">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h6L11 10h10v9.5H3z" /></svg>
           </button>
@@ -403,6 +421,31 @@
           <div class="git-summary" id="gitSummary"></div>
           <div class="git-list" id="gitList"></div>
         </div>
+      </div>
+    </div>
+
+    <!-- companion profile & brain sheet -->
+    <div class="files-sheet companion-sheet" id="companionSheet" hidden>
+      <div class="sheet-backdrop" data-close-companion></div>
+      <div class="files-card companion-card" role="dialog" aria-modal="true" aria-label="伙伴档案">
+        <div class="sheet-handle"></div>
+        <div class="files-head">
+          <div class="companion-sheet-title">
+            <span class="companion-avatar" id="sheetCompanionAvatar" data-accent="amber">澈</span>
+            <div>
+              <h2 id="sheetCompanionName">林澈</h2>
+              <div class="files-dir" id="sheetCompanionMood">正在自己琢磨点东西</div>
+            </div>
+          </div>
+          <button class="icon-btn small" id="companionSheetCloseBtn" type="button" aria-label="关闭">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <div class="files-tabs" role="tablist" aria-label="伙伴设置">
+          <button class="files-tab active" id="companionTabProfile" type="button" data-companion-tab="profile" role="tab" aria-selected="true">资料与自主性</button>
+          <button class="files-tab" id="companionTabBrain" type="button" data-companion-tab="brain" role="tab" aria-selected="false">大脑与记忆</button>
+        </div>
+        <div class="companion-sheet-body" id="companionSheetBody"></div>
       </div>
     </div>
 

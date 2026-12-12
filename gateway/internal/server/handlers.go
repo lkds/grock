@@ -182,6 +182,11 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]sessionResponse, 0, len(sessions))
 	for _, sess := range sessions {
+		// The Companion lives in the same tables but must stay invisible to the
+		// developer workbench, whose session list stays 100% untouched.
+		if sess.ID == CompanionSessionID {
+			continue
+		}
 		out = append(out, s.toSessionResponse(r.Context(), sess))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
@@ -378,6 +383,14 @@ type promptResponse struct {
 
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if id == CompanionSessionID {
+		// The companion is created lazily so a direct prompt (deep link or
+		// first-run client) works even before GET /api/companion.
+		if _, _, err := s.ensureCompanionSession(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if _, err := s.store.GetSession(r.Context(), id); err != nil {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
@@ -440,6 +453,12 @@ func (s *Server) startPrompt(ctx context.Context, sessionID string, input driver
 	s.promptWG.Add(1)
 	s.promptMu.Unlock()
 
+	if sessionID == CompanionSessionID {
+		// A real message always wins: cancel any in-flight silent pulse and
+		// stamp user activity/counters before the turn starts.
+		s.companionUserPromptStarted()
+	}
+
 	sess, err := s.store.UpdateSession(ctx, sessionID, func(ss *store.Session) error {
 		if ss.Status == store.StatusRunning || ss.Status == store.StatusWaitingPermission {
 			return errSessionBusy
@@ -465,9 +484,15 @@ func (s *Server) startPrompt(ctx context.Context, sessionID string, input driver
 	}
 	s.appendEvent(sessionID, kindSessionStatus, mustJSON(map[string]string{"status": store.StatusRunning}))
 
+	driverInput := input
+	if sessionID == CompanionSessionID {
+		// The user_msg event above keeps the RAW text; only the driver sees
+		// the crafted companion envelope (time, brain snapshot, output rules).
+		driverInput = s.wrapCompanionUserInput(sess, input)
+	}
 	go func() {
 		defer s.promptWG.Done()
-		s.runPrompt(context.Background(), sess, input)
+		s.runPrompt(context.Background(), sess, driverInput)
 	}()
 	return nil
 }
@@ -479,11 +504,25 @@ func (s *Server) runPrompt(ctx context.Context, sess store.Session, input driver
 // runSteer executes a native mid-turn steering prompt (AGY). The turn that was
 // handed off returns driver.ErrTurnSteered and must not emit turn_done.
 func (s *Server) runSteer(ctx context.Context, sess store.Session, input driver.PromptInput) {
+	if sess.ID == CompanionSessionID {
+		s.companionUserPromptStarted()
+		input = s.wrapCompanionUserInput(sess, input)
+	}
 	s.runDriverTurn(ctx, sess, input, true)
 }
 
 // runDriverTurn owns one driver turn plus the auto-drain completion hook.
 func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input driver.PromptInput, nativeSteer bool) {
+	isCompanion := sess.ID == CompanionSessionID
+	if isCompanion {
+		updated, err := s.ensureCompanionDriverSession(ctx, sess)
+		if err != nil {
+			s.emitUnified(sess.ID, driver.Event(driver.KindError, map[string]string{"message": "companion session: " + err.Error()}))
+			s.emitUnified(sess.ID, driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "error", "error": err.Error()}))
+			return
+		}
+		sess = updated
+	}
 	drv, ok := s.registry.Get(sess.DriverID)
 	if !ok {
 		s.emitUnified(sess.ID, driver.Event(driver.KindError, map[string]string{"message": "driver no longer registered: " + sess.DriverID}))
@@ -501,7 +540,7 @@ func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input dr
 	}
 
 	var done, emitted, errorSent atomic.Bool
-	emit := func(ev driver.UnifiedEvent) {
+	innerEmit := func(ev driver.UnifiedEvent) {
 		emitted.Store(true)
 		if ev.Kind == driver.KindTurnDone {
 			done.Store(true)
@@ -510,6 +549,48 @@ func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input dr
 			errorSent.Store(true)
 		}
 		s.emitUnified(sess.ID, ev)
+	}
+
+	// Interactive companion turns strip the hidden control tag from streamed
+	// deltas, and keep tool/thought chatter out of the UI unless the user
+	// explicitly enabled showInternals.
+	var filter *companionStreamFilter
+	hideInternals := false
+	if isCompanion {
+		filter = newCompanionStreamFilter()
+		if profile, err := s.loadCompanionProfile(); err == nil {
+			hideInternals = !profile.ShowInternals
+		}
+	}
+	emit := func(ev driver.UnifiedEvent) {
+		if isCompanion {
+			if hideInternals {
+				switch ev.Kind {
+				case driver.KindThoughtDelta, driver.KindToolCall, driver.KindToolUpdate, driver.KindPlan:
+					return
+				}
+			}
+			switch ev.Kind {
+			case driver.KindTextDelta:
+				var payload struct {
+					Text string `json:"text"`
+				}
+				if json.Unmarshal(ev.Payload, &payload) != nil || payload.Text == "" {
+					return
+				}
+				safe := filter.Feed(payload.Text)
+				if safe == "" {
+					return
+				}
+				ev = driver.Event(driver.KindTextDelta, map[string]string{"text": safe})
+			case driver.KindTurnDone:
+				if tail := filter.Flush(); tail != "" {
+					innerEmit(driver.Event(driver.KindTextDelta, map[string]string{"text": tail}))
+				}
+				s.applyCompanionTurnResult(filter.Raw())
+			}
+		}
+		innerEmit(ev)
 	}
 
 	var err error
