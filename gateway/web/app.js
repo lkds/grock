@@ -2926,9 +2926,9 @@ function renderUserMessage(payload) {
 
 const COMPANION_ACCENTS = ['amber', 'emerald', 'violet', 'sky', 'rose'];
 const COMPANION_PRESETS = [
-  { id: 'friend', title: '松弛毒舌老友', desc: '不端着、会接梗，关键时刻特别靠谱' },
-  { id: 'butler', title: '靠谱私人幕僚', desc: '冷静敏锐，提前半步替你想好' },
-  { id: 'curious', title: '温暖好奇搭子', desc: '好奇心旺盛，喜欢一起拆开新东西' }
+  { id: 'friend', title: '很熟的朋友', desc: '话不多、不端着，正事靠谱，闲聊随意' },
+  { id: 'butler', title: '私人幕僚', desc: '话简短，直接给结论和一步建议' },
+  { id: 'curious', title: '一起折腾的搭子', desc: '碰到有意思的东西随口甩你一句' }
 ];
 const COMPANION_MIND_LABELS = {
   soul: '性格 (SOUL)',
@@ -3354,6 +3354,7 @@ function renderCompanionProfileTab() {
         <span class="companion-pulse-count">未回应的主动消息 ${Number(p.unansweredProactiveCount) || 0}</span>
       </div>
       <button class="btn ghost wide" id="companionPulseBtn" type="button">现在唤醒 TA 逛一圈</button>
+      <button class="btn ghost wide" id="companionResetContextBtn" type="button">刷新对话上下文（保留记忆）</button>
       <details class="companion-pulse-details">
         <summary>最近的自主轨迹</summary>
         <div class="companion-pulse-log">${entries || '<div class="companion-pulse-empty">还没有自主轨迹，TA 可能正在安静地发呆。</div>'}</div>
@@ -3438,6 +3439,20 @@ function renderCompanionProfileTab() {
         toast('唤醒失败：' + e.message, 'error');
         pulseBtn.disabled = false;
         pulseBtn.textContent = '现在唤醒 TA 逛一圈';
+      }
+    });
+  }
+  const resetContextBtn = body.querySelector('#companionResetContextBtn');
+  if (resetContextBtn) {
+    resetContextBtn.addEventListener('click', async () => {
+      resetContextBtn.disabled = true;
+      try {
+        await api('/api/companion/reset-context', { method: 'POST', body: {} });
+        toast('已刷新上下文，下次聊天按最新性格开聊');
+      } catch (e) {
+        toast('刷新失败：' + e.message, 'error');
+      } finally {
+        resetContextBtn.disabled = false;
       }
     });
   }

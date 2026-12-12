@@ -114,6 +114,9 @@ func (s *Server) handlePutCompanionProfile(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// Any profile/preset change must be re-injected into the next native turn.
+	s.invalidateCompanionContext()
+
 	// Keep the companion session title and driver in sync with the profile.
 	if _, gerr := s.store.GetSession(r.Context(), CompanionSessionID); gerr == nil {
 		if _, uerr := s.store.UpdateSession(r.Context(), CompanionSessionID, func(ss *store.Session) error {
@@ -176,7 +179,28 @@ func (s *Server) handlePutCompanionMemory(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "unknown memory key")
 		return
 	}
+	// The edited mind file must reach the model on the next turn.
+	s.invalidateCompanionContext()
 	writeJSON(w, http.StatusOK, map[string]any{"file": file})
+}
+
+// handleCompanionResetContext starts a fresh native conversation while keeping
+// every chat event and mind file intact. This is the escape hatch when old
+// in-context replies make the model imitate its own previous tone.
+func (s *Server) handleCompanionResetContext(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := s.ensureCompanionSession(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := s.store.UpdateSession(r.Context(), CompanionSessionID, func(ss *store.Session) error {
+		ss.NativeSessionID = ""
+		return nil
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.invalidateCompanionContext()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reset": true})
 }
 
 // handleCompanionRead clears the unread badge.

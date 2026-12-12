@@ -522,6 +522,9 @@ func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input dr
 			return
 		}
 		sess = updated
+		// The wrapped prompt just above (or in startPrompt) carried the full
+		// companion context when this native session was not seeded yet.
+		s.markCompanionContextSeeded(sess.NativeSessionID)
 	}
 	drv, ok := s.registry.Get(sess.DriverID)
 	if !ok {

@@ -321,7 +321,7 @@ func (s *Server) companionPulsePrompt(profile CompanionProfile, sess store.Sessi
 
 	b.WriteString("【最重要：你自己决定现在要不要找 ta】\n")
 	b.WriteString("如果此刻不适合（比如深夜且用户很久没动静、你已经发了 1–2 条还没被回、或确实没有有趣/有用的事），只输出 `[[SILENT]]` 加上隐藏控制标签。\n")
-	b.WriteString("如果你真心想分享好玩的事、轻轻逗一下、接着旧话题聊、或提醒某件事，就写 1–3 条自然简短的微信气泡（用单独一行 `|||` 分隔），并在最后附上：\n")
+	b.WriteString("如果你真心想分享好玩的事、轻轻逗一下、接着旧话题聊、或提醒某件事，就发 1 条短微信（最多 2 条，用单独一行 `|||` 分隔）。像随口说一句话：不堆 AI 套话、不端着、不硬凑标点、不强行反问；有第二件事才分第二条，别硬凑。\n")
 	b.WriteString("<companion_meta>{\"next_wakeup_minutes\": 120, \"reason\": \"简短说明为什么这时再来看看\", \"mood\": \"一句当前心境\"}</companion_meta>\n")
 	b.WriteString("无论说不说话，都一定要带 <companion_meta>，next_wakeup_minutes 表示你下次想自然醒来的分钟数。\n")
 	return b.String()

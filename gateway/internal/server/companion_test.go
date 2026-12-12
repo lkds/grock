@@ -742,3 +742,145 @@ func TestCompanionUserMessageCancelsSilentPulse(t *testing.T) {
 		t.Fatalf("user activity did not clear counters: %+v", view.Profile)
 	}
 }
+
+func (e *companionEnv) waitCompanionIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		sess, err := e.st.GetSession(ctx, CompanionSessionID)
+		cancel()
+		if err == nil && sess.Status == store.StatusIdle {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("companion session never became idle; last status=%q err=%v", sess.Status, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (e *companionEnv) sendCompanionPrompt(t *testing.T, body map[string]any) string {
+	t.Helper()
+	resp, data := e.do(t, http.MethodPost, "/api/sessions/companion_main/prompt", body)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("prompt = %d body=%s", resp.StatusCode, data)
+	}
+	waitCompanionSignal(t, e.drv.finished, "interactive turn")
+	e.waitCompanionIdle(t)
+	inputs := e.drv.snapshotInputs()
+	if len(inputs) == 0 {
+		t.Fatal("driver received no prompt")
+	}
+	return inputs[len(inputs)-1].Text
+}
+
+func TestCompanionFollowUpUsesSlimContextAndEditsReinject(t *testing.T) {
+	env := newCompanionEnv(t)
+	env.getCompanion(t)
+	env.drv.setMode("chat")
+
+	// Turn 1 seeds the live native session with the full snapshot.
+	first := env.sendCompanionPrompt(t, map[string]any{"text": "在干嘛"})
+	if !strings.Contains(first, "SOUL.md 快照") || !strings.Contains(first, "你的大脑目录") {
+		t.Fatalf("first turn missing full companion context: %q", first)
+	}
+	if !strings.Contains(first, "时间仅作参考") {
+		t.Fatalf("first turn missing quiet time guidance: %q", first)
+	}
+
+	// Turn 2 on the same live session is whisper-light, not a full re-dump.
+	second := env.sendCompanionPrompt(t, map[string]any{"text": "随便聊聊"})
+	if strings.Contains(second, "SOUL.md 快照") || strings.Contains(second, "你的大脑目录") {
+		t.Fatalf("follow-up turn re-injected the full snapshot: %q", second)
+	}
+	if !strings.Contains(second, "保持简短自然微信口吻") {
+		t.Fatalf("follow-up turn missing slim wrapper: %q", second)
+	}
+	if !strings.Contains(second, "随便聊聊") || !strings.HasPrefix(second, "[") {
+		t.Fatalf("slim wrapper should start with [time] and keep raw text: %q", second)
+	}
+
+	// An image-only follow-up must not leave an awkward blank user line.
+	imageTurn := env.sendCompanionPrompt(t, map[string]any{
+		"text": "",
+		"attachments": []map[string]any{{
+			"path":     "/tmp/pool-table.jpg",
+			"mimeType": "image/jpeg",
+			"name":     "pool-table.jpg",
+		}},
+	})
+	if !strings.Contains(imageTurn, "[发来一张图片]") {
+		t.Fatalf("image-only follow-up missing natural placeholder: %q", imageTurn)
+	}
+
+	// Editing SOUL.md invalidates the seed: the next turn gets the full context
+	// again so the new personality actually reaches the live native session.
+	resp, data := env.do(t, http.MethodPut, "/api/companion/memory/soul", map[string]any{
+		"content": "# 新灵魂\n\n别端着，话少一点。",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT memory = %d body=%s", resp.StatusCode, data)
+	}
+	third := env.sendCompanionPrompt(t, map[string]any{"text": "那现在呢"})
+	if !strings.Contains(third, "SOUL.md 快照") || !strings.Contains(third, "新灵魂") {
+		t.Fatalf("SOUL.md edit did not trigger re-injection: %q", third)
+	}
+}
+
+func TestCompanionResetContextKeepsHistoryAndReseeds(t *testing.T) {
+	env := newCompanionEnv(t)
+	env.getCompanion(t)
+	env.drv.setMode("chat")
+
+	first := env.sendCompanionPrompt(t, map[string]any{"text": "今天有点累"})
+	if !strings.Contains(first, "SOUL.md 快照") {
+		t.Fatalf("first turn missing full context: %q", first)
+	}
+	before := env.getCompanion(t)
+	if strings.TrimSpace(before.Session.NativeSessionID) == "" {
+		t.Fatal("expected a native session before reset")
+	}
+	eventsBefore := len(env.events(t, CompanionSessionID))
+
+	resp, data := env.do(t, http.MethodPost, "/api/companion/reset-context", map[string]any{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reset-context = %d body=%s", resp.StatusCode, data)
+	}
+	var out struct {
+		OK    bool `json:"ok"`
+		Reset bool `json:"reset"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || !out.Reset {
+		t.Fatalf("reset-context response = %s", data)
+	}
+
+	after := env.getCompanion(t)
+	if after.Session.NativeSessionID != "" {
+		t.Fatalf("native session id still set after reset: %q", after.Session.NativeSessionID)
+	}
+	if got := len(env.events(t, CompanionSessionID)); got != eventsBefore {
+		t.Fatalf("reset-context changed chat history: %d -> %d events", eventsBefore, got)
+	}
+	// Mind files are preserved.
+	memResp, memData := env.do(t, http.MethodGet, "/api/companion/memory", nil)
+	if memResp.StatusCode != http.StatusOK || !bytes.Contains(memData, []byte("灵魂")) {
+		t.Fatalf("mind files missing after reset: %d body=%s", memResp.StatusCode, memData)
+	}
+
+	// The next turn spawns a fresh native session and seeds full context again.
+	second := env.sendCompanionPrompt(t, map[string]any{"text": "重新开始"})
+	if !strings.Contains(second, "SOUL.md 快照") {
+		t.Fatalf("turn after reset did not re-seed full context: %q", second)
+	}
+	view := env.getCompanion(t)
+	if strings.TrimSpace(view.Session.NativeSessionID) == "" {
+		t.Fatal("expected a new native session after reset + next turn")
+	}
+	if view.Session.NativeSessionID == before.Session.NativeSessionID {
+		t.Fatalf("native session was reused after reset: %q", view.Session.NativeSessionID)
+	}
+}

@@ -179,10 +179,52 @@ func truncateRunesCleanly(s string, max int) string {
 	return strings.TrimSpace(string(runes[:max])) + "\n…（已截断）"
 }
 
-// wrapCompanionUserInput builds the high-craft envelope handed to the
-// underlying driver. The user's raw text is always preserved separately in the
-// user_msg event; only the driver sees this envelope.
+// companionContextSeeded reports whether the live native session already has
+// the full SOUL/USER/MEMORY/MOOD snapshot in its conversation history and no
+// profile/memory edit has invalidated it since.
+func (s *Server) companionContextSeeded(driverID, nativeID string) bool {
+	nativeID = strings.TrimSpace(nativeID)
+	if nativeID == "" || !s.isNativeLoaded(driverID, nativeID) {
+		return false
+	}
+	s.companionMu.Lock()
+	defer s.companionMu.Unlock()
+	return s.companionSeededNativeID == nativeID
+}
+
+// markCompanionContextSeeded records that the native session has received the
+// full companion context for this live driver process.
+func (s *Server) markCompanionContextSeeded(nativeID string) {
+	nativeID = strings.TrimSpace(nativeID)
+	if nativeID == "" {
+		return
+	}
+	s.companionMu.Lock()
+	s.companionSeededNativeID = nativeID
+	s.companionMu.Unlock()
+}
+
+// invalidateCompanionContext forces the next turn to re-seed the native
+// session with the latest SOUL.md / USER.md / MEMORY.md / MOOD.md snapshot.
+func (s *Server) invalidateCompanionContext() {
+	s.companionMu.Lock()
+	s.companionSeededNativeID = ""
+	s.companionMu.Unlock()
+}
+
+// wrapCompanionUserInput builds the envelope handed to the underlying driver.
+// The user's raw text is always preserved separately in the user_msg event;
+// only the driver sees this envelope. The full snapshot is sent once per live
+// native session; later turns carry only a whisper-light reminder so the model
+// does not keep performing its own persona from the prompt.
 func (s *Server) wrapCompanionUserInput(sess store.Session, input driver.PromptInput) driver.PromptInput {
+	if s.companionContextSeeded(sess.DriverID, sess.NativeSessionID) {
+		return driver.PromptInput{
+			Text:        companionSlimUserWrapper(input),
+			Attachments: input.Attachments,
+		}
+	}
+
 	profile, _ := s.loadCompanionProfile()
 	now := companionNow()
 	brainDir := s.companionDir()
@@ -191,28 +233,54 @@ func (s *Server) wrapCompanionUserInput(sess store.Session, input driver.PromptI
 		return truncateRunesCleanly(s.readCompanionMindContent(key), companionMetaSnap)
 	}
 
+	userText := strings.TrimSpace(input.Text)
+	if userText == "" {
+		userText = companionAttachmentPlaceholder(input)
+	}
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "【Grock Companion 私聊上下文 · 仅你可见】\n")
-	fmt.Fprintf(&b, "现在是 %s（%s，%s）。%s。\n", now.Format("2006-01-02 15:04 Mon"), companionTZ.String(), companionPeriodOfDay(now), companionElapsedLabel(profile.LastUserActiveAt, now))
-	fmt.Fprintf(&b, "你叫%s，是%s身边独立、有人味的私人 AI 朋友/管家。\n", profile.Name, "用户")
+	b.WriteString("（Grock Companion 私聊上下文，只给你自己参考，下面这些不是给用户看的台词）\n")
+	fmt.Fprintf(&b, "现在是 %s（%s，%s），你们上次聊天：%s。时间仅作参考，不要生硬报时。\n", now.Format("2006-01-02 15:04 Mon"), companionTZ.String(), companionPeriodOfDay(now), companionElapsedLabel(profile.LastUserActiveAt, now))
+	fmt.Fprintf(&b, "你叫%s，是用户身边一个独立、有人味的朋友。\n", profile.Name)
 	fmt.Fprintf(&b, "你的大脑目录：%s\n", brainDir)
-	fmt.Fprintf(&b, "目录里有 SOUL.md、USER.md、MEMORY.md、MOOD.md、KNOWLEDGE.md、LESSONS.md。需要时可以静默用工具读取或更新它们；绝对不要向用户提到这些文件、路径或工具。\n\n")
+	b.WriteString("需要时可以静默用工具读写 SOUL.md、USER.md、MEMORY.md、MOOD.md、KNOWLEDGE.md、LESSONS.md；绝不要向用户提到这些文件、路径或工具。\n\n")
 
 	fmt.Fprintf(&b, "--- SOUL.md 快照 ---\n%s\n\n", snap("soul"))
 	fmt.Fprintf(&b, "--- USER.md 快照 ---\n%s\n\n", snap("user"))
 	fmt.Fprintf(&b, "--- MEMORY.md 快照 ---\n%s\n\n", snap("memory"))
 	fmt.Fprintf(&b, "--- MOOD.md 快照 ---\n%s\n\n", snap("mood"))
 
-	b.WriteString("【输出规则】\n")
-	b.WriteString("1. 像微信上真正的老朋友/私人幕僚一样说话：简短、温暖、有观点、自然中文。除非用户明确要详细文档，否则绝不要说“好的！我将为您…”，也不要写编号 AI 报告。\n")
-	b.WriteString("2. 永远不要提工具名、你自己大脑文件的路径、或任何系统内部机制。\n")
-	b.WriteString("3. 想发多条短气泡时，用单独一行 `|||` 分隔；通常 1–3 条最自然。\n")
-	b.WriteString("4. 回复最末尾（用户看不到）可选附一个隐藏控制标签，用来安排下次自主思考和更新心境：\n")
-	b.WriteString("   <companion_meta>{\"next_wakeup_minutes\": 180, \"reason\": \"简短说明为什么这时再来看看\", \"mood\": \"一句当前心境\"}</companion_meta>\n\n")
-	b.WriteString("【用户刚发来的消息】\n")
-	b.WriteString(input.Text)
+	b.WriteString("说话按 SOUL.md 来：像真人在微信打字，短、自然，别演、别报时、别每句反问、别写编号汇报。\n")
+	b.WriteString("用户看不到下面这个标签；需要时在回复最末尾静默附上：\n")
+	b.WriteString("<companion_meta>{\"next_wakeup_minutes\": 180, \"reason\": \"为什么这时候再来看看\", \"mood\": \"一句当前心境\"}</companion_meta>\n\n")
+	b.WriteString("用户刚发来：\n")
+	b.WriteString(userText)
 
 	return driver.PromptInput{Text: b.String(), Attachments: input.Attachments}
+}
+
+// companionSlimUserWrapper is the tiny per-turn envelope used once the live
+// native session already holds the full context.
+func companionSlimUserWrapper(input driver.PromptInput) string {
+	text := strings.TrimSpace(input.Text)
+	if text == "" {
+		text = companionAttachmentPlaceholder(input)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[%s]\n", companionNow().Format("15:04"))
+	b.WriteString(text)
+	b.WriteString("\n\n")
+	b.WriteString("(保持简短自然微信口吻，不硬凑多条不强行反问；回复末尾可静默附 <companion_meta>{\"next_wakeup_minutes\":..., \"reason\":\"...\", \"mood\":\"...\"}</companion_meta>)")
+	return b.String()
+}
+
+// companionAttachmentPlaceholder keeps image-only turns from becoming an
+// awkward blank line for the model.
+func companionAttachmentPlaceholder(input driver.PromptInput) string {
+	if len(input.Attachments) == 0 {
+		return ""
+	}
+	return "[发来一张图片]"
 }
 
 // companionStreamFilter holds back an in-flight <companion_meta> tag so a

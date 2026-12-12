@@ -87,6 +87,9 @@ type Server struct {
 	companionPulse        *companionPulseState
 	companionLoopOnce     sync.Once
 	companionTickInterval time.Duration
+	// companionSeededNativeID records the live native session that already
+	// received the full SOUL/USER/MEMORY/MOOD snapshot. Guarded by companionMu.
+	companionSeededNativeID string
 
 	// quotaProvidersOverride replaces external-provider auto-discovery when
 	// non-nil. Tests use an empty slice to keep quota queries hermetic.
@@ -257,6 +260,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/companion/read", s.handleCompanionRead)
 	s.mux.HandleFunc("POST /api/companion/pulse", s.handleCompanionPulse)
 	s.mux.HandleFunc("POST /api/companion/chat", s.handleCompanionChat)
+	s.mux.HandleFunc("POST /api/companion/reset-context", s.handleCompanionResetContext)
 	s.mux.HandleFunc("GET /ws", s.handleWS)
 	s.mux.HandleFunc("GET /download/grock.apk", s.handleAPK)
 	s.mux.HandleFunc("GET /api/files/raw", s.handleFileRaw)
