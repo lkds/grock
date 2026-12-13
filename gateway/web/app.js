@@ -128,6 +128,8 @@ const state = {
   companionMode: false,
   mobileView: 'list',
   mobileHistoryPushed: false,
+  ignorePopstate: 0,
+  ignorePopstateTimer: null,
   companionProfile: null,
   companionPulseLog: [],
   companionLiveActivity: '',
@@ -2258,20 +2260,84 @@ function titleFromList(id) {
 
 function updateHash(id) {
   try {
-    history.replaceState({ grockView: state.mobileView === 'detail' ? 'detail' : 'list' }, '', location.pathname + location.search + '#session=' + encodeURIComponent(id));
+    history.replaceState(Object.assign({}, history.state || {}, { grockView: state.mobileView === 'detail' ? 'detail' : 'list' }), '', location.pathname + location.search + '#session=' + encodeURIComponent(id));
   } catch (e) {
     try { location.hash = 'session=' + encodeURIComponent(id); } catch (e2) { /* ignore */ }
   }
 }
 
 function clearHash() {
-  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+  try {
+    const nextState = Object.assign({}, history.state || {}, { grockView: state.mobileView === 'detail' ? 'detail' : 'list' });
+    delete nextState.grockOverlay;
+    history.replaceState(nextState, '', location.pathname + location.search);
+  } catch (e) { /* ignore */ }
 }
 
 function parseHashSession() {
   const m = /(?:^|[#&])session=([^&]+)/.exec(location.hash || '');
   if (!m) return '';
   try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+}
+
+/* ------------------------------------------------------------------ */
+/* overlay history (Android back key / browser swipe-back)             */
+/* ------------------------------------------------------------------ */
+
+/* Walk one history entry back without letting the resulting popstate close
+ * anything else. The 400ms safety reset guarantees a swallowed/missing
+ * popstate can never eat a future user back press. */
+function popHistorySilently() {
+  state.ignorePopstate++;
+  if (state.ignorePopstateTimer) clearTimeout(state.ignorePopstateTimer);
+  state.ignorePopstateTimer = setTimeout(() => {
+    state.ignorePopstate = 0;
+    state.ignorePopstateTimer = null;
+  }, 400);
+  try { history.back(); } catch (e) { /* ignore */ }
+}
+
+/* Overlay entries remember the active mobile view so unwinding an overlay
+ * never accidentally flips the WeChat-style list <-> detail layout. */
+function pushOverlayHistory(tag) {
+  try {
+    history.pushState({ grockView: state.mobileView === 'detail' ? 'detail' : 'list', grockOverlay: tag }, '', location.href);
+  } catch (e) { /* some WebViews reject pushState */ }
+}
+
+function popOverlayHistoryIfMatching(tag, opts) {
+  if (opts && opts.fromHistory === true) return;
+  if (history.state && history.state.grockOverlay === tag) popHistorySilently();
+}
+
+function hasOpenOverlay() {
+  for (const el of [dom.lightbox, dom.filePreviewModal, dom.filesSheet, dom.companionSheet, dom.sheet, dom.confirmModal, dom.renameModal, dom.pushModal, dom.dirModal, dom.unlockModal]) {
+    if (el && !el.hidden) return true;
+  }
+  return false;
+}
+
+function closeModalOverlay(modal, opts) {
+  if (!modal || modal.hidden) return false;
+  modal.hidden = true;
+  popOverlayHistoryIfMatching(modal.id, opts);
+  return true;
+}
+
+function closeTopOverlay(opts) {
+  if (dom.lightbox && !dom.lightbox.hidden) { closeLightbox(opts); return true; }
+  if (dom.filePreviewModal && !dom.filePreviewModal.hidden) { closeFilePreview(opts); return true; }
+  if (dom.filesSheet && !dom.filesSheet.hidden) { closeFilesSheet(opts); return true; }
+  if (dom.companionSheet && !dom.companionSheet.hidden) { closeCompanionSheet(opts); return true; }
+  if (dom.sheet && !dom.sheet.hidden) { closeSheet(opts); return true; }
+  for (const modal of [dom.confirmModal, dom.renameModal, dom.pushModal, dom.dirModal, dom.unlockModal]) {
+    if (modal && !modal.hidden) {
+      if (modal === dom.confirmModal) resolveConfirm(false, opts);
+      else closeModalOverlay(modal, opts);
+      return true;
+    }
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2312,6 +2378,16 @@ function enterMobileDetail(historyHash, opts) {
 
 function showMobileList(opts) {
   const options = opts || {};
+  // Hide overlay chrome without spawning extra history.back() loops; the
+  // single detail-entry unwind below owns the back step.
+  closeTopOverlay({ fromHistory: true });
+  let poppedDetail = false;
+  if (!(options.fromHistory === true) && history.state && history.state.grockView === 'detail' && !history.state.grockOverlay) {
+    // Tapping the top-left '<' must consume the detail entry we pushed on
+    // enterMobileDetail so webView.canGoBack() is false on the home list.
+    popHistorySilently();
+    poppedDetail = true;
+  }
   saveCurrentDraft();
   closeWS();
   state.sessionId = null;
@@ -2332,7 +2408,7 @@ function showMobileList(opts) {
   renderHeader();
   renderSessions();
   setMobileView('list');
-  if (options.clearHash !== false) clearHash();
+  if (options.clearHash !== false && !poppedDetail) clearHash();
   // Quiet refreshes keep drafts, running spinners and unread counts current.
   loadSessions().catch(() => {});
   loadCompanion().catch(() => {});
@@ -3280,12 +3356,21 @@ async function openCompanionSheet() {
   }
   if (!state.companionTab) state.companionTab = 'profile';
   updateCompanionChrome();
-  if (dom.companionSheet) dom.companionSheet.hidden = false;
+  if (dom.companionSheet && !dom.companionSheet.hidden) {
+    renderCompanionSheet().catch(() => {});
+    return;
+  }
+  if (dom.companionSheet) {
+    dom.companionSheet.hidden = false;
+    pushOverlayHistory('companionSheet');
+  }
   renderCompanionSheet().catch(() => {});
 }
 
-function closeCompanionSheet() {
-  if (dom.companionSheet) dom.companionSheet.hidden = true;
+function closeCompanionSheet(opts) {
+  if (!dom.companionSheet || dom.companionSheet.hidden) return;
+  dom.companionSheet.hidden = true;
+  popOverlayHistoryIfMatching('companionSheet', opts);
 }
 
 function setCompanionTab(tab) {
@@ -3555,13 +3640,16 @@ function openSheet(title, kind) {
   state.sheetKind = kind || '';
   dom.sheetTitle.textContent = title || '';
   dom.sheetBody.innerHTML = '';
+  const wasHidden = dom.sheet.hidden;
   dom.sheet.hidden = false;
+  if (wasHidden) pushOverlayHistory('sheet');
 }
 
-function closeSheet() {
+function closeSheet(opts) {
   state.sheetKind = '';
   dom.sheet.hidden = true;
   dom.sheetBody.innerHTML = '';
+  popOverlayHistoryIfMatching('sheet', opts);
 }
 
 function sheetEmpty(text) {
@@ -4297,7 +4385,9 @@ function insertCommand(name) {
 function openRename() {
   if (!state.sessionId) { toast('请先选择会话', 'error'); return; }
   dom.renameInput.value = (state.session && state.session.title) || '';
+  const wasHidden = dom.renameModal.hidden;
   dom.renameModal.hidden = false;
+  if (wasHidden) pushOverlayHistory(dom.renameModal.id);
   setTimeout(() => { dom.renameInput.focus(); dom.renameInput.select(); }, 60);
 }
 
@@ -4316,7 +4406,7 @@ async function saveRename() {
     if (live) live.title = sess.title;
     renderHeader();
     renderSessions();
-    dom.renameModal.hidden = true;
+    closeModalOverlay(dom.renameModal);
     toast('已重命名');
   } catch (e) {
     toast('重命名失败：' + e.message, 'error');
@@ -4336,7 +4426,9 @@ async function openPushSettings() {
     dom.pushOnPermission.checked = cfg.notifyOnPermission !== false;
     dom.pushOnTurnDone.checked = cfg.notifyOnTurnDone !== false;
     dom.pushDelay.value = cfg.delaySeconds === undefined ? 15 : cfg.delaySeconds;
+    const wasHidden = dom.pushModal.hidden;
     dom.pushModal.hidden = false;
+    if (wasHidden) pushOverlayHistory(dom.pushModal.id);
   } catch (e) {
     toast('读取推送设置失败：' + e.message, 'error');
   }
@@ -4444,7 +4536,9 @@ async function submitDirCreate() {
 
 function openDirPicker() {
   closeDirCreate();
+  const wasHidden = dom.dirModal.hidden;
   dom.dirModal.hidden = false;
+  if (wasHidden) pushOverlayHistory(dom.dirModal.id);
   browseDir(state.newCwd || '');
 }
 
@@ -4472,7 +4566,7 @@ async function chooseDir() {
   }
   state.newCwd = dir;
   dom.welcomeDir.textContent = dir || '默认工作区';
-  dom.dirModal.hidden = true;
+  closeModalOverlay(dom.dirModal);
   renderHeader();
 }
 
@@ -5221,6 +5315,7 @@ function showUnlock(message) {
     return;
   }
   dom.unlockModal.hidden = false;
+  pushOverlayHistory(dom.unlockModal.id);
   dom.unlockInput.value = '';
   dom.unlockError.hidden = !message;
   dom.unlockError.textContent = message || '';
@@ -5254,7 +5349,7 @@ async function submitUnlock() {
       return;
     }
     setToken(value);
-    dom.unlockModal.hidden = true;
+    closeModalOverlay(dom.unlockModal);
     closeWS();
     state.sessionId = null;
     state.session = null;
@@ -5302,7 +5397,7 @@ async function loadAll() {
   const deep = parseHashSession();
   if (isMobileNav()) {
     // Seed a base list entry so the browser back gesture has a home to return to.
-    try { history.replaceState({ grockView: 'list' }, '', location.href); } catch (e) { /* ignore */ }
+    try { history.replaceState({ grockView: 'list' }, '', location.pathname + location.search); } catch (e) { /* ignore */ }
   }
   if (deep) {
     if (isCompanionSession(deep)) { await openCompanion(); return; }
@@ -5352,20 +5447,9 @@ window.__grockOpenSession = function (sessionId) {
 };
 
 window.__grockHandleBack = function () {
-  if (dom.lightbox && !dom.lightbox.hidden) { closeLightbox(); return true; }
-  if (dom.filePreviewModal && !dom.filePreviewModal.hidden) { closeFilePreview(); return true; }
-  if (dom.filesSheet && !dom.filesSheet.hidden) { closeFilesSheet(); return true; }
-  if (dom.companionSheet && !dom.companionSheet.hidden) { closeCompanionSheet(); return true; }
-  if (dom.sheet && !dom.sheet.hidden) { closeSheet(); return true; }
-  for (const modal of [dom.confirmModal, dom.renameModal, dom.pushModal, dom.dirModal, dom.unlockModal]) {
-    if (modal && !modal.hidden) {
-      if (modal === dom.confirmModal) resolveConfirm(false);
-      else modal.hidden = true;
-      return true;
-    }
-  }
+  if (closeTopOverlay()) return true;
   if (isMobileNav()) {
-    if (state.mobileView === 'detail') { showMobileList({ fromHistory: true }); return true; }
+    if (state.mobileView === 'detail') { showMobileList(); return true; }
     // Already on the WeChat-style home list: let Android show its
     // double-back-to-exit toast instead of swallowing the gesture.
     return false;
@@ -5448,7 +5532,9 @@ function openMediaViewer(items, startIndex) {
   lbPointers = new Map();
   lbGesture = null;
   resetLightboxSurface();
+  const wasHidden = dom.lightbox.hidden;
   dom.lightbox.hidden = false;
+  if (wasHidden) pushOverlayHistory('lightbox');
   dom.lightbox.classList.remove('chrome-hidden');
   setLightboxBackdropAlpha(1);
   renderMediaViewerItem();
@@ -5459,7 +5545,7 @@ function openLightbox(path, name) {
   openMediaViewer([{ path: path, name: name }], 0);
 }
 
-function closeLightbox() {
+function closeLightbox(opts) {
   if (!dom.lightbox || dom.lightbox.hidden) return;
   clearTimeout(lbTapTimer);
   lbTapTimer = null;
@@ -5474,6 +5560,7 @@ function closeLightbox() {
   dom.lightbox.classList.remove('chrome-hidden', 'is-zoomed', 'is-image');
   dom.lightbox.style.removeProperty('--lb-alpha');
   dom.lightbox.hidden = true;
+  popOverlayHistoryIfMatching('lightbox', opts);
 }
 
 function resetLightboxSurface() {
@@ -6117,7 +6204,9 @@ async function openFilePreview(path, opts) {
   const start = Number(o.lineStart || 0) || 0;
   const end = Number(o.lineEnd || start) || start;
   state.filePreview = { kind: 'file', path: p, start: start, end: end, mode: 'preview', data: null };
+  const wasHidden = dom.filePreviewModal.hidden;
   dom.filePreviewModal.hidden = false;
+  if (wasHidden) pushOverlayHistory('filePreview');
   dom.filePreviewName.textContent = o.name || baseName(p);
   dom.filePreviewPath.textContent = p;
   dom.filePreviewModeBtn.hidden = true;
@@ -6143,7 +6232,7 @@ async function openFilePreview(path, opts) {
   renderFilePreview();
 }
 
-function closeFilePreview() {
+function closeFilePreview(opts) {
   if (!dom.filePreviewModal || dom.filePreviewModal.hidden) return;
   if (dom.filePreviewBody) {
     dom.filePreviewBody.querySelectorAll('video,audio').forEach((media) => {
@@ -6155,6 +6244,7 @@ function closeFilePreview() {
   dom.filePreviewModal.hidden = true;
   dom.filePreviewBody.innerHTML = '';
   state.filePreview = null;
+  popOverlayHistoryIfMatching('filePreview', opts);
 }
 
 function toggleFilePreviewMode() {
@@ -6212,7 +6302,9 @@ async function openFilesSheet(dir, tab) {
   if (!dom.filesSheet) return;
   const wanted = tab === 'git' ? 'git' : 'files';
   state.filesTab = wanted;
+  const wasHidden = dom.filesSheet.hidden;
   dom.filesSheet.hidden = false;
+  if (wasHidden) pushOverlayHistory('filesSheet');
   applyFilesTabUi(wanted);
   if (wanted === 'git') {
     dom.gitSummary.innerHTML = '';
@@ -6242,13 +6334,14 @@ async function openFilesSheet(dir, tab) {
   }
 }
 
-function closeFilesSheet() {
+function closeFilesSheet(opts) {
   if (!dom.filesSheet || dom.filesSheet.hidden) return;
   dom.filesSheet.hidden = true;
   state.filesEntries = [];
   dom.filesList.innerHTML = '';
   dom.gitSummary.innerHTML = '';
   dom.gitList.innerHTML = '';
+  popOverlayHistoryIfMatching('filesSheet', opts);
 }
 
 function gitStatusClass(status, untracked) {
@@ -6323,7 +6416,9 @@ async function openGitDiff(file, dir) {
   const targetDir = dir || state.gitDir || state.filesDir || filesStartDir() || '';
   const full = String((file && file.fullPath) || '');
   state.filePreview = { kind: 'diff', path: full || rel, rel: rel, dir: targetDir, data: null };
+  const wasHidden = dom.filePreviewModal.hidden;
   dom.filePreviewModal.hidden = false;
+  if (wasHidden) pushOverlayHistory('filePreview');
   dom.filePreviewName.textContent = baseName(rel);
   dom.filePreviewPath.textContent = rel + ' · Diff';
   dom.filePreviewModeBtn.hidden = true;
@@ -6813,18 +6908,22 @@ function confirmAction(title, text, okText) {
     dom.confirmTitle.textContent = title || '确认';
     dom.confirmText.textContent = text || '';
     dom.confirmOk.textContent = okText || '确认';
+    const wasHidden = dom.confirmModal.hidden;
     dom.confirmModal.hidden = false;
+    if (wasHidden) pushOverlayHistory(dom.confirmModal.id);
     state.confirmResolve = resolve;
   });
 }
 
-function resolveConfirm(value) {
+function resolveConfirm(value, opts) {
   if (typeof state.confirmResolve === 'function') {
     const resolve = state.confirmResolve;
     state.confirmResolve = null;
     resolve(value);
   }
+  const wasVisible = dom.confirmModal && !dom.confirmModal.hidden;
   dom.confirmModal.hidden = true;
+  if (wasVisible) popOverlayHistoryIfMatching(dom.confirmModal.id, opts);
 }
 
 function updateApkLink() {
@@ -6840,7 +6939,7 @@ function bindEvents() {
   dom.menuBtn.addEventListener('click', () => {
     if (isMobileNav()) {
       // On mobile the same button is a WeChat-style back chevron in detail view.
-      if (state.mobileView === 'detail') showMobileList({ fromHistory: true });
+      if (state.mobileView === 'detail') showMobileList();
       else setMobileView('detail');
       return;
     }
@@ -6927,14 +7026,14 @@ function bindEvents() {
     const modal = closer.closest('.modal');
     if (modal) {
       if (modal === dom.confirmModal) resolveConfirm(false);
-      else modal.hidden = true;
+      else closeModalOverlay(modal);
     }
   });
   for (const modal of [dom.renameModal, dom.pushModal, dom.dirModal, dom.confirmModal]) {
     modal.addEventListener('click', (ev) => {
       if (ev.target !== modal) return;
       if (modal === dom.confirmModal) resolveConfirm(false);
-      else modal.hidden = true;
+      else closeModalOverlay(modal);
     });
   }
 
@@ -7083,6 +7182,26 @@ function bindEvents() {
     if (id && id !== state.sessionId) window.__grockOpenSession(id);
   });
   window.addEventListener('popstate', (ev) => {
+    // Our own history.back() from popHistorySilently: consume one event and
+    // never let it close anything the user did not ask to close.
+    if (state.ignorePopstate > 0) {
+      state.ignorePopstate--;
+      if (state.ignorePopstate <= 0 && state.ignorePopstateTimer) {
+        clearTimeout(state.ignorePopstateTimer);
+        state.ignorePopstateTimer = null;
+      }
+      return;
+    }
+    // Hardware back / swipe-back with any overlay open closes the top overlay
+    // first — on mobile and on desktop.
+    if (hasOpenOverlay()) {
+      closeTopOverlay({ fromHistory: true });
+      const st = ev.state;
+      if (isMobileNav() && state.mobileView === 'detail' && (!st || st.grockView !== 'detail')) {
+        try { history.pushState({ grockView: 'detail' }, '', location.href); } catch (e) { /* ignore */ }
+      }
+      return;
+    }
     if (!isMobileNav()) return;
     const st = ev.state;
     if (!st || st.grockView !== 'detail') {

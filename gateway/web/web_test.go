@@ -1092,4 +1092,21 @@ func TestMobileWeChatNavigationContract(t *testing.T) {
 			t.Fatalf("%s z-index = %d (err=%v), want %d; block:\n%s", tc.sel, got, err, tc.z, block)
 		}
 	}
+
+	// Overlay history & popstate back-key interception (lightbox, sheets, modals).
+	for _, want := range []string{
+		`function popHistorySilently()`,
+		`function pushOverlayHistory(tag)`,
+		`function popOverlayHistoryIfMatching(tag, opts)`,
+		`function hasOpenOverlay()`,
+		`function closeTopOverlay(opts)`,
+		`pushOverlayHistory('lightbox')`,
+		`popOverlayHistoryIfMatching('lightbox', opts)`,
+		`if (hasOpenOverlay())`,
+		`closeTopOverlay({ fromHistory: true })`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing overlay back-key contract token %q", want)
+		}
+	}
 }
