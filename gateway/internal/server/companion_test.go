@@ -37,6 +37,10 @@ type companionScriptDriver struct {
 	cancelOn sync.Once
 
 	nextNative int
+
+	promptNotFound int
+	loadErrs       int
+	loadCalls      int
 }
 
 func newCompanionScriptDriver(root string) *companionScriptDriver {
@@ -53,6 +57,28 @@ func (d *companionScriptDriver) setMode(mode string) {
 	d.mu.Lock()
 	d.mode = mode
 	d.mu.Unlock()
+}
+
+// failNextPrompts makes the next n Prompt calls return ErrSessionNotFound
+// without emitting any events, simulating an ACP idle/stale-binary recycle.
+func (d *companionScriptDriver) failNextPrompts(n int) {
+	d.mu.Lock()
+	d.promptNotFound = n
+	d.mu.Unlock()
+}
+
+// failNextLoads makes the next n LoadSession calls return ErrSessionNotFound,
+// simulating a native session that is gone from disk.
+func (d *companionScriptDriver) failNextLoads(n int) {
+	d.mu.Lock()
+	d.loadErrs = n
+	d.mu.Unlock()
+}
+
+func (d *companionScriptDriver) loadSessionCalls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.loadCalls
 }
 
 func (d *companionScriptDriver) Info() driver.DriverInfo {
@@ -90,6 +116,16 @@ func (d *companionScriptDriver) NewSession(context.Context, string, map[string]a
 }
 
 func (d *companionScriptDriver) LoadSession(_ context.Context, nativeSessionID, _ string) (*driver.SessionInitResult, error) {
+	d.mu.Lock()
+	d.loadCalls++
+	fail := d.loadErrs > 0
+	if fail {
+		d.loadErrs--
+	}
+	d.mu.Unlock()
+	if fail {
+		return nil, driver.ErrSessionNotFound
+	}
 	return &driver.SessionInitResult{NativeSessionID: nativeSessionID}, nil
 }
 
@@ -97,6 +133,10 @@ func (d *companionScriptDriver) Prompt(ctx context.Context, _, _ string, input d
 	d.mu.Lock()
 	mode := d.mode
 	d.inputs = append(d.inputs, input)
+	failNotFound := d.promptNotFound > 0
+	if failNotFound {
+		d.promptNotFound--
+	}
 	d.mu.Unlock()
 	select {
 	case d.started <- struct{}{}:
@@ -108,6 +148,10 @@ func (d *companionScriptDriver) Prompt(ctx context.Context, _, _ string, input d
 		default:
 		}
 	}()
+
+	if failNotFound {
+		return driver.ErrSessionNotFound
+	}
 
 	switch mode {
 	case "silent":
@@ -607,6 +651,30 @@ func TestCompanionSilentPulse(t *testing.T) {
 	}
 }
 
+func TestCompanionPulsePromptLateNightDoesNotClaimDaytime(t *testing.T) {
+	env := newCompanionEnv(t)
+	env.getCompanion(t)
+	profile, err := env.srv.loadCompanionProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.UnansweredProactiveCount = 0
+	sess := store.Session{ID: CompanionSessionID}
+
+	late := env.srv.companionPulsePrompt(profile, sess, time.Date(2026, 12, 13, 2, 30, 0, 0, companionTZ))
+	if strings.Contains(late, "正常清醒时段") {
+		t.Fatalf("02:30 pulse prompt still claims normal waking hours:\n%s", late)
+	}
+	if !strings.Contains(late, "优先用 `[[SILENT]]`") {
+		t.Fatalf("02:30 pulse prompt missing late-night quiet guidance:\n%s", late)
+	}
+
+	day := env.srv.companionPulsePrompt(profile, sess, time.Date(2026, 12, 13, 14, 30, 0, 0, companionTZ))
+	if !strings.Contains(day, "正常清醒时段") {
+		t.Fatalf("14:30 pulse prompt missing daytime wording:\n%s", day)
+	}
+}
+
 func TestCompanionSpeakingPulseAndRead(t *testing.T) {
 	env := newCompanionEnv(t)
 	env.getCompanion(t)
@@ -672,6 +740,104 @@ func TestCompanionSpeakingPulseAndRead(t *testing.T) {
 	}
 	if view := env.getCompanion(t); view.Profile.UnreadCount != 0 {
 		t.Fatalf("unread after read = %d", view.Profile.UnreadCount)
+	}
+}
+
+func TestCompanionPulseRecoversAfterACPRecycle(t *testing.T) {
+	env := newCompanionEnv(t)
+	env.getCompanion(t)
+	before, err := env.st.GetSession(context.Background(), CompanionSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The native session is still marked loaded, but the recycled ACP process
+	// no longer knows it: the first Prompt reports session-not-found.
+	env.drv.setMode("speak")
+	env.drv.failNextPrompts(1)
+
+	resp, data := env.do(t, http.MethodPost, "/api/companion/pulse?sync=1", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pulse = %d body=%s", resp.StatusCode, data)
+	}
+	var out struct {
+		Outcome string `json:"outcome"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Outcome != "sent" || !strings.Contains(out.Message, "嘿，在忙吗") {
+		t.Fatalf("pulse outcome=%q message=%q", out.Outcome, out.Message)
+	}
+	if got := env.drv.loadSessionCalls(); got != 1 {
+		t.Fatalf("LoadSession calls = %d, want 1", got)
+	}
+	if inputs := env.drv.snapshotInputs(); len(inputs) != 2 {
+		t.Fatalf("Prompt inputs = %d, want failed attempt + clean retry", len(inputs))
+	}
+	after, err := env.st.GetSession(context.Background(), CompanionSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.NativeSessionID != before.NativeSessionID {
+		t.Fatalf("native session changed on reload: %q -> %q", before.NativeSessionID, after.NativeSessionID)
+	}
+	view := env.getCompanion(t)
+	if len(view.PulseLog) == 0 || view.PulseLog[len(view.PulseLog)-1].Outcome != "sent" {
+		t.Fatalf("pulse log = %+v", view.PulseLog)
+	}
+}
+
+func TestCompanionPulseRebuildsSessionWhenLoadFails(t *testing.T) {
+	env := newCompanionEnv(t)
+	env.getCompanion(t)
+	before, err := env.st.GetSession(context.Background(), CompanionSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both the in-memory session and its on-disk copy are gone: Prompt and
+	// LoadSession both report ErrSessionNotFound.
+	env.drv.setMode("speak")
+	env.drv.failNextPrompts(1)
+	env.drv.failNextLoads(1)
+
+	resp, data := env.do(t, http.MethodPost, "/api/companion/pulse?sync=1", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pulse = %d body=%s", resp.StatusCode, data)
+	}
+	var out struct {
+		Outcome string `json:"outcome"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Outcome != "sent" || !strings.Contains(out.Message, "嘿，在忙吗") {
+		t.Fatalf("pulse outcome=%q message=%q", out.Outcome, out.Message)
+	}
+	if got := env.drv.loadSessionCalls(); got != 1 {
+		t.Fatalf("LoadSession calls = %d, want 1", got)
+	}
+	after, err := env.st.GetSession(context.Background(), CompanionSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.NativeSessionID == "" || after.NativeSessionID == before.NativeSessionID {
+		t.Fatalf("native session not rebuilt: %q -> %q", before.NativeSessionID, after.NativeSessionID)
+	}
+	if inputs := env.drv.snapshotInputs(); len(inputs) != 2 {
+		t.Fatalf("Prompt inputs = %d, want failed attempt + clean retry", len(inputs))
+	}
+	view := env.getCompanion(t)
+	if len(view.PulseLog) == 0 || view.PulseLog[len(view.PulseLog)-1].Outcome != "sent" {
+		t.Fatalf("pulse log = %+v", view.PulseLog)
+	}
+	for _, entry := range view.PulseLog {
+		if entry.Outcome == "error" {
+			t.Fatalf("pulse unexpectedly logged an infrastructure error: %+v", entry)
+		}
 	}
 }
 

@@ -15,7 +15,7 @@ import (
 var _ driver.QuotaProvider = (*Driver)(nil)
 
 // quotaTimeout bounds the two concurrent AGY quota probes.
-const quotaTimeout = 15 * time.Second
+const quotaTimeout = 35 * time.Second
 
 // QuotaBinary returns the executable used for CLI quota probes. When the
 // driver was configured with an explicit Command (the Qoder wrapper does

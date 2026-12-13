@@ -520,6 +520,19 @@ func (s *Server) ensureCompanionDriverSession(ctx context.Context, sess store.Se
 	return updated, nil
 }
 
+// resetCompanionNativeSession throws away a dead native session id and asks
+// the driver for a brand-new one. It is the last-resort self-heal path when a
+// driver reports session-not-found and even LoadSession cannot restore it
+// (e.g. the agent process lost the session on disk).
+func (s *Server) resetCompanionNativeSession(ctx context.Context, sess store.Session) (store.Session, error) {
+	if _, err := s.store.UpdateNativeSessionID(ctx, CompanionSessionID, ""); err != nil {
+		return sess, err
+	}
+	sess.NativeSessionID = ""
+	s.invalidateCompanionContext()
+	return s.ensureCompanionDriverSession(ctx, sess)
+}
+
 // noteCompanionUserActivity is called the moment a real user message arrives:
 // it stamps activity and clears the friendly unread/unanswered counters.
 func (s *Server) noteCompanionUserActivity() {

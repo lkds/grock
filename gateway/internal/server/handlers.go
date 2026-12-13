@@ -484,15 +484,13 @@ func (s *Server) startPrompt(ctx context.Context, sessionID string, input driver
 	}
 	s.appendEvent(sessionID, kindSessionStatus, mustJSON(map[string]string{"status": store.StatusRunning}))
 
-	driverInput := input
-	if sessionID == CompanionSessionID {
-		// The user_msg event above keeps the RAW text; only the driver sees
-		// the crafted companion envelope (time, brain snapshot, output rules).
-		driverInput = s.wrapCompanionUserInput(sess, input)
-	}
+	// The user_msg event above keeps the RAW text. The companion envelope
+	// (time, brain snapshot, output rules) is built inside runDriverTurn once
+	// the native session is final, so a rebuilt session still gets the full
+	// context on its very first turn.
 	go func() {
 		defer s.promptWG.Done()
-		s.runPrompt(context.Background(), sess, driverInput)
+		s.runPrompt(context.Background(), sess, input)
 	}()
 	return nil
 }
@@ -506,13 +504,15 @@ func (s *Server) runPrompt(ctx context.Context, sess store.Session, input driver
 func (s *Server) runSteer(ctx context.Context, sess store.Session, input driver.PromptInput) {
 	if sess.ID == CompanionSessionID {
 		s.companionUserPromptStarted()
-		input = s.wrapCompanionUserInput(sess, input)
 	}
 	s.runDriverTurn(ctx, sess, input, true)
 }
 
 // runDriverTurn owns one driver turn plus the auto-drain completion hook.
-func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input driver.PromptInput, nativeSteer bool) {
+// rawInput is the caller's original prompt; for the companion it is wrapped
+// here, after the native session is final, so a freshly created/rebuilt
+// session sees the full SOUL/USER/MEMORY/MOOD snapshot on its first turn.
+func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, rawInput driver.PromptInput, nativeSteer bool) {
 	isCompanion := sess.ID == CompanionSessionID
 	if isCompanion {
 		updated, err := s.ensureCompanionDriverSession(ctx, sess)
@@ -522,9 +522,6 @@ func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input dr
 			return
 		}
 		sess = updated
-		// The wrapped prompt just above (or in startPrompt) carried the full
-		// companion context when this native session was not seeded yet.
-		s.markCompanionContextSeeded(sess.NativeSessionID)
 	}
 	drv, ok := s.registry.Get(sess.DriverID)
 	if !ok {
@@ -535,11 +532,29 @@ func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input dr
 	// Gateway restart: the ACP process no longer has this native session in
 	// memory, so explicitly reload it before the first prompt.
 	if !s.isNativeLoaded(sess.DriverID, sess.NativeSessionID) {
-		if _, err := s.reloadAndRestoreSession(ctx, drv, sess, ""); err != nil {
-			s.emitUnified(sess.ID, driver.Event(driver.KindError, map[string]string{"message": "load session: " + err.Error()}))
-			s.emitUnified(sess.ID, driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "error", "error": err.Error()}))
-			return
+		if _, lerr := s.reloadAndRestoreSession(ctx, drv, sess, ""); lerr != nil {
+			if !isCompanion {
+				s.emitUnified(sess.ID, driver.Event(driver.KindError, map[string]string{"message": "load session: " + lerr.Error()}))
+				s.emitUnified(sess.ID, driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "error", "error": lerr.Error()}))
+				return
+			}
+			// Interactive companion chat must never get stuck when the native
+			// session is gone from disk. Rebuild it transparently and continue.
+			rebuilt, rerr := s.resetCompanionNativeSession(ctx, sess)
+			if rerr != nil {
+				msg := "load session: " + lerr.Error() + "; rebuild companion session: " + rerr.Error()
+				s.emitUnified(sess.ID, driver.Event(driver.KindError, map[string]string{"message": msg}))
+				s.emitUnified(sess.ID, driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "error", "error": msg}))
+				return
+			}
+			sess = rebuilt
 		}
+	}
+
+	input := rawInput
+	if isCompanion {
+		input = s.wrapCompanionUserInput(sess, rawInput)
+		s.markCompanionContextSeeded(sess.NativeSessionID)
 	}
 
 	var done, emitted, errorSent atomic.Bool
@@ -621,6 +636,17 @@ func (s *Server) runDriverTurn(ctx context.Context, sess store.Session, input dr
 		// when no events were emitted, so nothing is duplicated.
 		if _, lerr := s.reloadAndRestoreSession(ctx, drv, sess, ""); lerr == nil {
 			err = drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, input, emit)
+		} else if isCompanion {
+			// The native session is unrecoverable (gone on disk). Rebuild a
+			// fresh companion session so interactive chat self-heals too, and
+			// re-wrap from the raw input so the new session still seeds the
+			// full companion context on this very first turn.
+			if rebuilt, rerr := s.resetCompanionNativeSession(ctx, sess); rerr == nil {
+				sess = rebuilt
+				input = s.wrapCompanionUserInput(sess, rawInput)
+				s.markCompanionContextSeeded(sess.NativeSessionID)
+				err = drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, input, emit)
+			}
 		}
 	}
 

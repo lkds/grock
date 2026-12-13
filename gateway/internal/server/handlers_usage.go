@@ -16,9 +16,15 @@ import (
 )
 
 const (
-	usageQuotaCacheTTL  = 60 * time.Second
-	usageQuotaTimeout   = 12 * time.Second
-	usageTopSessionSize = 5
+	usageQuotaCacheTTL      = 5 * time.Minute
+	usageQuotaTimeout       = 40 * time.Second
+	usageQuotaErrorCacheTTL = 15 * time.Second
+	usageTopSessionSize     = 5
+)
+
+const (
+	quotaTimeoutError   = "余量查询超时，请稍后重试"
+	quotaStaleCacheNote = "本次刷新超时/失败，显示上次缓存"
 )
 
 // usageState holds the process-wide live quota cache shared by every client.
@@ -86,7 +92,7 @@ type usageResponse struct {
 //
 //	?quota=cached  return immediately with the cached quota snapshot (or
 //	               placeholders + quotaPending when the cache is cold)
-//	?refresh=1     bypass the 60s cache and query every QuotaProvider live
+//	?refresh=1     bypass the 5-minute cache and query every QuotaProvider live
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	cachedOnly := query.Get("quota") == "cached"
@@ -166,10 +172,25 @@ func (s *Server) quotaSnapshot(ctx context.Context, refresh bool) ([]driver.Driv
 	defer cancel()
 	quotas := s.queryQuotas(qctx)
 
+	// Preserve the last good quota data for cards that failed this refresh
+	// (transient timeout / busy host) instead of wiping them out.
+	s.usage.mu.Lock()
+	prev := s.usage.cached
+	s.usage.mu.Unlock()
+	quotas = mergeQuotasWithPrevious(quotas, prev)
+
 	now := time.Now()
+	cachedAt := now
+	// If every supported card still errored there is nothing worth pinning for
+	// the full 5-minute TTL: only cache errors briefly so the next tap retries
+	// cleanly instead of serving a cached all-error snapshot.
+	if allQuotasErrored(quotas) {
+		cachedAt = now.Add(usageQuotaErrorCacheTTL - usageQuotaCacheTTL)
+	}
+
 	s.usage.mu.Lock()
 	s.usage.cached = cloneQuotas(quotas)
-	s.usage.cachedAt = now
+	s.usage.cachedAt = cachedAt
 	s.usage.loading = false
 	for _, ch := range s.usage.waiters {
 		close(ch)
@@ -177,6 +198,69 @@ func (s *Server) quotaSnapshot(ctx context.Context, refresh bool) ([]driver.Driv
 	s.usage.waiters = nil
 	s.usage.mu.Unlock()
 	return quotas, nil
+}
+
+// mergeQuotasWithPrevious keeps the last good quota card for any card that
+// errored in `fresh` (e.g. a transient timeout or a busy host). The cached card
+// is returned without an Error so the UI keeps rendering every progress bar,
+// with a note explaining that the values are stale.
+func mergeQuotasWithPrevious(fresh, prev []driver.DriverQuota) []driver.DriverQuota {
+	if len(fresh) == 0 {
+		return fresh
+	}
+	prevByID := make(map[string]driver.DriverQuota, len(prev))
+	for _, p := range prev {
+		if p.DriverID == "" {
+			continue
+		}
+		prevByID[p.DriverID] = p
+	}
+	out := make([]driver.DriverQuota, len(fresh))
+	for i, q := range fresh {
+		out[i] = q
+		if q.Error == "" {
+			continue
+		}
+		p, ok := prevByID[q.DriverID]
+		if !ok || p.Error != "" {
+			continue
+		}
+		if len(p.Buckets) == 0 && len(p.ExtraBuckets) == 0 {
+			continue
+		}
+		fallback := p
+		fallback.Error = ""
+		fallback.Note = appendQuotaNote(p.Note, quotaStaleCacheNote)
+		out[i] = fallback
+	}
+	return out
+}
+
+func appendQuotaNote(existing, extra string) string {
+	existing = strings.TrimSpace(existing)
+	if existing == "" {
+		return extra
+	}
+	if strings.Contains(existing, extra) {
+		return existing
+	}
+	return existing + "；" + extra
+}
+
+// allQuotasErrored reports whether every supported card in the snapshot failed
+// and therefore should only be cached briefly.
+func allQuotasErrored(quotas []driver.DriverQuota) bool {
+	seen := false
+	for _, q := range quotas {
+		if !q.Supported {
+			continue
+		}
+		seen = true
+		if q.Error == "" {
+			return false
+		}
+	}
+	return seen
 }
 
 // queryQuotas probes every registered QuotaProvider AND every external
@@ -190,6 +274,19 @@ func (s *Server) queryQuotas(ctx context.Context) []driver.DriverQuota {
 
 	sources := s.quotaProviderSources()
 	providerCards := make([]driver.DriverQuota, len(sources))
+	// Pre-populate every provider card with its identity so a provider that
+	// times out still shows up (with an error) instead of silently vanishing.
+	providerPending := make(map[int]struct{}, len(sources))
+	for i, src := range sources {
+		providerCards[i] = driver.DriverQuota{
+			DriverID:      src.ID(),
+			Kind:          "provider",
+			Name:          src.Name(),
+			LinkedDrivers: src.LinkedDrivers(),
+			Supported:     true,
+		}
+		providerPending[i] = struct{}{}
+	}
 
 	type quotaResult struct {
 		index int // [0,len(ids)) = driver card, >=len(ids) = provider card
@@ -197,6 +294,9 @@ func (s *Server) queryQuotas(ctx context.Context) []driver.DriverQuota {
 	}
 	total := 0
 	results := make(chan quotaResult, len(ids)+len(sources))
+	// Gentle cap so AGY + Qoder + Bailian CLI probes don't stampede a busy
+	// small host all at once.
+	sem := make(chan struct{}, 2)
 
 	for i, id := range ids {
 		d, ok := s.registry.Get(id)
@@ -221,6 +321,12 @@ func (s *Server) queryQuotas(ctx context.Context) []driver.DriverQuota {
 		pending[i] = struct{}{}
 		total++
 		go func(index int, id, name string, p driver.QuotaProvider) {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 			results <- quotaResult{index: index, quota: queryDriverQuota(ctx, id, name, p)}
 		}(i, id, name, provider)
 	}
@@ -228,11 +334,16 @@ func (s *Server) queryQuotas(ctx context.Context) []driver.DriverQuota {
 	for i, src := range sources {
 		total++
 		go func(index int, src quotaProviderSource) {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 			results <- quotaResult{index: len(ids) + index, quota: s.queryQuotaProvider(ctx, src)}
 		}(i, src)
 	}
 
-	responded := make(map[int]bool, total)
 	for total > 0 {
 		select {
 		case res := <-results:
@@ -241,12 +352,15 @@ func (s *Server) queryQuotas(ctx context.Context) []driver.DriverQuota {
 				delete(pending, res.index)
 			} else {
 				providerCards[res.index-len(ids)] = res.quota
+				delete(providerPending, res.index-len(ids))
 			}
-			responded[res.index] = true
 			total--
 		case <-ctx.Done():
 			for index := range pending {
-				driverCards[index].Error = "余量查询超时，请稍后重试"
+				driverCards[index].Error = quotaTimeoutError
+			}
+			for index := range providerPending {
+				providerCards[index].Error = quotaTimeoutError
 			}
 			total = 0
 		}
@@ -254,11 +368,7 @@ func (s *Server) queryQuotas(ctx context.Context) []driver.DriverQuota {
 
 	combined := make([]driver.DriverQuota, 0, len(driverCards)+len(sources))
 	combined = append(combined, driverCards...)
-	for i, q := range providerCards {
-		if responded[len(ids)+i] {
-			combined = append(combined, q)
-		}
-	}
+	combined = append(combined, providerCards...)
 	return omitLinkedUnsupported(combined)
 }
 

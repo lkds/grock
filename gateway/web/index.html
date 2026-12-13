@@ -17,7 +17,7 @@
   <title>Grock</title>
 </head>
 <body>
-  <div class="app" id="app">
+  <div class="app" id="app" data-mobile-view="list">
     <div class="scrim" id="scrim" hidden></div>
 
     <aside class="drawer" id="drawer" aria-label="会话列表">
@@ -76,6 +76,10 @@
           下载 Android APK
         </a>
         <div class="drawer-note" id="drawerNote">Grock · v2.1.0</div>
+        <button class="mobile-new-btn" id="mobileNewBtn" type="button" aria-label="新建对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+          新建
+        </button>
       </div>
     </aside>
 

@@ -279,6 +279,60 @@ func TestUsageQuotaCacheAndCachedFastPath(t *testing.T) {
 	}
 }
 
+func TestMergeQuotasWithPreviousPreservesStaleData(t *testing.T) {
+	prev := []driver.DriverQuota{{
+		DriverID:     bailianTokenPlanID,
+		Kind:         "provider",
+		Name:         bailianTokenPlanName,
+		Supported:    true,
+		Plan:         "Token Plan Pro",
+		FetchedAt:    "2026-12-13T00:00:00Z",
+		Buckets:      []driver.QuotaBucket{{ID: "monthly", Label: "月度配额", Window: "monthly"}},
+		ExtraBuckets: []driver.QuotaBucket{{ID: "tts", Label: "语音合成 MCP", Window: "tool"}},
+	}}
+	fresh := []driver.DriverQuota{
+		{DriverID: bailianTokenPlanID, Kind: "provider", Name: bailianTokenPlanName, Supported: true, Error: quotaTimeoutError},
+		{DriverID: "agy", Kind: "driver", Supported: true, Error: "context deadline exceeded"},
+	}
+
+	merged := mergeQuotasWithPrevious(fresh, prev)
+
+	q := findQuota(merged, bailianTokenPlanID)
+	if q == nil {
+		t.Fatal("stale provider card disappeared during merge")
+	}
+	if q.Error != "" {
+		t.Fatalf("stale card must clear Error so bars still render: %+v", q)
+	}
+	if !strings.Contains(q.Note, "显示上次缓存") {
+		t.Fatalf("stale card note = %q, want fallback note", q.Note)
+	}
+	if len(q.Buckets) != 1 || len(q.ExtraBuckets) != 1 {
+		t.Fatalf("stale buckets lost: %+v", q)
+	}
+	if q.Plan != "Token Plan Pro" || q.FetchedAt != "2026-12-13T00:00:00Z" {
+		t.Fatalf("stale metadata lost: %+v", q)
+	}
+	if allQuotasErrored(merged) {
+		t.Fatal("merged snapshot with a recovered card must not count as all-error")
+	}
+
+	// A card with no previous good data keeps its fresh error.
+	if agy := findQuota(merged, "agy"); agy == nil || agy.Error == "" {
+		t.Fatalf("card without previous data should keep its error: %+v", agy)
+	}
+
+	// When there is no previous snapshot at all, fresh errors pass through and
+	// the snapshot is recognised as all-error (so it is only cached briefly).
+	bare := mergeQuotasWithPrevious(fresh, nil)
+	if bare[0].Error != quotaTimeoutError {
+		t.Fatalf("no-previous merge should keep error: %+v", bare[0])
+	}
+	if !allQuotasErrored(bare) {
+		t.Fatal("all-errored snapshot not detected")
+	}
+}
+
 func TestParseUsageTokensCamelAndSnake(t *testing.T) {
 	camel := parseUsageTokens(json.RawMessage(`{"usage":{"inputTokens":10,"outputTokens":5,"cachedReadTokens":3,"thoughtTokens":2}}`))
 	if camel.input != 10 || camel.output != 5 || camel.cached != 3 || camel.thought != 2 || camel.total != 15 {

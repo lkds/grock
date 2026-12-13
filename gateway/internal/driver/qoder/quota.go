@@ -26,7 +26,7 @@ var _ driver.QuotaProvider = (*Driver)(nil)
 const (
 	// qoderQuotaTimeout is the maximum time spent waiting for the interactive
 	// `/usage` panel to render.
-	qoderQuotaTimeout = 10 * time.Second
+	qoderQuotaTimeout = 30 * time.Second
 	qoderQuietWindow  = 600 * time.Millisecond
 )
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"grock/gateway/internal/driver"
 	"grock/gateway/internal/store"
@@ -178,6 +179,54 @@ func (f *fakeQuotaSource) Query(context.Context) (*driver.DriverQuota, error) {
 	}
 	q := f.quota
 	return &q, nil
+}
+
+// blockingQuotaSource simulates an external provider that never answers before
+// the caller's deadline, like a stalled `bl` CLI probe on a busy host.
+type blockingQuotaSource struct {
+	id     string
+	name   string
+	linked []string
+}
+
+func (b *blockingQuotaSource) ID() string              { return b.id }
+func (b *blockingQuotaSource) Name() string            { return b.name }
+func (b *blockingQuotaSource) LinkedDrivers() []string { return append([]string(nil), b.linked...) }
+func (b *blockingQuotaSource) Query(ctx context.Context) (*driver.DriverQuota, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestQueryQuotasRetainsTimedOutProviderCard(t *testing.T) {
+	reg := driver.NewRegistry()
+	srv := New(Config{
+		Registry: reg,
+		Store:    store.NewMemory(),
+		Logger:   log.New(io.Discard, "", 0),
+	})
+	srv.quotaProvidersOverride = []quotaProviderSource{&blockingQuotaSource{
+		id:     bailianTokenPlanID,
+		name:   bailianTokenPlanName,
+		linked: []string{"codex", "qoder"},
+	}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	cards := srv.queryQuotas(ctx)
+
+	q := findQuota(cards, bailianTokenPlanID)
+	if q == nil {
+		t.Fatal("timed-out provider card disappeared from results")
+	}
+	if q.Kind != "provider" || q.Name != bailianTokenPlanName {
+		t.Fatalf("timed-out provider card identity = %+v", q)
+	}
+	if strings.Join(q.LinkedDrivers, ",") != "codex,qoder" {
+		t.Fatalf("timed-out provider linked = %v", q.LinkedDrivers)
+	}
+	if q.Error == "" {
+		t.Fatalf("timed-out provider card should carry an error: %+v", q)
+	}
 }
 
 func TestQueryQuotasHidesLinkedUnsupportedDriver(t *testing.T) {

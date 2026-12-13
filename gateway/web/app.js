@@ -126,6 +126,8 @@ const state = {
   filePreview: null,
   mediaViewer: null,
   companionMode: false,
+  mobileView: 'list',
+  mobileHistoryPushed: false,
   companionProfile: null,
   companionPulseLog: [],
   companionLiveActivity: '',
@@ -145,6 +147,15 @@ function isCoarsePointer() {
   try { return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches); } catch (e) { return false; }
 }
 function isMobileComposer() { return !!state.native || isCoarsePointer(); }
+
+/* WeChat-style one-handed home <-> detail navigation kicks in below 760px.
+ * Keep this in sync with the `@media (max-width: 759px)` block in app.css. */
+function isMobileNav() {
+  try { return !!(window.matchMedia && window.matchMedia('(max-width: 759px)').matches); } catch (e) { return false; }
+}
+
+const MENU_ICON_HAMBURGER = '<path d="M4 9h16M4 15h16" />';
+const MENU_ICON_BACK = '<path d="M15 6l-6 6 6 6" />';
 
 const THOUGHT = [
   { value: 'low', name: 'Low', label: '低', desc: '快速响应，轻量推理' },
@@ -2247,7 +2258,7 @@ function titleFromList(id) {
 
 function updateHash(id) {
   try {
-    history.replaceState(null, '', location.pathname + location.search + '#session=' + encodeURIComponent(id));
+    history.replaceState({ grockView: state.mobileView === 'detail' ? 'detail' : 'list' }, '', location.pathname + location.search + '#session=' + encodeURIComponent(id));
   } catch (e) {
     try { location.hash = 'session=' + encodeURIComponent(id); } catch (e2) { /* ignore */ }
   }
@@ -2261,6 +2272,82 @@ function parseHashSession() {
   const m = /(?:^|[#&])session=([^&]+)/.exec(location.hash || '');
   if (!m) return '';
   try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+}
+
+/* ------------------------------------------------------------------ */
+/* mobile WeChat-style navigation                                      */
+/* ------------------------------------------------------------------ */
+
+function updateMenuBtnIcon() {
+  if (!dom.menuBtn) return;
+  const back = isMobileNav() && state.mobileView === 'detail';
+  const icon = dom.menuBtn.querySelector('svg');
+  if (icon) icon.innerHTML = back ? MENU_ICON_BACK : MENU_ICON_HAMBURGER;
+  dom.menuBtn.setAttribute('aria-label', back ? '返回会话列表' : '打开会话列表');
+  dom.menuBtn.classList.toggle('is-back', back);
+}
+
+function setMobileView(view, opts) {
+  const next = view === 'detail' ? 'detail' : 'list';
+  state.mobileView = next;
+  if (dom.app) dom.app.dataset.mobileView = next;
+  updateMenuBtnIcon();
+  if (!isMobileNav()) return;
+  if (dom.scrim) dom.scrim.hidden = true;
+  if (dom.drawer) dom.drawer.classList.toggle('open', next === 'list');
+}
+
+function enterMobileDetail(historyHash, opts) {
+  if (!isMobileNav()) return;
+  const options = opts || {};
+  const wasList = state.mobileView !== 'detail';
+  if (wasList && !options.fromHistory) {
+    try {
+      history.pushState({ grockView: 'detail' }, '', historyHash || location.href);
+      state.mobileHistoryPushed = true;
+    } catch (e) { /* some WebViews reject pushState; the UI still switches */ }
+  }
+  setMobileView('detail');
+}
+
+function showMobileList(opts) {
+  const options = opts || {};
+  saveCurrentDraft();
+  closeWS();
+  state.sessionId = null;
+  state.session = null;
+  state.companionMode = false;
+  state.mobileHistoryPushed = false;
+  state.busy = false;
+  state.attachments = [];
+  state.queueItems = [];
+  state.queuePaused = false;
+  state.queueEditingId = null;
+  if (dom.messages) dom.messages.innerHTML = '';
+  if (dom.stopBtn) dom.stopBtn.hidden = true;
+  renderQueueTray();
+  renderAttachments();
+  applyCompanionModeUI();
+  setWelcome(false);
+  renderHeader();
+  renderSessions();
+  setMobileView('list');
+  if (options.clearHash !== false) clearHash();
+  // Quiet refreshes keep drafts, running spinners and unread counts current.
+  loadSessions().catch(() => {});
+  loadCompanion().catch(() => {});
+  return true;
+}
+
+function syncMobileNavChrome() {
+  updateMenuBtnIcon();
+  if (!isMobileNav()) {
+    if (dom.drawer) dom.drawer.classList.remove('open');
+    if (dom.scrim) dom.scrim.hidden = true;
+    return;
+  }
+  if (dom.scrim) dom.scrim.hidden = true;
+  if (dom.drawer) dom.drawer.classList.toggle('open', state.mobileView !== 'detail');
 }
 
 async function loadSessions() {
@@ -2394,6 +2481,7 @@ async function openSession(id) {
   const changed = state.sessionId !== id;
   const companion = isCompanionSession(id);
   state.companionMode = companion;
+  if (isMobileNav()) enterMobileDetail();
   applyCompanionModeUI();
   closeDrawer();
 
@@ -3158,6 +3246,7 @@ function renderCompanionWelcome() {
 }
 
 async function openCompanion() {
+  if (isMobileNav()) enterMobileDetail();
   closeDrawer();
   try { await loadCompanion(); } catch (e) { /* keep going with defaults */ }
   state.companionMode = true;
@@ -5211,9 +5300,21 @@ async function loadAll() {
   await loadSessions();
   loadCompanion().catch(() => {});
   const deep = parseHashSession();
+  if (isMobileNav()) {
+    // Seed a base list entry so the browser back gesture has a home to return to.
+    try { history.replaceState({ grockView: 'list' }, '', location.href); } catch (e) { /* ignore */ }
+  }
   if (deep) {
     if (isCompanionSession(deep)) { await openCompanion(); return; }
     await openSession(deep);
+    return;
+  }
+  if (isMobileNav()) {
+    // WeChat-style: land on the full-screen session list home, not the empty
+    // welcome screen. Sessions + companion were already loaded above.
+    setWelcome(false);
+    setMobileView('list');
+    restoreDraft(null);
     return;
   }
   setWelcome(true);
@@ -5263,11 +5364,23 @@ window.__grockHandleBack = function () {
       return true;
     }
   }
+  if (isMobileNav()) {
+    if (state.mobileView === 'detail') { showMobileList({ fromHistory: true }); return true; }
+    // Already on the WeChat-style home list: let Android show its
+    // double-back-to-exit toast instead of swallowing the gesture.
+    return false;
+  }
   if (dom.drawer && dom.drawer.classList.contains('open')) { closeDrawer(); return true; }
   return false;
 };
 
 window.__grockCloseDrawer = function () {
+  if (isMobileNav()) {
+    // Legacy shells that only know closeDrawer must not tear down the
+    // full-screen home; treat it like the WeChat back affordance.
+    if (state.mobileView === 'detail') { showMobileList({ fromHistory: true }); return true; }
+    return false;
+  }
   if (dom.drawer && dom.drawer.classList.contains('open')) { closeDrawer(); return true; }
   return false;
 };
@@ -6643,6 +6756,7 @@ function bindMediaEvents() {
 /* ------------------------------------------------------------------ */
 
 function startNewChat() {
+  if (isMobileNav()) enterMobileDetail();
   state.companionMode = false;
   applyCompanionModeUI();
   saveCurrentDraft();
@@ -6723,10 +6837,21 @@ function updateApkLink() {
 /* ------------------------------------------------------------------ */
 
 function bindEvents() {
-  dom.menuBtn.addEventListener('click', openDrawer);
+  dom.menuBtn.addEventListener('click', () => {
+    if (isMobileNav()) {
+      // On mobile the same button is a WeChat-style back chevron in detail view.
+      if (state.mobileView === 'detail') showMobileList({ fromHistory: true });
+      else setMobileView('detail');
+      return;
+    }
+    openDrawer();
+  });
   dom.scrim.addEventListener('click', closeDrawer);
-  dom.drawerNewBtn.addEventListener('click', () => { closeDrawer(); startNewChat(); });
-  dom.drawerImportBtn.addEventListener('click', () => { closeDrawer(); openImportSessions(); });
+  // On mobile the drawer is the full-screen home; keep it visible behind the
+  // sheets/modals it opens instead of sliding it away.
+  dom.drawerNewBtn.addEventListener('click', () => { if (!isMobileNav()) closeDrawer(); startNewChat(); });
+  dom.drawerImportBtn.addEventListener('click', () => { if (!isMobileNav()) closeDrawer(); openImportSessions(); });
+  if (dom.mobileNewBtn) dom.mobileNewBtn.addEventListener('click', () => { startNewChat(); });
   dom.sessionSearch.addEventListener('input', () => {
     state.sessionSearch = dom.sessionSearch.value || '';
     renderSessions();
@@ -6851,8 +6976,8 @@ function bindEvents() {
   dom.unlockBtn.addEventListener('click', submitUnlock);
   dom.unlockInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); submitUnlock(); } });
 
-  dom.drawerUsageBtn.addEventListener('click', () => { closeDrawer(); openUsageSheet(); });
-  dom.drawerPushBtn.addEventListener('click', () => { closeDrawer(); openPushSettings(); });
+  dom.drawerUsageBtn.addEventListener('click', () => { if (!isMobileNav()) closeDrawer(); openUsageSheet(); });
+  dom.drawerPushBtn.addEventListener('click', () => { if (!isMobileNav()) closeDrawer(); openPushSettings(); });
   dom.drawerNativeBtn.addEventListener('click', () => {
     try { window.GrockNative.openSettings(); } catch (e) { toast('无法打开原生设置', 'error'); }
   });
@@ -6957,6 +7082,13 @@ function bindEvents() {
     const id = parseHashSession();
     if (id && id !== state.sessionId) window.__grockOpenSession(id);
   });
+  window.addEventListener('popstate', (ev) => {
+    if (!isMobileNav()) return;
+    const st = ev.state;
+    if (!st || st.grockView !== 'detail') {
+      if (state.mobileView === 'detail') showMobileList({ fromHistory: true });
+    }
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') { saveCurrentDraft(); return; }
     loadCompanion().catch(() => {});
@@ -6969,14 +7101,23 @@ function bindEvents() {
   window.addEventListener('beforeunload', saveCurrentDraft);
   window.addEventListener('online', () => { hideBanner(); checkConnectionNow(); refreshSessionsSoon(); });
   window.addEventListener('offline', () => showBanner('网络已断开，等待恢复…'));
+  if (window.matchMedia) {
+    try {
+      const mq = window.matchMedia('(max-width: 759px)');
+      if (mq.addEventListener) mq.addEventListener('change', syncMobileNavChrome);
+      else if (mq.addListener) mq.addListener(syncMobileNavChrome);
+    } catch (e) { /* ignore */ }
+  }
 }
 
 function initDom() {
   dom = {
+    app: $('app'),
     main: $('main'),
     drawer: $('drawer'), scrim: $('scrim'), menuBtn: $('menuBtn'), menuDot: $('menuDot'),
     sessionList: $('sessionList'), sessionSearch: $('sessionSearch'),
     drawerNewBtn: $('drawerNewBtn'), drawerImportBtn: $('drawerImportBtn'), drawerUsageBtn: $('drawerUsageBtn'), drawerPushBtn: $('drawerPushBtn'),
+    mobileNewBtn: $('mobileNewBtn'),
     drawerNativeBtn: $('drawerNativeBtn'), drawerApkBtn: $('drawerApkBtn'), drawerNote: $('drawerNote'),
     sessionTitle: $('sessionTitle'), agentBadge: $('agentBadge'), modelSummary: $('modelSummary'),
     connDot: $('connDot'), titleBtn: $('titleBtn'), newChatBtn: $('newChatBtn'), moreBtn: $('moreBtn'),
@@ -7038,6 +7179,9 @@ function initDom() {
 
 async function bootstrap() {
   initDom();
+  // Mobile opens on the WeChat-style session-list home; desktop keeps its
+  // closed drawer + welcome screen behaviour.
+  syncMobileNavChrome();
   loadFilesPrefs();
   resolveToken();
   bindEvents();

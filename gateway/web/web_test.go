@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -978,6 +979,117 @@ func TestCompanionFrontendContract(t *testing.T) {
 	} {
 		if !strings.Contains(css, want) {
 			t.Fatalf("app.css missing companion rule %q", want)
+		}
+	}
+}
+
+// TestMobileWeChatNavigationContract pins the sub-760px WeChat-style
+// one-handed navigation: the drawer doubles as a full-screen session-list
+// home, #main slides in as the detail screen, and the same #menuBtn becomes a
+// back chevron. Desktop drawer behaviour must remain untouched.
+func TestMobileWeChatNavigationContract(t *testing.T) {
+	htmlData, err := Asset("index.html")
+	if err != nil {
+		t.Fatalf("Asset(index.html): %v", err)
+	}
+	html := string(htmlData)
+	for _, want := range []string{
+		`data-mobile-view="list"`,
+		`id="mobileNewBtn"`,
+		`id="drawerNewBtn"`,
+		`id="drawerImportBtn"`,
+		`id="drawerCompanionBtn"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing mobile nav markup %q", want)
+		}
+	}
+	// The mobile pill must live inside the drawer footer thumb zone.
+	foot := strings.Index(html, `class="drawer-foot"`)
+	pill := strings.Index(html, `id="mobileNewBtn"`)
+	if foot < 0 || pill < 0 || pill < foot {
+		t.Fatalf("mobileNewBtn must sit in .drawer-foot: foot=%d pill=%d", foot, pill)
+	}
+
+	jsData, err := Asset("app.js")
+	if err != nil {
+		t.Fatalf("Asset(app.js): %v", err)
+	}
+	js := string(jsData)
+	for _, want := range []string{
+		`function isMobileNav()`,
+		`(max-width: 759px)`,
+		`function setMobileView(`,
+		`function enterMobileDetail(`,
+		`function showMobileList(`,
+		`function syncMobileNavChrome(`,
+		`mobileView: 'list'`,
+		`mobileHistoryPushed: false`,
+		`MENU_ICON_BACK`,
+		`M15 6l-6 6 6 6`,
+		`返回会话列表`,
+		`dataset.mobileView = next`,
+		`grockView: 'detail'`,
+		`showMobileList({ fromHistory: true })`,
+		`window.addEventListener('popstate'`,
+		`dom.mobileNewBtn.addEventListener('click'`,
+		`__grockHandleBack`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing mobile nav behavior %q", want)
+		}
+	}
+	// Mobile must not auto-close the drawer when opening usage/push sheets.
+	if !strings.Contains(js, `if (!isMobileNav()) closeDrawer(); openUsageSheet();`) {
+		t.Fatal("app.js must keep the mobile list visible when opening the usage sheet")
+	}
+
+	cssData, err := Asset("app.css")
+	if err != nil {
+		t.Fatalf("Asset(app.css): %v", err)
+	}
+	css := string(cssData)
+	for _, want := range []string{
+		`@media (max-width: 759px)`,
+		`#app[data-mobile-view="list"] .drawer`,
+		`#app[data-mobile-view="detail"] .drawer`,
+		`translateX(-24%)`,
+		`min-height: 58px`,
+		`.mobile-new-btn`,
+		`max(10px, env(safe-area-inset-bottom`,
+		`@keyframes mobile-main-in`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("app.css missing WeChat-style mobile rule %q", want)
+		}
+	}
+
+	// Overlay ladder must always paint above the full-screen drawer (z 50).
+	wantZ := []struct {
+		sel string
+		z   int
+	}{
+		{".drawer {", 50},
+		{".sheet {", 65},
+		{".modal {", 75},
+		{".files-sheet {", 80},
+		{".file-modal {", 88},
+		{".lightbox {", 95},
+		{".toast {", 100},
+	}
+	for _, tc := range wantZ {
+		start := strings.Index(css, tc.sel)
+		if start < 0 {
+			t.Fatalf("app.css missing %q block", tc.sel)
+		}
+		end := strings.Index(css[start:], "}")
+		if end < 0 {
+			t.Fatalf("%q block unterminated", tc.sel)
+		}
+		block := css[start : start+end]
+		got := 0
+		if _, err := fmt.Sscanf(block[strings.Index(block, "z-index:"):], "z-index: %d", &got); err != nil || got != tc.z {
+			t.Fatalf("%s z-index = %d (err=%v), want %d; block:\n%s", tc.sel, got, err, tc.z, block)
 		}
 	}
 }

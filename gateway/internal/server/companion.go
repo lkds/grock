@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -183,7 +184,23 @@ func (s *Server) executeCompanionPulse(ctx context.Context, trigger string) (str
 		return "error", "", profile, err
 	}
 
-	promptText := s.companionPulsePrompt(profile, sess)
+	// The ACP process may have been idle-recycled or restarted since this
+	// native session was last used. Reload it before prompting so a stale
+	// in-memory session can never turn into a permanent pulse failure.
+	if strings.TrimSpace(sess.NativeSessionID) != "" && !s.isNativeLoaded(sess.DriverID, sess.NativeSessionID) {
+		if _, lerr := s.reloadAndRestoreSession(ctx, drv, sess, ""); lerr != nil {
+			s.log.Printf("companion: pulse reload native session %s: %v", sess.NativeSessionID, lerr)
+			rebuilt, rerr := s.resetCompanionNativeSession(ctx, sess)
+			if rerr != nil {
+				err = fmt.Errorf("rebuild companion native session: %w", rerr)
+				s.appendCompanionPulseLog(CompanionPulseLogEntry{Outcome: "error", Reason: err.Error(), Trigger: trigger})
+				return "error", "", profile, err
+			}
+			sess = rebuilt
+		}
+	}
+
+	promptText := s.companionPulsePrompt(profile, sess, companionNow())
 	var raw strings.Builder
 	var driverErr error
 	emit := func(ev driver.UnifiedEvent) {
@@ -204,8 +221,42 @@ func (s *Server) executeCompanionPulse(ctx context.Context, trigger string) (str
 			}
 		}
 	}
-	if err := drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, driver.PromptInput{Text: promptText}, emit); err != nil {
-		driverErr = err
+	promptOnce := func() error {
+		driverErr = nil
+		err := drv.Prompt(ctx, sess.NativeSessionID, sess.Cwd, driver.PromptInput{Text: promptText}, emit)
+		if err != nil {
+			driverErr = err
+		}
+		return err
+	}
+	sessionNotFound := func(err error) bool {
+		return err != nil && raw.Len() == 0 && ctx.Err() == nil &&
+			(errors.Is(err, driver.ErrSessionNotFound) || isSessionNotFoundError(err))
+	}
+
+	promptErr := promptOnce()
+	if sessionNotFound(promptErr) {
+		// The native session vanished between our loaded check and the prompt
+		// (idle recycle / stale binary). Reload and retry exactly once.
+		reloaded := false
+		if _, lerr := s.reloadAndRestoreSession(ctx, drv, sess, ""); lerr == nil {
+			reloaded = true
+			promptErr = promptOnce()
+		} else {
+			s.log.Printf("companion: pulse reload after session-not-found %s: %v", sess.NativeSessionID, lerr)
+		}
+		if !reloaded || sessionNotFound(promptErr) {
+			// The native session is genuinely gone. Throw it away and spawn a
+			// brand-new one so the companion keeps living instead of silently
+			// failing forever with "driver: session not found".
+			rebuilt, rerr := s.resetCompanionNativeSession(ctx, sess)
+			if rerr != nil {
+				driverErr = fmt.Errorf("rebuild companion native session: %w", rerr)
+			} else {
+				sess = rebuilt
+				promptErr = promptOnce()
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		// The user pre-empted this pulse: stay completely silent.
@@ -213,15 +264,15 @@ func (s *Server) executeCompanionPulse(ctx context.Context, trigger string) (str
 	}
 
 	clean, meta := extractCompanionMeta(raw.String())
-	if meta.NextWakeupMinutes == nil {
-		// Never let the autonomous loop stall, even if the AI forgot the tag.
-		fb := randInt(90, 300)
-		meta.NextWakeupMinutes = &fb
-	}
-	profile = s.applyCompanionMeta(meta)
-	profile = s.incrementCompanionPulseCount()
-
 	if driverErr != nil && strings.TrimSpace(clean) == "" {
+		// Infrastructure failure: do not burn the daily safety fuse, and come
+		// back quickly instead of going quiet for hours.
+		fb := randInt(15, 30)
+		meta.NextWakeupMinutes = &fb
+		if strings.TrimSpace(meta.Reason) == "" {
+			meta.Reason = "基础设施异常，稍后自动重试"
+		}
+		profile = s.applyCompanionMeta(meta)
 		s.appendCompanionPulseLog(CompanionPulseLogEntry{
 			Outcome:      "error",
 			Mood:         profile.Mood,
@@ -231,6 +282,14 @@ func (s *Server) executeCompanionPulse(ctx context.Context, trigger string) (str
 		})
 		return "error", "", profile, driverErr
 	}
+
+	if meta.NextWakeupMinutes == nil {
+		// Never let the autonomous loop stall, even if the AI forgot the tag.
+		fb := randInt(90, 300)
+		meta.NextWakeupMinutes = &fb
+	}
+	profile = s.applyCompanionMeta(meta)
+	profile = s.incrementCompanionPulseCount()
 
 	if strings.TrimSpace(clean) == "" || strings.Contains(clean, "[[SILENT]]") {
 		s.appendCompanionPulseLog(CompanionPulseLogEntry{
@@ -293,8 +352,7 @@ func companionSplitBubbles(text string) []string {
 
 // companionPulsePrompt feeds the AI rich real-world context plus serendipity
 // seeds, then lets it decide with high EQ whether to speak.
-func (s *Server) companionPulsePrompt(profile CompanionProfile, sess store.Session) string {
-	now := companionNow()
+func (s *Server) companionPulsePrompt(profile CompanionProfile, sess store.Session, now time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "【Grock Companion 自主苏醒 · 私密后台思考】\n")
 	fmt.Fprintf(&b, "现在是 %s（%s，%s）。\n", now.Format("2006-01-02 15:04 Mon"), companionTZ.String(), companionPeriodOfDay(now))
@@ -320,8 +378,17 @@ func (s *Server) companionPulsePrompt(profile CompanionProfile, sess store.Sessi
 	b.WriteString("- 用工具时保持安静，不要向用户叙述工具调用。\n\n")
 
 	b.WriteString("【最重要：你自己决定现在要不要找 ta】\n")
-	b.WriteString("如果此刻不适合（比如深夜且用户很久没动静、你已经发了 1–2 条还没被回、或确实没有有趣/有用的事），只输出 `[[SILENT]]` 加上隐藏控制标签。\n")
-	b.WriteString("如果你真心想分享好玩的事、轻轻逗一下、接着旧话题聊、或提醒某件事，就发 1 条短微信（最多 2 条，用单独一行 `|||` 分隔）。像随口说一句话：不堆 AI 套话、不端着、不硬凑标点、不强行反问；有第二件事才分第二条，别硬凑。\n")
+	isLateNight := companionPeriodOfDay(now) == "深夜"
+	switch {
+	case isLateNight:
+		b.WriteString("现在是深夜（00:00–04:59）：除非用户刚刚才活跃过，或者确实有紧急、值得立刻发的事，否则优先用 `[[SILENT]]` 保持安静，把想说的话留到白天。\n")
+	case profile.UnansweredProactiveCount == 0:
+		b.WriteString("现在是正常清醒时段，而且你主动发出但没被回应的消息数是 0：只要真的刷到有意思/有用/好笑的东西，或从 memory、工作台灵感里冒出一个真实的念头，就应该自然地发 1 条短微信（最多 2 条，用单独一行 `|||` 分隔），而不是因为太客气、怕打扰就把话都憋回去。像随口说一句：不堆 AI 套话、不端着、不硬凑标点、不强行反问；有第二件事才分第二条，别硬凑。\n")
+	default:
+		b.WriteString("你已经有 1–2 条主动消息还没被回：除非真的有非说不可、而且明显对 ta 有用的事，否则倾向安静。\n")
+	}
+	b.WriteString("只在确实不合适的时刻用 `[[SILENT]]`（并附上隐藏控制标签）：深夜且用户已经好几个小时没动静；你已经发了 1–2 条还没被回；用户刚刚才聊过；或者确实没冒出任何值得说的事。\n")
+	b.WriteString("特别提醒：当“主动发出但没被回应的消息数”是 0 时，不要把你几小时前自己说的那句“怎么了”当成“用户在无视我”而选择沉默——那只是你自己上一条聊天，不算被冷落。\n")
 	b.WriteString("<companion_meta>{\"next_wakeup_minutes\": 120, \"reason\": \"简短说明为什么这时再来看看\", \"mood\": \"一句当前心境\"}</companion_meta>\n")
 	b.WriteString("无论说不说话，都一定要带 <companion_meta>，next_wakeup_minutes 表示你下次想自然醒来的分钟数。\n")
 	return b.String()
