@@ -326,6 +326,10 @@ def build_llama_server_args(spec: Dict[str, Any], main_model_path: str) -> List[
         "--jinja",
         "--alias", model_id,
     ]
+    mmproj = str(spec.get("mmproj_file") or "").strip()
+    if mmproj:
+        mm_path = os.path.join(os.path.dirname(main_model_path), os.path.basename(mmproj))
+        args += ["--mmproj", mm_path]
     for extra in spec.get("llama_extra_args") or []:
         if str(extra).strip():
             args.append(str(extra))
@@ -377,13 +381,18 @@ def build_remote_llama_script(spec: Dict[str, Any], release: Dict[str, str]) -> 
         sizes.append(0)
     local_dir = f"/content/grock_models/{model_id}"
     main_path = local_dir + "/" + os.path.basename(files[0])
+    serve_args = build_llama_server_args(spec, main_path)
+    mmproj_file = str(spec.get("mmproj_file") or "").strip()
+    if mmproj_file:
+        files.append(mmproj_file)
+        sizes.append(int(spec.get("mmproj_size") or 0))
     cfg = {
         "model_id": model_id,
         "gguf_repo": str(spec.get("gguf_repo") or ""),
         "gguf_files": files,
         "gguf_sizes": sizes,
         "local_dir": local_dir,
-        "serve_args": build_llama_server_args(spec, main_path),
+        "serve_args": serve_args,
         "port": int(spec.get("port") or 8000),
         "llama_url": release.get("llama_url", ""),
         "cudart_url": release.get("cudart_url", ""),

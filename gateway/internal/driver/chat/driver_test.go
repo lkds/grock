@@ -500,3 +500,103 @@ func TestChatDriverExternalTargetAuthAndNoThoughtOption(t *testing.T) {
 		t.Fatalf("reply = %q", text.String())
 	}
 }
+
+func TestChatDriverMultimodalImageAttachment(t *testing.T) {
+	var mu sync.Mutex
+	var gotChat recordedRequest
+	var gotRawMessages []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if msgs, ok := body["messages"].([]any); ok {
+			gotRawMessages = msgs
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"seen"}}]}` + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	// Tiny valid PNG (1x1)
+	imgPath := filepath.Join(t.TempDir(), "pic.png")
+	pngBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
+	if err := os.WriteFile(imgPath, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := New(Config{})
+	d.SetTargetsFunc(func() []Target {
+		return []Target{{ID: "dep_v", Name: "Vision", ModelID: "vision-model", BaseURL: srv.URL + "/v1", Source: "deploy"}}
+	})
+	ctx := context.Background()
+	res, err := d.NewSession(ctx, "/tmp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No thought level needed for the payload shape assertion.
+	if err := d.Prompt(ctx, res.NativeSessionID, "/tmp", driver.PromptInput{
+		Text: "这是什么？",
+		Attachments: []driver.Attachment{{
+			Path: imgPath, Name: "pic.png", MimeType: "image/png",
+		}},
+	}, func(driver.UnifiedEvent) {}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+
+	mu.Lock()
+	msgs := gotRawMessages
+	mu.Unlock()
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	msg, _ := msgs[0].(map[string]any)
+	if msg["role"] != "user" {
+		t.Fatalf("role = %v", msg["role"])
+	}
+	parts, ok := msg["content"].([]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("content parts = %#v (want text + image_url)", msg["content"])
+	}
+	first, _ := parts[0].(map[string]any)
+	if first["type"] != "text" || first["text"] != "这是什么？" {
+		t.Fatalf("text part = %#v", first)
+	}
+	second, _ := parts[1].(map[string]any)
+	if second["type"] != "image_url" {
+		t.Fatalf("image part = %#v", second)
+	}
+	imgObj, _ := second["image_url"].(map[string]any)
+	url, _ := imgObj["url"].(string)
+	if !strings.HasPrefix(url, "data:image/png;base64,") {
+		t.Fatalf("image url = %q", url)
+	}
+	gotChat = recordedRequest{}
+	_ = gotChat
+}
+
+func TestChatDriverNonImageAttachmentInline(t *testing.T) {
+	srv, reqs, mu := newFakeUpstream(t, "ok")
+	d := New(Config{})
+	d.SetTargetsFunc(func() []Target { return []Target{targetFromServer(srv, "m")} })
+	ctx := context.Background()
+	res, _ := d.NewSession(ctx, "/tmp", nil)
+	docPath := filepath.Join(t.TempDir(), "notes.txt")
+	_ = os.WriteFile(docPath, []byte("hi"), 0o644)
+	if err := d.Prompt(ctx, res.NativeSessionID, "/tmp", driver.PromptInput{
+		Text:        "看看这个文件",
+		Attachments: []driver.Attachment{{Path: docPath, Name: "notes.txt", MimeType: "text/plain"}},
+	}, func(driver.UnifiedEvent) {}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	req := (*reqs)[0]
+	mu.Unlock()
+	if len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Content, "[附件: notes.txt]") {
+		t.Fatalf("inline attachment message = %+v", req.Messages)
+	}
+}

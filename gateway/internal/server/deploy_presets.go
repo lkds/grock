@@ -60,6 +60,8 @@ type DeployPreset struct {
 	GGUFRepo       string   `json:"ggufRepo,omitempty"`
 	GGUFFiles      []string `json:"ggufFiles,omitempty"`
 	GGUFSizes      []int64  `json:"-"`
+	MMProjFile     string   `json:"mmprojFile,omitempty"`
+	MMProjSize     int64    `json:"-"`
 	LlamaExtraArgs []string `json:"-"`
 }
 
@@ -139,6 +141,8 @@ var deployPresets = []DeployPreset{
 		GGUFRepo:    "mradermacher/Huihui-Qwen3.5-4B-abliterated-GGUF",
 		GGUFFiles:   []string{"Huihui-Qwen3.5-4B-abliterated.Q4_K_M.gguf"},
 		GGUFSizes:   []int64{2707514688},
+		MMProjFile:  "Huihui-Qwen3.5-4B-abliterated.mmproj-Q8_0.gguf",
+		MMProjSize:  366894720,
 	},
 	{
 		ID:          "qwen3.5-9b-abliterated-gguf",
@@ -153,6 +157,8 @@ var deployPresets = []DeployPreset{
 		GGUFRepo:    "mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF",
 		GGUFFiles:   []string{"Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"},
 		GGUFSizes:   []int64{5627045248},
+		MMProjFile:  "Huihui-Qwen3.5-9B-abliterated.mmproj-Q8_0.gguf",
+		MMProjSize:  624229760,
 	},
 	{
 		ID:          "qwen4-35b-a3b-abliterated",
@@ -170,6 +176,8 @@ var deployPresets = []DeployPreset{
 			"UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf",
 		},
 		GGUFSizes:             []int64{20516282464, 11520258240},
+		MMProjFile:            "mmproj-BF16.gguf",
+		MMProjSize:            902822144,
 		ReasoningLevels:       []string{"low", "high", "xhigh"},
 		DefaultReasoningLevel: "high",
 		LlamaExtraArgs: []string{

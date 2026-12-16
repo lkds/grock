@@ -163,3 +163,25 @@ class LlamaRunnerTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
         finally:
             os.remove(path)
+
+
+class LlamaMultimodalTests(unittest.TestCase):
+    def test_mmproj_args_and_remote_files(self):
+        spec = {
+            "session_name": "studio-llm-test",
+            "gpu_type": "T4",
+            "model_id": "qwen3.5-9b-abliterated",
+            "gguf_repo": "mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF",
+            "gguf_files": ["Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"],
+            "gguf_sizes": [5627045248],
+            "mmproj_file": "Huihui-Qwen3.5-9B-abliterated.mmproj-Q8_0.gguf",
+            "mmproj_size": 624229760,
+            "max_model_len": 32768,
+            "port": 8000,
+        }
+        args = lr.build_llama_server_args(spec, "/content/grock_models/x/main.gguf")
+        joined = " ".join(args)
+        self.assertIn("--mmproj /content/grock_models/x/Huihui-Qwen3.5-9B-abliterated.mmproj-Q8_0.gguf", joined)
+        script = lr.build_remote_llama_script(spec, {"tag": "b13360", "llama_url": "https://x/l.tar.gz", "cudart_url": ""})
+        self.assertIn("Huihui-Qwen3.5-9B-abliterated.mmproj-Q8_0.gguf", script)
+        self.assertIn("--mmproj", script)

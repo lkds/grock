@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,6 +36,9 @@ const (
 	maxHistoryChars    = 48000
 	maxResponseBytes   = 64 << 10
 	capsCacheTTL       = 30 * time.Second
+
+	maxAttachmentImages     = 4
+	maxAttachmentImageBytes = 10 << 20
 )
 
 // Target describes one ready local model deployment that chat sessions can
@@ -482,16 +486,27 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	if emit == nil {
 		emit = func(driver.UnifiedEvent) {}
 	}
-	text := strings.TrimSpace(input.Text)
-	if text == "" && len(input.Attachments) == 0 {
+	rawText := strings.TrimSpace(input.Text)
+	if rawText == "" && len(input.Attachments) == 0 {
 		return driver.ErrEmptyPrompt
 	}
-	if text == "" {
-		text = "请查看以下附件。"
+	userContent, cerr := buildUserContent(rawText, input.Attachments)
+	if cerr != nil {
+		return cerr
+	}
+	// Text-only history entry (images are sent on this turn only).
+	historyText := rawText
+	if historyText == "" {
+		historyText = "请查看以下图片。"
 	}
 	for _, att := range input.Attachments {
+		if !strings.HasPrefix(attachmentMime(att), "image/") {
+			continue
+		}
 		if name := strings.TrimSpace(att.Name); name != "" {
-			text += "\n\n[附件: " + name + "]"
+			historyText += "\n[图片: " + name + "]"
+		} else {
+			historyText += "\n[图片]"
 		}
 	}
 
@@ -519,8 +534,16 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	if !found {
 		target = targets[0]
 	}
-	history = append(history, message{Role: "user", Content: text})
+	history = append(history, message{Role: "user", Content: historyText})
 	trimmed := trimHistory(history)
+	apiMessages := make([]any, 0, len(trimmed))
+	for i, m := range trimmed {
+		if i == len(trimmed)-1 && m.Role == "user" {
+			apiMessages = append(apiMessages, map[string]any{"role": "user", "content": userContent})
+			continue
+		}
+		apiMessages = append(apiMessages, m)
+	}
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	d.mu.Lock()
@@ -535,7 +558,7 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 
 	payload := map[string]any{
 		"model":    target.ModelID,
-		"messages": trimmed,
+		"messages": apiMessages,
 		"stream":   true,
 	}
 	if target.Source != "external" {
@@ -723,4 +746,84 @@ func (d *Driver) saveStateLocked() {
 	if err := os.Rename(tmp, path); err != nil {
 		d.cfg.Logger.Printf("chat: rename state: %v", err)
 	}
+}
+
+// ---- multimodal helpers ---------------------------------------------------
+
+// attachmentMime resolves an uploaded attachment's MIME type, falling back to
+// its file extension when the browser sent application/octet-stream.
+func attachmentMime(att driver.Attachment) string {
+	if m := strings.ToLower(strings.TrimSpace(att.MimeType)); m != "" && m != "application/octet-stream" {
+		return m
+	}
+	switch strings.ToLower(filepath.Ext(att.Path)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	}
+	return ""
+}
+
+// buildUserContent renders the user turn as plain text or, when image
+// attachments are present, as OpenAI-compatible multimodal content parts
+// (text + image_url data URLs). Text-only attachments are noted inline.
+func buildUserContent(text string, attachments []driver.Attachment) (any, error) {
+	var images []driver.Attachment
+	var notes []string
+	for _, att := range attachments {
+		if strings.HasPrefix(attachmentMime(att), "image/") {
+			images = append(images, att)
+			continue
+		}
+		name := strings.TrimSpace(att.Name)
+		if name == "" {
+			name = filepath.Base(att.Path)
+		}
+		if name != "" {
+			notes = append(notes, "[附件: "+name+"]")
+		}
+	}
+	if len(images) == 0 {
+		clean := strings.TrimSpace(text)
+		if len(notes) > 0 {
+			if clean != "" {
+				clean += "\n\n"
+			}
+			clean += strings.Join(notes, "\n")
+		}
+		return clean, nil
+	}
+	if len(images) > maxAttachmentImages {
+		return nil, fmt.Errorf("chat: 一次最多发送 %d 张图片", maxAttachmentImages)
+	}
+	parts := make([]map[string]any, 0, len(images)+2)
+	if strings.TrimSpace(text) != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": text})
+	}
+	for _, img := range images {
+		data, err := os.ReadFile(img.Path)
+		if err != nil {
+			return nil, fmt.Errorf("chat: 读取图片附件失败（%s）: %w", img.Name, err)
+		}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("chat: 图片附件为空（%s）", img.Name)
+		}
+		if len(data) > maxAttachmentImageBytes {
+			return nil, fmt.Errorf("chat: 图片 %s 超过 10MB 上限", img.Name)
+		}
+		dataURL := "data:" + attachmentMime(img) + ";base64," + base64.StdEncoding.EncodeToString(data)
+		parts = append(parts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]any{"url": dataURL},
+		})
+	}
+	if len(notes) > 0 {
+		parts = append(parts, map[string]any{"type": "text", "text": strings.Join(notes, "\n")})
+	}
+	return parts, nil
 }

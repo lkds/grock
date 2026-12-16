@@ -392,3 +392,20 @@ func TestDeploySpecBuildingForEngines(t *testing.T) {
 		t.Fatalf("qwen3.5-9b gguf on T4 should be valid: %v", err)
 	}
 }
+
+func TestDeploySpecCarriesVisionProjector(t *testing.T) {
+	for _, id := range []string{"qwen3.5-4b-abliterated-gguf", "qwen3.5-9b-abliterated-gguf", "qwen4-35b-a3b-abliterated"} {
+		preset, ok := findDeployPreset(id)
+		if !ok {
+			t.Fatalf("preset %s missing", id)
+		}
+		dep := ModelDeployment{ID: "dep_" + id, Name: id, PresetID: id, ModelID: preset.ModelID, GPUType: "L4", SessionName: "studio-llm-" + id}
+		spec, err := buildDeploySpec(dep, preset)
+		if err != nil {
+			t.Fatalf("%s spec: %v", id, err)
+		}
+		if spec["mmproj_file"] == "" || spec["mmproj_size"].(int64) <= 0 {
+			t.Fatalf("%s missing mmproj in spec: %+v", id, spec)
+		}
+	}
+}
