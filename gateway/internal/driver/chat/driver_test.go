@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +18,11 @@ import (
 )
 
 type recordedRequest struct {
-	Model    string    `json:"model"`
-	Stream   bool      `json:"stream"`
-	Messages []message `json:"messages"`
+	Model              string         `json:"model"`
+	Stream             bool           `json:"stream"`
+	Messages           []message      `json:"messages"`
+	ReasoningEffort    string         `json:"reasoning_effort,omitempty"`
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
 }
 
 func newFakeUpstream(t *testing.T, content string) (*httptest.Server, *[]recordedRequest, *sync.Mutex) {
@@ -82,11 +85,21 @@ func TestChatDriverSessionConfigAndModelSwitch(t *testing.T) {
 	if err := json.Unmarshal(res.ConfigOptions, &opts); err != nil {
 		t.Fatalf("decode options: %v", err)
 	}
-	if len(opts) != 1 || opts[0].ID != "model" || opts[0].CurrentValue != "dep_a" || len(opts[0].Options) != 2 {
+	if len(opts) != 2 || opts[0].ID != "model" || opts[0].CurrentValue != "dep_a" || len(opts[0].Options) != 2 {
 		t.Fatalf("config options = %+v", opts)
 	}
 	if opts[0].Options[1].Name != "Model B · L4" {
 		t.Fatalf("option name = %q", opts[0].Options[1].Name)
+	}
+	if opts[1].ID != "thought_level" || opts[1].CurrentValue != "auto" {
+		t.Fatalf("thought option = %+v", opts[1])
+	}
+	var thoughtVals []string
+	for _, c := range opts[1].Options {
+		thoughtVals = append(thoughtVals, c.Value)
+	}
+	if !slices.Contains(thoughtVals, "auto") || !slices.Contains(thoughtVals, "off") {
+		t.Fatalf("thought choices = %v", thoughtVals)
 	}
 
 	updated, err := d.SetConfigOption(ctx, res.NativeSessionID, "model", "dep_b")
@@ -182,7 +195,12 @@ func TestChatDriverPromptStreamsAndKeepsHistory(t *testing.T) {
 func TestChatDriverCancelAndNoTargets(t *testing.T) {
 	// Upstream that blocks until the request context is cancelled.
 	blocked := make(chan struct{})
+	var closeOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)
 		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"))
@@ -190,7 +208,7 @@ func TestChatDriverCancelAndNoTargets(t *testing.T) {
 			fl.Flush()
 		}
 		<-r.Context().Done()
-		close(blocked)
+		closeOnce.Do(func() { close(blocked) })
 	}))
 	defer srv.Close()
 
@@ -291,4 +309,138 @@ func TestChatDriverLive(t *testing.T) {
 		t.Fatalf("empty reply (thought=%v)", sawThought)
 	}
 	fmt.Printf("live reply: %q (thought=%v)\n", strings.TrimSpace(text.String()), sawThought)
+
+	// Turning thinking off must skip the thought stream.
+	if _, err := d.SetConfigOption(ctx, res.NativeSessionID, "thought_level", "off"); err != nil {
+		t.Fatalf("set thought off: %v", err)
+	}
+	text.Reset()
+	sawThought = false
+	if err := d.Prompt(ctx, res.NativeSessionID, "/tmp", driver.PromptInput{Text: "Reply with exactly: OK"}, emit); err != nil {
+		t.Fatalf("live prompt (off): %v", err)
+	}
+	if sawThought {
+		t.Fatalf("thinking=off still produced thought deltas")
+	}
+	if strings.TrimSpace(text.String()) == "" {
+		t.Fatalf("empty reply with thinking off")
+	}
+	fmt.Printf("live reply (thinking off): %q\n", strings.TrimSpace(text.String()))
+}
+
+func TestChatDriverThoughtLevels(t *testing.T) {
+	// Upstream advertises reasoning-effort levels (like Qwen4's template).
+	var mu sync.Mutex
+	var got []recordedRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/props" {
+			_, _ = w.Write([]byte(`{"chat_template_caps":{"supports_reasoning_effort":true,"reasoning_effort_levels":["low","high","xhigh"]}}`))
+			return
+		}
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req recordedRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"ok"}}]}` + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	d := New(Config{})
+	target := targetFromServer(srv, "qwen4-test")
+	d.SetTargetsFunc(func() []Target { return []Target{target} })
+	ctx := context.Background()
+	res, err := d.NewSession(ctx, "/tmp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opts []struct {
+		ID           string `json:"id"`
+		CurrentValue string `json:"currentValue"`
+		Options      []struct {
+			Value string `json:"value"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(res.ConfigOptions, &opts); err != nil {
+		t.Fatal(err)
+	}
+	var vals []string
+	for _, c := range opts[1].Options {
+		vals = append(vals, c.Value)
+	}
+	if !slices.Contains(vals, "low") || !slices.Contains(vals, "high") || !slices.Contains(vals, "xhigh") || slices.Contains(vals, "medium") {
+		t.Fatalf("thought choices = %v, want low/high/xhigh (+auto/off)", vals)
+	}
+
+	// "off" -> chat_template_kwargs.enable_thinking=false
+	if _, err := d.SetConfigOption(ctx, res.NativeSessionID, "thought_level", "off"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Prompt(ctx, res.NativeSessionID, "/tmp", driver.PromptInput{Text: "hi"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	last := got[len(got)-1]
+	mu.Unlock()
+	if last.ReasoningEffort != "" {
+		t.Fatalf("off sent reasoning_effort=%q", last.ReasoningEffort)
+	}
+	if v, _ := last.ChatTemplateKwargs["enable_thinking"].(bool); v != false {
+		t.Fatalf("off chat_template_kwargs = %+v", last.ChatTemplateKwargs)
+	}
+
+	// "high" -> reasoning_effort=high
+	if _, err := d.SetConfigOption(ctx, res.NativeSessionID, "thought_level", "high"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Prompt(ctx, res.NativeSessionID, "/tmp", driver.PromptInput{Text: "hi again"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	last = got[len(got)-1]
+	mu.Unlock()
+	if last.ReasoningEffort != "high" {
+		t.Fatalf("reasoning_effort = %q, want high", last.ReasoningEffort)
+	}
+
+	// Unsupported level ("medium") clamps to auto.
+	updated, err := d.SetConfigOption(ctx, res.NativeSessionID, "thought_level", "medium")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updated), `"currentValue":"auto"`) {
+		t.Fatalf("clamped options = %s", updated)
+	}
+}
+
+func TestChatDriverThoughtChoicesFallbackWithoutProps(t *testing.T) {
+	srv, _, _ := newFakeUpstream(t, "hi")
+	d := New(Config{})
+	target := targetFromServer(srv, "qwen3.5-test")
+	d.SetTargetsFunc(func() []Target { return []Target{target} })
+	raw, err := d.DefaultConfigOptions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opts []struct {
+		ID      string `json:"id"`
+		Options []struct {
+			Value string `json:"value"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		t.Fatal(err)
+	}
+	var vals []string
+	for _, c := range opts[1].Options {
+		vals = append(vals, c.Value)
+	}
+	if len(vals) != 2 || !slices.Contains(vals, "auto") || !slices.Contains(vals, "off") {
+		t.Fatalf("fallback thought choices = %v, want auto/off only", vals)
+	}
 }

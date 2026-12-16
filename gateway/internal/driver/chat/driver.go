@@ -19,16 +19,22 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"grock/gateway/internal/driver"
 )
 
 const (
-	ConfigModel = "model"
+	ConfigModel        = "model"
+	ConfigThoughtLevel = "thought_level"
+
+	ThoughtAuto = "auto"
+	ThoughtOff  = "off"
 
 	maxHistoryMessages = 60
 	maxHistoryChars    = 48000
 	maxResponseBytes   = 64 << 10
+	capsCacheTTL       = 30 * time.Second
 )
 
 // Target describes one ready local model deployment that chat sessions can
@@ -61,6 +67,7 @@ type message struct {
 type sessionData struct {
 	Messages []message `json:"messages"`
 	Model    string    `json:"model,omitempty"`
+	Thought  string    `json:"thought,omitempty"`
 }
 
 type stateFile struct {
@@ -77,6 +84,15 @@ type Driver struct {
 	cancels  map[string]context.CancelFunc
 	loaded   bool
 	closed   bool
+
+	capsMu    sync.Mutex
+	capsCache map[string]reasoningCaps
+}
+
+type reasoningCaps struct {
+	supportsEffort bool
+	levels         []string
+	fetchedAt      time.Time
 }
 
 // New returns a chat driver.
@@ -85,9 +101,10 @@ func New(cfg Config) *Driver {
 		cfg.Logger = log.New(io.Discard, "", 0)
 	}
 	return &Driver{
-		cfg:      cfg,
-		sessions: make(map[string]*sessionData),
-		cancels:  make(map[string]context.CancelFunc),
+		cfg:       cfg,
+		sessions:  make(map[string]*sessionData),
+		cancels:   make(map[string]context.CancelFunc),
+		capsCache: make(map[string]reasoningCaps),
 	}
 }
 
@@ -157,10 +174,11 @@ func (d *Driver) findTarget(id string) (Target, bool) {
 	return Target{}, false
 }
 
-func (d *Driver) buildConfigOptions(current string) json.RawMessage {
+func (d *Driver) buildConfigOptions(currentModel, currentThought string) json.RawMessage {
 	targets := d.listTargets()
 	choices := make([]map[string]any, 0, len(targets))
-	valid := ""
+	validModel := ""
+	var selected Target
 	for _, t := range targets {
 		label := strings.TrimSpace(t.Name)
 		if label == "" {
@@ -175,21 +193,35 @@ func (d *Driver) buildConfigOptions(current string) json.RawMessage {
 			"name":        label,
 			"description": desc,
 		})
-		if t.ID == current {
-			valid = t.ID
+		if t.ID == currentModel {
+			validModel = t.ID
+			selected = t
 		}
 	}
-	if valid == "" && len(targets) > 0 {
-		valid = targets[0].ID
+	if validModel == "" && len(targets) > 0 {
+		validModel = targets[0].ID
+		selected = targets[0]
 	}
 	opts := []map[string]any{{
 		"id":           ConfigModel,
 		"name":         "Model",
 		"category":     ConfigModel,
 		"type":         "select",
-		"currentValue": valid,
+		"currentValue": validModel,
 		"options":      choices,
 	}}
+	if len(targets) > 0 {
+		thoughtChoices := d.thoughtChoicesFor(selected)
+		thought := d.clampThought(selected, currentThought)
+		opts = append(opts, map[string]any{
+			"id":           ConfigThoughtLevel,
+			"name":         "Thinking Level",
+			"category":     ConfigThoughtLevel,
+			"type":         "select",
+			"currentValue": thought,
+			"options":      thoughtChoices,
+		})
+	}
 	raw, err := json.Marshal(opts)
 	if err != nil {
 		return json.RawMessage(`[]`)
@@ -197,9 +229,111 @@ func (d *Driver) buildConfigOptions(current string) json.RawMessage {
 	return raw
 }
 
+// thoughtChoicesFor exposes an "auto/off" switch on every deployment and, when
+// the served chat template advertises reasoning-effort levels (e.g. Qwen4
+// supports low/high/xhigh), adds those levels too.
+func (d *Driver) thoughtChoicesFor(target Target) []map[string]any {
+	choices := []map[string]any{
+		{"value": ThoughtAuto, "name": "自动（默认）", "description": "使用模型默认的思考行为"},
+		{"value": ThoughtOff, "name": "关闭思考", "description": "跳过思考过程，直接回答（更快）"},
+	}
+	caps := d.reasoningCaps(target)
+	if caps.supportsEffort {
+		labels := map[string]string{
+			"minimal": "极简",
+			"low":     "低",
+			"medium":  "中",
+			"high":    "高",
+			"xhigh":   "极高",
+			"max":     "最大",
+		}
+		for _, lv := range caps.levels {
+			label := labels[lv]
+			if label == "" {
+				label = lv
+			}
+			choices = append(choices, map[string]any{
+				"value":       lv,
+				"name":        label,
+				"description": "推理强度：" + lv,
+			})
+		}
+	}
+	return choices
+}
+
+// clampThought returns a valid thought value for the target.
+func (d *Driver) clampThought(target Target, want string) string {
+	v := strings.ToLower(strings.TrimSpace(want))
+	if v == "" || v == ThoughtAuto || v == "default" {
+		return ThoughtAuto
+	}
+	if v == ThoughtOff || v == "none" {
+		return ThoughtOff
+	}
+	caps := d.reasoningCaps(target)
+	if caps.supportsEffort {
+		for _, lv := range caps.levels {
+			if lv == v {
+				return v
+			}
+		}
+	}
+	return ThoughtAuto
+}
+
+// reasoningCaps queries llama-server's /props chat_template_caps once per TTL.
+// vLLM endpoints (no /props) fall back to auto/off only.
+func (d *Driver) reasoningCaps(target Target) reasoningCaps {
+	root := strings.TrimSuffix(strings.TrimRight(target.BaseURL, "/"), "/v1")
+	if root == "" {
+		return reasoningCaps{}
+	}
+	d.capsMu.Lock()
+	if c, ok := d.capsCache[root]; ok && time.Since(c.fetchedAt) < capsCacheTTL {
+		d.capsMu.Unlock()
+		return c
+	}
+	d.capsMu.Unlock()
+
+	caps := reasoningCaps{fetchedAt: time.Now()}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/props", nil)
+	if err == nil {
+		client := d.cfg.HTTPClient
+		if client == nil {
+			client = &http.Client{Timeout: 2 * time.Second}
+		}
+		if resp, err := client.Do(req); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var props struct {
+					ChatTemplateCaps struct {
+						SupportsReasoningEffort bool     `json:"supports_reasoning_effort"`
+						ReasoningEffortLevels   []string `json:"reasoning_effort_levels"`
+					} `json:"chat_template_caps"`
+				}
+				if json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&props) == nil {
+					caps.supportsEffort = props.ChatTemplateCaps.SupportsReasoningEffort
+					for _, lv := range props.ChatTemplateCaps.ReasoningEffortLevels {
+						if lv = strings.ToLower(strings.TrimSpace(lv)); lv != "" {
+							caps.levels = append(caps.levels, lv)
+						}
+					}
+				}
+			}
+		}
+	}
+	d.capsMu.Lock()
+	d.capsCache[root] = caps
+	d.capsMu.Unlock()
+	return caps
+}
+
 // DefaultConfigOptions implements driver.DefaultConfigProvider.
 func (d *Driver) DefaultConfigOptions(ctx context.Context) (json.RawMessage, error) {
-	return d.buildConfigOptions(""), nil
+	return d.buildConfigOptions("", ""), nil
 }
 
 // ConfigOptionsFor implements driver.DynamicConfigProvider so the model picker
@@ -210,7 +344,7 @@ func (d *Driver) ConfigOptionsFor(ctx context.Context, query driver.ConfigOption
 			return nil, err
 		}
 	}
-	return d.buildConfigOptions(""), nil
+	return d.buildConfigOptions("", ""), nil
 }
 
 func newNativeID() string {
@@ -236,7 +370,7 @@ func (d *Driver) NewSession(ctx context.Context, cwd string, opts map[string]any
 	d.mu.Unlock()
 	return &driver.SessionInitResult{
 		NativeSessionID: id,
-		ConfigOptions:   d.buildConfigOptions(model),
+		ConfigOptions:   d.buildConfigOptions(model, ThoughtAuto),
 	}, nil
 }
 
@@ -254,37 +388,68 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 		d.sessions[id] = sess
 		d.saveStateLocked()
 	}
-	model := sess.Model
+	model, thought := sess.Model, sess.Thought
 	d.mu.Unlock()
 	return &driver.SessionInitResult{
 		NativeSessionID: id,
-		ConfigOptions:   d.buildConfigOptions(model),
+		ConfigOptions:   d.buildConfigOptions(model, thought),
 	}, nil
 }
 
-// SetConfigOption implements driver.AgentDriver (only the model selector).
+// SetConfigOption implements driver.AgentDriver (model + thinking level).
 func (d *Driver) SetConfigOption(ctx context.Context, nativeSessionID, configID, value string) (json.RawMessage, error) {
 	cfgID := strings.ToLower(strings.TrimSpace(configID))
-	if cfgID != ConfigModel && cfgID != "model_id" {
+	val := strings.TrimSpace(value)
+	switch cfgID {
+	case ConfigModel, "model_id":
+		if val != "" {
+			if _, ok := d.findTarget(val); !ok {
+				return nil, fmt.Errorf("chat: unknown model %q (no ready deployment)", val)
+			}
+		}
+		d.mu.Lock()
+		d.loadStateLocked()
+		sess, ok := d.sessions[nativeSessionID]
+		if !ok {
+			sess = &sessionData{}
+			d.sessions[nativeSessionID] = sess
+		}
+		sess.Model = val
+		model, thought := sess.Model, sess.Thought
+		d.saveStateLocked()
+		d.mu.Unlock()
+		return d.buildConfigOptions(model, thought), nil
+	case ConfigThoughtLevel, "reasoning_effort", "thought":
+		d.mu.Lock()
+		d.loadStateLocked()
+		sess, ok := d.sessions[nativeSessionID]
+		if !ok {
+			sess = &sessionData{}
+			d.sessions[nativeSessionID] = sess
+		}
+		model := sess.Model
+		d.mu.Unlock()
+		target, ok := d.findTarget(model)
+		if !ok {
+			if targets := d.listTargets(); len(targets) > 0 {
+				target = targets[0]
+			}
+		}
+		thought := d.clampThought(target, val)
+		d.mu.Lock()
+		d.loadStateLocked()
+		sess = d.sessions[nativeSessionID]
+		if sess == nil {
+			sess = &sessionData{}
+			d.sessions[nativeSessionID] = sess
+		}
+		sess.Thought = thought
+		d.saveStateLocked()
+		d.mu.Unlock()
+		return d.buildConfigOptions(model, thought), nil
+	default:
 		return nil, fmt.Errorf("chat: unsupported config option %q", configID)
 	}
-	val := strings.TrimSpace(value)
-	if val != "" {
-		if _, ok := d.findTarget(val); !ok {
-			return nil, fmt.Errorf("chat: unknown model %q (no ready deployment)", val)
-		}
-	}
-	d.mu.Lock()
-	d.loadStateLocked()
-	sess, ok := d.sessions[nativeSessionID]
-	if !ok {
-		sess = &sessionData{}
-		d.sessions[nativeSessionID] = sess
-	}
-	sess.Model = val
-	d.saveStateLocked()
-	d.mu.Unlock()
-	return d.buildConfigOptions(val), nil
 }
 
 // RespondPermission implements driver.AgentDriver (chat has no permissions).
@@ -333,6 +498,7 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 		d.sessions[nativeSessionID] = sess
 	}
 	modelID := sess.Model
+	thought := sess.Thought
 	history := append([]message(nil), sess.Messages...)
 	d.mu.Unlock()
 
@@ -362,6 +528,14 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 		"model":    target.ModelID,
 		"messages": trimmed,
 		"stream":   true,
+	}
+	switch strings.ToLower(strings.TrimSpace(thought)) {
+	case "", ThoughtAuto, "default":
+		// model default thinking behavior
+	case ThoughtOff, "none":
+		payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+	default:
+		payload["reasoning_effort"] = strings.ToLower(strings.TrimSpace(thought))
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

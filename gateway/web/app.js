@@ -2153,6 +2153,8 @@ function choiceFor(group) {
 
 function thoughtLabel(value) {
   const v = String(value || '').toLowerCase();
+  if (v === 'off' || v === 'none') return '关闭';
+  if (v === 'auto' || v === 'default') return '默认';
   const hit = THOUGHT.find((t) => t.value === v);
   return hit ? hit.label : (value || '默认');
 }
