@@ -28,3 +28,7 @@ android/*.p12
 # Go gateway build artifacts & local test fixtures
 gateway/devfixture
 gateway/grock-gateway
+
+# Python bytecode
+__pycache__/
+*.pyc

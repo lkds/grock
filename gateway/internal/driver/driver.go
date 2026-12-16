@@ -214,6 +214,20 @@ type DefaultConfigProvider interface {
 	DefaultConfigOptions(ctx context.Context) (json.RawMessage, error)
 }
 
+// ConfigOptionsQuery parameterizes a live configOptions lookup for drivers
+// that support per-provider model catalogs or explicit remote refreshes.
+type ConfigOptionsQuery struct {
+	Provider string
+	Refresh  bool
+}
+
+// DynamicConfigProvider is an optional extension of DefaultConfigProvider
+// supporting provider-scoped lookups and explicit remote model refresh.
+type DynamicConfigProvider interface {
+	DefaultConfigProvider
+	ConfigOptionsFor(ctx context.Context, query ConfigOptionsQuery) (json.RawMessage, error)
+}
+
 // NativeSessionInfo is one session discovered on the agent's own disk.
 type NativeSessionInfo struct {
 	NativeSessionID string `json:"nativeSessionId"`

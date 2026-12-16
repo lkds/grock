@@ -151,7 +151,33 @@ func (s *Server) handleDriverConfigOptions(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	probe := isTruthy(r.URL.Query().Get("probe"))
+	refresh := isTruthy(r.URL.Query().Get("refresh")) || probe
+	providerParam := strings.TrimSpace(r.URL.Query().Get("provider"))
 	ctx := r.Context()
+
+	if dyn, ok := drv.(driver.DynamicConfigProvider); ok {
+		options, err := dyn.ConfigOptionsFor(ctx, driver.ConfigOptionsQuery{
+			Provider: providerParam,
+			Refresh:  refresh,
+		})
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "default config: "+err.Error())
+			return
+		}
+		if !hasConfigContent(options) {
+			options = json.RawMessage(`[]`)
+		}
+		options = s.decorateConfigOptions(id, options)
+		if providerParam == "" {
+			s.cacheDriverConfig(context.Background(), id, nil, nil, options)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"driverId":      id,
+			"configOptions": options,
+			"source":        "live",
+		})
+		return
+	}
 
 	if provider, ok := drv.(driver.DefaultConfigProvider); ok {
 		options, err := provider.DefaultConfigOptions(ctx)
@@ -396,10 +422,10 @@ func configOptionValueMap(raw json.RawMessage) map[string]string {
 }
 
 // orderedConfigOptionIDs sorts saved options into the deterministic replay
-// order: model -> thought/reason -> mode -> remaining ids alphabetically.
+// order: provider -> model -> thought/reason -> mode -> remaining ids alphabetically.
 func orderedConfigOptionIDs(entries []configOptionEntry) []configOptionEntry {
 	seen := make(map[string]bool, len(entries))
-	var model, thought, mode, rest []configOptionEntry
+	var provider, model, thought, mode, rest []configOptionEntry
 	for _, entry := range entries {
 		id := strings.TrimSpace(entry.ID)
 		if id == "" {
@@ -412,6 +438,8 @@ func orderedConfigOptionIDs(entries []configOptionEntry) []configOptionEntry {
 		seen[key] = true
 		entry.ID = id
 		switch {
+		case key == "provider" || key == "model_provider":
+			provider = append(provider, entry)
 		case key == "model":
 			model = append(model, entry)
 		case strings.Contains(key, "thought") || strings.Contains(key, "reason"):
@@ -426,6 +454,7 @@ func orderedConfigOptionIDs(entries []configOptionEntry) []configOptionEntry {
 		return strings.ToLower(rest[i].ID) < strings.ToLower(rest[j].ID)
 	})
 	out := make([]configOptionEntry, 0, len(entries))
+	out = append(out, provider...)
 	out = append(out, model...)
 	out = append(out, thought...)
 	out = append(out, mode...)

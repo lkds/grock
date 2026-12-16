@@ -2,16 +2,26 @@ package codex
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"grock/gateway/internal/driver"
 )
 
 // Standard config option ids exposed by the Codex driver. They match the agy
 // (ACP) driver so the mobile UI can render one uniform config surface.
 const (
+	ConfigProvider     = "provider"
 	ConfigModel        = "model"
 	ConfigThoughtLevel = "thought_level"
 	ConfigMode         = "mode"
@@ -19,6 +29,11 @@ const (
 	ModeFullAuto       = "full-auto"
 	ModeWorkspaceWrite = "workspace-write"
 	ModeReadOnly       = "read-only"
+
+	defaultRemoteModelsTTL = 5 * time.Minute
+	failedRemoteModelsTTL  = 30 * time.Second
+	remoteFetchTimeout     = 4 * time.Second
+	maxRemoteModelsBytes   = 2 << 20
 )
 
 // thoughtLevels is the fixed reasoning ladder advertised by Codex.
@@ -50,7 +65,43 @@ type modelSpec struct {
 	Default     string
 }
 
+// providerSpec describes one `[model_providers.<id>]` section in Codex's
+// config.toml.
+type providerSpec struct {
+	ID          string
+	Name        string
+	BaseURL     string
+	WireAPI     string
+	BearerToken string
+	EnvKey      string
+}
+
+// codexTOMLConfig captures the subset of ~/.codex/config.toml Grock needs.
+type codexTOMLConfig struct {
+	Model           string
+	ModelProvider   string
+	ReasoningEffort string
+	CatalogJSON     string
+	Providers       []providerSpec
+}
+
+type remoteModelCacheEntry struct {
+	models    []string
+	ok        bool
+	expiresAt time.Time
+}
+
+type resolvedCatalog struct {
+	providers       []providerSpec
+	defaultProvider string
+	activeProvider  string
+	models          []modelSpec
+	defaultModel    string
+	defaultThought  string
+}
+
 type sessionPrefs struct {
+	Provider     string `json:"provider,omitempty"`
 	Model        string `json:"model,omitempty"`
 	ThoughtLevel string `json:"thoughtLevel,omitempty"`
 	Mode         string `json:"mode,omitempty"`
@@ -72,7 +123,7 @@ type configOption struct {
 }
 
 // builtinModels is the graceful fallback when model-catalog.local.json is
-// missing or unreadable.
+// missing or unreadable and no remote provider model list is available.
 func builtinModels() []modelSpec {
 	return []modelSpec{
 		{Slug: "auto", DisplayName: "Auto", Description: "DashScope 自动选择模型", Default: "medium"},
@@ -133,22 +184,88 @@ func readModelCatalog(path string) ([]modelSpec, bool) {
 	return out, true
 }
 
-// parseTOMLStrings extracts top-level `key = "value"` pairs. Codex config.toml
-// is small and user-owned; a full TOML parser would be overkill for reading
-// the two keys the gateway needs (model, model_reasoning_effort).
-func parseTOMLStrings(data []byte) map[string]string {
-	out := make(map[string]string)
-	inTable := false
+func stripTOMLComment(s string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '#' {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func unquoteTOMLValue(val string) string {
+	val = stripTOMLComment(val)
+	if len(val) >= 2 {
+		if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
+			return val[1 : len(val)-1]
+		}
+	}
+	return val
+}
+
+// parseCodexConfig extracts top-level defaults and `[model_providers.<id>]`
+// sections from Codex's config.toml while keeping zero external dependencies.
+func parseCodexConfig(data []byte) codexTOMLConfig {
+	var cfg codexTOMLConfig
+	var rawOrder []string
+	rawProviders := make(map[string]*providerSpec)
+
+	section := ""
+	currentProvider := ""
+
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			inTable = true
-			continue
-		}
-		if inTable {
+			hdr := stripTOMLComment(line)
+			if strings.HasPrefix(hdr, "[[") {
+				section = hdr
+				currentProvider = ""
+				continue
+			}
+			if !strings.HasSuffix(hdr, "]") {
+				section = hdr
+				currentProvider = ""
+				continue
+			}
+			table := strings.TrimSpace(hdr[1 : len(hdr)-1])
+			section = table
+			currentProvider = ""
+			if strings.HasPrefix(table, "model_providers.") {
+				id := strings.TrimSpace(strings.TrimPrefix(table, "model_providers."))
+				id = unquoteTOMLValue(id)
+				// Ignore nested sub-tables like [model_providers.foo.http_headers].
+				if id != "" && !strings.Contains(id, ".") {
+					currentProvider = id
+					if _, exists := rawProviders[id]; !exists {
+						rawOrder = append(rawOrder, id)
+						rawProviders[id] = &providerSpec{ID: id}
+					}
+				}
+			}
 			continue
 		}
 		eq := strings.IndexByte(line, '=')
@@ -156,52 +273,381 @@ func parseTOMLStrings(data []byte) map[string]string {
 			continue
 		}
 		key := strings.TrimSpace(line[:eq])
-		val := strings.TrimSpace(line[eq+1:])
-		if i := strings.IndexByte(val, '#'); i >= 0 {
-			val = strings.TrimSpace(val[:i])
+		val := unquoteTOMLValue(strings.TrimSpace(line[eq+1:]))
+		if key == "" {
+			continue
 		}
-		if len(val) >= 2 {
-			if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
-				val = val[1 : len(val)-1]
+		if section == "" {
+			switch key {
+			case "model":
+				cfg.Model = val
+			case "model_provider":
+				cfg.ModelProvider = val
+			case "model_reasoning_effort":
+				cfg.ReasoningEffort = val
+			case "model_catalog_json":
+				cfg.CatalogJSON = val
+			}
+			continue
+		}
+		if currentProvider != "" {
+			p := rawProviders[currentProvider]
+			switch key {
+			case "name":
+				p.Name = val
+			case "base_url":
+				p.BaseURL = val
+			case "wire_api":
+				p.WireAPI = val
+			case "experimental_bearer_token":
+				p.BearerToken = val
+			case "env_key":
+				p.EnvKey = val
 			}
 		}
-		if key != "" {
-			out[key] = val
-		}
 	}
-	return out
+
+	for _, id := range rawOrder {
+		p := rawProviders[id]
+		// Only advertise real providers configured with a base_url; this ignores
+		// stub tables (e.g. test fixtures with `[model_providers.x]`) cleanly.
+		if strings.TrimSpace(p.BaseURL) == "" {
+			continue
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			p.Name = p.ID
+		}
+		cfg.Providers = append(cfg.Providers, *p)
+	}
+	return cfg
 }
 
-func readConfigTOML(path string) map[string]string {
+func readCodexConfig(path string) codexTOMLConfig {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return map[string]string{}
+		return codexTOMLConfig{}
 	}
-	return parseTOMLStrings(data)
+	return parseCodexConfig(data)
 }
 
-// resolveCatalog merges the local model catalog and config.toml defaults.
-func resolveCatalog(catalogPath, configPath string) ([]modelSpec, string, string) {
-	models, _ := readModelCatalog(catalogPath)
+func findProvider(providers []providerSpec, id string) (providerSpec, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return providerSpec{}, false
+	}
+	for _, p := range providers {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	for _, p := range providers {
+		if strings.EqualFold(p.ID, id) {
+			return p, true
+		}
+	}
+	return providerSpec{}, false
+}
+
+// isCodexChatModel filters out obvious non-coding media/embedding/rerank models
+// from OpenAI-compatible `/models` responses so Codex's picker stays focused on
+// chat & reasoning models while automatically picking up newly released LLMs.
+func isCodexChatModel(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	if low == "" {
+		return false
+	}
+	excludedTokens := []string{
+		"-image", "image-", "dall-e", "flux", "cogview", "sdxl", "stable-diffusion",
+		"-video", "video-", "happyhorse", "happywan", "-t2v", "-i2v", "-r2v", "sora", "kling", "vidu", "cogvideo",
+		"-audio", "audio-", "-asr", "-tts", "-realtime", "whisper", "cosyvoice", "paraformer", "sensevoice", "sambert", "speech",
+		"embedding", "rerank", "moderation", "decision-model", "-ocr", "ocr-", "-mt-", "translate",
+	}
+	for _, tok := range excludedTokens {
+		if strings.Contains(low, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Driver) providerBearerToken(p providerSpec) string {
+	if tok := strings.TrimSpace(p.BearerToken); tok != "" {
+		return tok
+	}
+	envKey := strings.TrimSpace(p.EnvKey)
+	if envKey == "" {
+		return ""
+	}
+	if d.cfg.Env != nil {
+		prefix := envKey + "="
+		for _, kv := range d.cfg.Env {
+			if strings.HasPrefix(kv, prefix) {
+				return strings.TrimSpace(strings.TrimPrefix(kv, prefix))
+			}
+		}
+		return ""
+	}
+	return strings.TrimSpace(os.Getenv(envKey))
+}
+
+func (d *Driver) remoteTTL() time.Duration {
+	if d.cfg.RemoteModelsTTL > 0 {
+		return d.cfg.RemoteModelsTTL
+	}
+	return defaultRemoteModelsTTL
+}
+
+func (d *Driver) httpClient() *http.Client {
+	if d.cfg.HTTPClient != nil {
+		return d.cfg.HTTPClient
+	}
+	return &http.Client{Timeout: remoteFetchTimeout}
+}
+
+// fetchRemoteModels queries `{base_url}/models` for the given provider with an
+// in-memory TTL cache. Failures never abort session operations; callers fall
+// back to the local model catalog.
+func (d *Driver) fetchRemoteModels(ctx context.Context, p providerSpec, forceRefresh bool) ([]string, bool) {
+	if d.cfg.DisableRemoteModels || strings.TrimSpace(p.BaseURL) == "" {
+		return nil, false
+	}
+	cacheKey := p.ID + "|" + strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+	now := time.Now()
+	if !forceRefresh {
+		d.remoteMu.Lock()
+		entry, found := d.remoteCache[cacheKey]
+		d.remoteMu.Unlock()
+		if found && now.Before(entry.expiresAt) {
+			if !entry.ok {
+				return nil, false
+			}
+			cp := append([]string(nil), entry.models...)
+			return cp, true
+		}
+	}
+
+	models, err := d.doFetchRemoteModels(ctx, p)
+	if err != nil {
+		d.cfg.Logger.Printf("codex: fetch remote models for %s (%s): %v", p.ID, p.BaseURL, err)
+		d.remoteMu.Lock()
+		if d.remoteCache == nil {
+			d.remoteCache = make(map[string]remoteModelCacheEntry)
+		}
+		// Keep previous successful list if we have one and this was not a
+		// forced refresh, otherwise short negative cache to avoid blocking.
+		if prev, ok := d.remoteCache[cacheKey]; ok && prev.ok && len(prev.models) > 0 && !forceRefresh {
+			prev.expiresAt = now.Add(failedRemoteModelsTTL)
+			d.remoteCache[cacheKey] = prev
+			cp := append([]string(nil), prev.models...)
+			d.remoteMu.Unlock()
+			return cp, true
+		}
+		d.remoteCache[cacheKey] = remoteModelCacheEntry{
+			ok:        false,
+			expiresAt: now.Add(failedRemoteModelsTTL),
+		}
+		d.remoteMu.Unlock()
+		return nil, false
+	}
+
+	d.remoteMu.Lock()
+	if d.remoteCache == nil {
+		d.remoteCache = make(map[string]remoteModelCacheEntry)
+	}
+	d.remoteCache[cacheKey] = remoteModelCacheEntry{
+		models:    append([]string(nil), models...),
+		ok:        true,
+		expiresAt: now.Add(d.remoteTTL()),
+	}
+	d.remoteMu.Unlock()
+	return models, true
+}
+
+func (d *Driver) doFetchRemoteModels(ctx context.Context, p providerSpec) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, remoteFetchTimeout)
+	defer cancel()
+
+	endpoint := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/") + "/models"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if tok := d.providerBearerToken(p); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := d.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteModelsBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(payload.Data))
+	out := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		id := strings.TrimSpace(item.ID)
+		if id == "" || seen[id] || !isCodexChatModel(id) {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no chat models returned by %s", endpoint)
+	}
+	return out, nil
+}
+
+// mergeProviderModels combines remote `/models` results with local catalog
+// metadata so newly released provider models appear automatically while local
+// display names and default reasoning levels are preserved.
+func mergeProviderModels(p *providerSpec, localCatalog []modelSpec, remoteIDs []string, remoteOK bool) []modelSpec {
+	if !remoteOK || len(remoteIDs) == 0 {
+		if len(localCatalog) > 0 {
+			return append([]modelSpec(nil), localCatalog...)
+		}
+		return builtinModels()
+	}
+
+	remoteSet := make(map[string]bool, len(remoteIDs))
+	for _, id := range remoteIDs {
+		remoteSet[id] = true
+	}
+
+	used := make(map[string]bool, len(remoteIDs))
+	merged := make([]modelSpec, 0, len(remoteIDs))
+
+	// Keep local catalog entries that exist on this provider in their curated order.
+	for _, m := range localCatalog {
+		if remoteSet[m.Slug] && !used[m.Slug] {
+			used[m.Slug] = true
+			merged = append(merged, m)
+		}
+	}
+
+	// Append newly discovered remote models deterministically ("auto" first if
+	// not already in local catalog, then alphabetical).
+	providerLabel := "Codex"
+	if p != nil && strings.TrimSpace(p.Name) != "" {
+		providerLabel = p.Name
+	}
+	extra := make([]string, 0, len(remoteIDs))
+	hasAuto := false
+	for _, id := range remoteIDs {
+		if used[id] {
+			continue
+		}
+		if id == "auto" {
+			hasAuto = true
+			continue
+		}
+		extra = append(extra, id)
+	}
+	sort.Strings(extra)
+	if hasAuto {
+		merged = append([]modelSpec{{
+			Slug:        "auto",
+			DisplayName: "auto",
+			Description: providerLabel + " model: auto",
+			Default:     "medium",
+		}}, merged...)
+	}
+	for _, id := range extra {
+		merged = append(merged, modelSpec{
+			Slug:        id,
+			DisplayName: id,
+			Description: providerLabel + " model: " + id,
+			Default:     "medium",
+		})
+	}
+	return merged
+}
+
+// resolveCatalogFor reads config.toml and model-catalog.local.json fresh on
+// every call and overlays the active provider's live `/models` list (cached
+// with a short TTL unless forceRefresh is true).
+func (d *Driver) resolveCatalogFor(ctx context.Context, providerOverride string, forceRefresh bool) resolvedCatalog {
+	localCatalog, _ := readModelCatalog(d.cfg.CatalogPath)
+	cfg := readCodexConfig(d.cfg.ConfigPath)
+
+	defaultProvider := ""
+	if p, ok := findProvider(cfg.Providers, cfg.ModelProvider); ok {
+		defaultProvider = p.ID
+	} else if len(cfg.Providers) > 0 {
+		defaultProvider = cfg.Providers[0].ID
+	}
+
+	activeProvider := defaultProvider
+	var activeSpec *providerSpec
+	if override := strings.TrimSpace(providerOverride); override != "" {
+		if p, ok := findProvider(cfg.Providers, override); ok {
+			activeProvider = p.ID
+			pCopy := p
+			activeSpec = &pCopy
+		}
+	}
+	if activeSpec == nil && activeProvider != "" {
+		if p, ok := findProvider(cfg.Providers, activeProvider); ok {
+			pCopy := p
+			activeSpec = &pCopy
+		}
+	}
+
+	var remoteIDs []string
+	remoteOK := false
+	if activeSpec != nil {
+		remoteIDs, remoteOK = d.fetchRemoteModels(ctx, *activeSpec, forceRefresh)
+	}
+	models := mergeProviderModels(activeSpec, localCatalog, remoteIDs, remoteOK)
 	if len(models) == 0 {
 		models = builtinModels()
 	}
-	toml := readConfigTOML(configPath)
-	defaultModel := strings.TrimSpace(toml["model"])
+
+	defaultModel := strings.TrimSpace(cfg.Model)
 	if defaultModel == "" {
 		defaultModel = models[0].Slug
-	}
-	foundDefault := false
-	for _, m := range models {
-		if m.Slug == defaultModel {
-			foundDefault = true
-			break
+	} else {
+		foundDefault := false
+		for _, m := range models {
+			if m.Slug == defaultModel {
+				foundDefault = true
+				break
+			}
+		}
+		if !foundDefault {
+			if remoteOK && activeProvider != "" && defaultProvider != "" && activeProvider != defaultProvider {
+				// Switched to another provider that doesn't host config.toml's
+				// global default model: pick the first valid model on that provider.
+				defaultModel = models[0].Slug
+			} else if !remoteOK {
+				models = append([]modelSpec{{Slug: defaultModel, DisplayName: defaultModel, Description: "config.toml 默认模型"}}, models...)
+			} else {
+				defaultModel = models[0].Slug
+			}
 		}
 	}
-	if !foundDefault {
-		models = append([]modelSpec{{Slug: defaultModel, DisplayName: defaultModel, Description: "config.toml 默认模型"}}, models...)
-	}
-	defaultThought := strings.ToLower(strings.TrimSpace(toml["model_reasoning_effort"]))
+
+	defaultThought := strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort))
 	if !validThoughtLevel(defaultThought) {
 		defaultThought = ""
 		for _, m := range models {
@@ -216,7 +662,15 @@ func resolveCatalog(catalogPath, configPath string) ([]modelSpec, string, string
 	if defaultThought == "" {
 		defaultThought = "high"
 	}
-	return models, defaultModel, defaultThought
+
+	return resolvedCatalog{
+		providers:       cfg.Providers,
+		defaultProvider: defaultProvider,
+		activeProvider:  activeProvider,
+		models:          models,
+		defaultModel:    defaultModel,
+		defaultThought:  defaultThought,
+	}
 }
 
 func validThoughtLevel(v string) bool {
@@ -254,18 +708,46 @@ func thoughtChoices() []configChoice {
 	}
 }
 
-// buildConfigOptions renders the three standard groups in the exact shape the
-// mobile UI already understands from the agy driver.
-func buildConfigOptions(models []modelSpec, prefs sessionPrefs) json.RawMessage {
+func providerChoices(providers []providerSpec) []configChoice {
+	choices := make([]configChoice, 0, len(providers))
+	for _, p := range providers {
+		desc := strings.TrimSpace(p.BaseURL)
+		if p.WireAPI != "" && desc != "" {
+			desc = desc + " (" + p.WireAPI + ")"
+		}
+		choices = append(choices, configChoice{
+			Value:       p.ID,
+			Name:        p.Name,
+			Description: desc,
+		})
+	}
+	return choices
+}
+
+// buildConfigOptions renders the config groups in the shape the mobile/web UI
+// understands. When config.toml defines one or more `[model_providers.*]` with
+// base_url, the provider selector is included ahead of model.
+func buildConfigOptions(providers []providerSpec, models []modelSpec, prefs sessionPrefs) json.RawMessage {
 	modelChoices := make([]configChoice, 0, len(models))
 	for _, m := range models {
 		modelChoices = append(modelChoices, configChoice{Value: m.Slug, Name: m.DisplayName, Description: m.Description})
 	}
-	opts := []configOption{
-		{ID: ConfigModel, Name: "Model", Category: ConfigModel, Type: "select", CurrentValue: prefs.Model, Options: modelChoices},
-		{ID: ConfigThoughtLevel, Name: "Thinking Level", Category: ConfigThoughtLevel, Type: "select", CurrentValue: prefs.ThoughtLevel, Options: thoughtChoices()},
-		{ID: ConfigMode, Name: "Mode", Category: ConfigMode, Type: "select", CurrentValue: prefs.Mode, Options: modeChoices()},
+	opts := make([]configOption, 0, 4)
+	if len(providers) > 0 {
+		opts = append(opts, configOption{
+			ID:           ConfigProvider,
+			Name:         "Provider",
+			Category:     ConfigProvider,
+			Type:         "select",
+			CurrentValue: prefs.Provider,
+			Options:      providerChoices(providers),
+		})
 	}
+	opts = append(opts,
+		configOption{ID: ConfigModel, Name: "Model", Category: ConfigModel, Type: "select", CurrentValue: prefs.Model, Options: modelChoices},
+		configOption{ID: ConfigThoughtLevel, Name: "Thinking Level", Category: ConfigThoughtLevel, Type: "select", CurrentValue: prefs.ThoughtLevel, Options: thoughtChoices()},
+		configOption{ID: ConfigMode, Name: "Mode", Category: ConfigMode, Type: "select", CurrentValue: prefs.Mode, Options: modeChoices()},
+	)
 	raw, err := json.Marshal(opts)
 	if err != nil {
 		return json.RawMessage(`[]`)
@@ -274,72 +756,37 @@ func buildConfigOptions(models []modelSpec, prefs sessionPrefs) json.RawMessage 
 }
 
 // DefaultConfigOptions implements driver.DefaultConfigProvider. It re-reads
-// the catalog and config.toml on every call so edits take effect without a
-// gateway restart.
+// the catalog and config.toml and fetches live provider models (TTL cached) so
+// edits and newly released models take effect without a gateway restart.
 func (d *Driver) DefaultConfigOptions(ctx context.Context) (json.RawMessage, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	models, defModel, defThought := resolveCatalog(d.cfg.CatalogPath, d.cfg.ConfigPath)
-	if len(models) == 0 {
-		models = builtinModels()
-	}
-	if defModel == "" {
-		defModel = models[0].Slug
-	}
-	if defThought == "" {
-		defThought = "high"
-	}
-	prefs := sessionPrefs{Model: defModel, ThoughtLevel: defThought, Mode: ModeFullAuto}
-	return buildConfigOptions(models, prefs), nil
+	return d.ConfigOptionsFor(ctx, driver.ConfigOptionsQuery{})
 }
 
-func (d *Driver) catalog() ([]modelSpec, string, string) {
-	d.catalogOnce.Do(func() {
-		d.models, d.defaultModel, d.defaultThought = resolveCatalog(d.cfg.CatalogPath, d.cfg.ConfigPath)
-		if len(d.models) == 0 {
-			d.models = builtinModels()
+// ConfigOptionsFor implements driver.DynamicConfigProvider, allowing callers to
+// query models for a specific provider or force a fresh remote `/models` pull.
+func (d *Driver) ConfigOptionsFor(ctx context.Context, query driver.ConfigOptionsQuery) (json.RawMessage, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if d.defaultModel == "" {
-			d.defaultModel = d.models[0].Slug
-		}
-		if d.defaultThought == "" {
-			d.defaultThought = "high"
-		}
-	})
-	return d.models, d.defaultModel, d.defaultThought
+	}
+	cat := d.resolveCatalogFor(ctx, query.Provider, query.Refresh)
+	prefs := sessionPrefs{
+		Provider:     cat.activeProvider,
+		Model:        cat.defaultModel,
+		ThoughtLevel: cat.defaultThought,
+		Mode:         ModeFullAuto,
+	}
+	return buildConfigOptions(cat.providers, cat.models, prefs), nil
 }
 
-// modelExists reports whether slug is advertised by the catalog.
-func (d *Driver) modelExists(slug string) bool {
-	models, _, _ := d.catalog()
+func modelInList(models []modelSpec, slug string) bool {
 	for _, m := range models {
 		if m.Slug == slug {
 			return true
 		}
 	}
 	return false
-}
-
-// sessionConfigOptions builds the current configOptions for a session id.
-func (d *Driver) sessionConfigOptions(nativeSessionID string) json.RawMessage {
-	s := d.lookup(nativeSessionID)
-	models, defModel, defThought := d.catalog()
-	prefs := sessionPrefs{Model: defModel, ThoughtLevel: defThought, Mode: ModeFullAuto}
-	if s != nil {
-		s.mu.Lock()
-		if s.prefs.Model != "" {
-			prefs.Model = s.prefs.Model
-		}
-		if s.prefs.ThoughtLevel != "" {
-			prefs.ThoughtLevel = s.prefs.ThoughtLevel
-		}
-		if s.prefs.Mode != "" {
-			prefs.Mode = s.prefs.Mode
-		}
-		s.mu.Unlock()
-	}
-	return buildConfigOptions(models, prefs)
 }
 
 // ---- persisted per-session preferences ---------------------------------
@@ -441,19 +888,65 @@ func (d *Driver) stateSnapshot() map[string]sessionPrefs {
 	return out
 }
 
-// normalizePrefs fills empty fields from catalog defaults and enforces Codex's
-// headless full-auto mode. Legacy persisted workspace-write/read-only choices
-// are deliberately overridden: an approval prompt would stall every turn.
-func (d *Driver) normalizePrefs(prefs sessionPrefs) sessionPrefs {
-	_, defModel, defThought := d.catalog()
-	if !d.modelExists(prefs.Model) {
-		prefs.Model = defModel
+// normalizePrefs resolves the catalog for prefs.Provider (or the default
+// provider), fills empty/invalid fields from catalog defaults and enforces
+// Codex's headless full-auto mode.
+func (d *Driver) normalizePrefs(ctx context.Context, prefs sessionPrefs) (sessionPrefs, resolvedCatalog) {
+	cat := d.resolveCatalogFor(ctx, prefs.Provider, false)
+	if len(cat.providers) > 0 {
+		prefs.Provider = cat.activeProvider
+	} else {
+		prefs.Provider = ""
+	}
+	if !modelInList(cat.models, prefs.Model) {
+		prefs.Model = cat.defaultModel
 	}
 	if !validThoughtLevel(prefs.ThoughtLevel) {
-		prefs.ThoughtLevel = defThought
+		prefs.ThoughtLevel = cat.defaultThought
 	}
 	prefs.Mode = ModeFullAuto
-	return prefs
+	return prefs, cat
+}
+
+// syncThreadProvider updates Codex's local `state_*.sqlite` threads table so
+// an existing thread created under another provider (e.g. Token_Plan) can be
+// seamlessly resumed under a newly selected provider (e.g. SWAS_Agentic)
+// without hitting Codex CLI's "Cannot change this thread's model provider on
+// resume" error.
+func (d *Driver) syncThreadProvider(ctx context.Context, threadID, provider string) {
+	threadID = strings.TrimSpace(threadID)
+	provider = strings.TrimSpace(provider)
+	if threadID == "" || provider == "" || strings.HasPrefix(threadID, NewSessionPrefix) {
+		return
+	}
+	home := filepath.Dir(strings.TrimSpace(d.cfg.ConfigPath))
+	if home == "" || home == "." {
+		home = codexHomeDir()
+	}
+	matches, err := filepath.Glob(filepath.Join(home, "state_*.sqlite"))
+	if err != nil || len(matches) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, dbPath := range matches {
+		db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(3000)")
+		if err != nil {
+			d.cfg.Logger.Printf("codex: open %s for provider sync: %v", dbPath, err)
+			continue
+		}
+		res, err := db.ExecContext(ctx,
+			"UPDATE threads SET model_provider = ? WHERE id = ? AND model_provider != ?",
+			provider, threadID, provider,
+		)
+		if err != nil {
+			d.cfg.Logger.Printf("codex: sync thread %s provider in %s: %v", threadID, dbPath, err)
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			d.cfg.Logger.Printf("codex: migrated thread %s model_provider -> %s (%s)", threadID, provider, filepath.Base(dbPath))
+		}
+		_ = db.Close()
+	}
 }
 
 // sortedModelSlugs is a small helper used in error messages/tests.
@@ -464,6 +957,15 @@ func sortedModelSlugs(models []modelSpec) string {
 	}
 	sort.Strings(slugs)
 	return strings.Join(slugs, ", ")
+}
+
+func sortedProviderIDs(providers []providerSpec) string {
+	ids := make([]string, 0, len(providers))
+	for _, p := range providers {
+		ids = append(ids, p.ID)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ", ")
 }
 
 func configChoiceNames(choices []configChoice) string {

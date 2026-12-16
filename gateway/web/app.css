@@ -952,6 +952,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .chip.yolo .chip-glyph,
 .chip.yolo .chip-chevron { color: #FBBF24; }
 .chip.yolo:active { background: rgba(244, 63, 94, 0.24); color: #FDE68A; }
+#providerChip { max-width: 120px; }
 #modelChip { max-width: 142px; }
 .chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip-glyph { width: 10px; height: 10px; color: var(--codex); flex: none; }

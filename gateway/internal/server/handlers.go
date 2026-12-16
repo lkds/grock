@@ -196,6 +196,7 @@ type createSessionRequest struct {
 	DriverID     string `json:"driverId"`
 	Cwd          string `json:"cwd"`
 	Title        string `json:"title"`
+	Provider     string `json:"provider,omitempty"`
 	Model        string `json:"model,omitempty"`
 	ThoughtLevel string `json:"thoughtLevel,omitempty"`
 	Mode         string `json:"mode,omitempty"`
@@ -293,6 +294,7 @@ func applyConfigPresets(ctx context.Context, drv driver.AgentDriver, nativeSessi
 		id    string
 		value string
 	}{
+		{"provider", strings.TrimSpace(req.Provider)},
 		{"model", strings.TrimSpace(req.Model)},
 		{"thought_level", strings.TrimSpace(req.ThoughtLevel)},
 		{"mode", strings.TrimSpace(req.Mode)},

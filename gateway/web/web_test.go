@@ -1110,3 +1110,38 @@ func TestMobileWeChatNavigationContract(t *testing.T) {
 		}
 	}
 }
+
+func TestStudioFrontendAssets(t *testing.T) {
+	h := Handler()
+	for _, tc := range []struct {
+		path  string
+		ctype string
+		token string
+	}{
+		{"/studio.css", "text/css", ".studio-view"},
+		{"/studio.js", "text/javascript", "window.__grockStudio"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", tc.path, rec.Code)
+		}
+		if !strings.HasPrefix(rec.Header().Get("Content-Type"), tc.ctype) {
+			t.Fatalf("%s content-type = %q", tc.path, rec.Header().Get("Content-Type"))
+		}
+		if !strings.Contains(rec.Body.String(), tc.token) {
+			t.Fatalf("%s missing %q", tc.path, tc.token)
+		}
+	}
+
+	htmlBytes, err := Asset("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{`id="drawerStudioBtn"`, `id="studioTopBtn"`, `id="studioView"`, `/studio.css`, `/studio.js`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing %q", want)
+		}
+	}
+}

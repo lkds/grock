@@ -68,7 +68,7 @@ const state = {
   session: null,
   newDriver: 'agy',
   newCwd: '',
-  newPrefs: { model: '', thought_level: '' },
+  newPrefs: { provider: '', model: '', thought_level: '' },
   creating: null,
   dirCurrent: '',
   dirParent: '',
@@ -1916,13 +1916,20 @@ function ensureDriverConfig(driverId, opts) {
   const key = String(driverId || '').toLowerCase();
   if (!key) return Promise.resolve(null);
   const o = opts || {};
-  if (!o.probe && !o.force && state.driverConfigs[key]) return Promise.resolve(state.driverConfigs[key]);
-  if (state.driverConfigLoading[key]) {
-    const inflight = state.driverConfigLoading[key];
-    if (!o.probe) return inflight;
-    return inflight.then(() => ensureDriverConfig(key, { probe: true, force: true, silent: o.silent })).catch(() => null);
+  const provider = String(o.provider || '').trim();
+  const force = !!(o.probe || o.force || o.refresh || provider);
+  if (!force && state.driverConfigs[key]) return Promise.resolve(state.driverConfigs[key]);
+  const loadKey = provider ? (key + ':' + provider) : key;
+  if (state.driverConfigLoading[loadKey]) {
+    const inflight = state.driverConfigLoading[loadKey];
+    if (!o.probe && !o.refresh) return inflight;
+    return inflight.then(() => ensureDriverConfig(key, { probe: !!o.probe, refresh: !!o.refresh, provider, force: true, silent: o.silent })).catch(() => null);
   }
-  const qs = o.probe ? '?probe=1' : '';
+  const params = [];
+  if (o.probe) params.push('probe=1');
+  if (o.refresh) params.push('refresh=1');
+  if (provider) params.push('provider=' + encodeURIComponent(provider));
+  const qs = params.length ? ('?' + params.join('&')) : '';
   const task = api('/api/drivers/' + encodeURIComponent(key) + '/config-options' + qs)
     .then((data) => {
       const cfg = normalizeDriverConfig(key, data);
@@ -1933,13 +1940,41 @@ function ensureDriverConfig(driverId, opts) {
       if (!o.silent) toast('读取 ' + agentLabel(key) + ' 配置失败：' + e.message, 'error');
       return state.driverConfigs[key] || null;
     })
-    .finally(() => { delete state.driverConfigLoading[key]; });
-  state.driverConfigLoading[key] = task;
+    .finally(() => { delete state.driverConfigLoading[loadKey]; });
+  state.driverConfigLoading[loadKey] = task;
   return task;
+}
+
+function mergeRefreshedConfigOptions(existingRaw, freshRaw) {
+  const existing = parseMaybeJSON(existingRaw);
+  const fresh = parseMaybeJSON(freshRaw);
+  if (!Array.isArray(fresh) || !fresh.length) return existingRaw;
+  if (!Array.isArray(existing) || !existing.length) return fresh;
+  const currentById = {};
+  for (const item of existing) {
+    if (item && typeof item === 'object' && item.id) {
+      currentById[String(item.id).toLowerCase()] = item.currentValue !== undefined ? item.currentValue : item.current;
+    }
+  }
+  return fresh.map((item) => {
+    if (!item || typeof item !== 'object' || !item.id) return item;
+    const key = String(item.id).toLowerCase();
+    const prevVal = currentById[key];
+    if (prevVal !== undefined && prevVal !== '') {
+      const opts = Array.isArray(item.options) ? item.options : [];
+      const stillValid = !opts.length || opts.some((c) => {
+        const v = (c && typeof c === 'object') ? (c.value !== undefined ? c.value : c.id) : c;
+        return String(v || '').toLowerCase() === String(prevVal).toLowerCase();
+      });
+      if (stillValid) return Object.assign({}, item, { currentValue: prevVal });
+    }
+    return item;
+  });
 }
 
 function groupKindForId(id) {
   const low = String(id || '').toLowerCase();
+  if (/provider/.test(low)) return 'provider';
   if (/thought|reason/.test(low)) return 'thought_level';
   if (/model/.test(low)) return 'model';
   if (/mode/.test(low)) return 'mode';
@@ -2178,6 +2213,11 @@ function renderHeader() {
 function renderChips() {
   if (!dom.modelChipValue) return;
   const groups = configGroups();
+  const pg = groupFor('provider', groups);
+  const pc = choiceFor(pg);
+  if (dom.providerChipValue) dom.providerChipValue.textContent = pc && pc.name ? pc.name : (pg && pg.current ? pg.current : 'Provider');
+  if (dom.providerChip) dom.providerChip.hidden = !pg || !Array.isArray(pg.choices) || !pg.choices.length;
+
   const mg = groupFor('model', groups);
   const mc = choiceFor(mg);
   dom.modelChipValue.textContent = mc && mc.name ? mc.name : (mg && mg.current ? mg.current : (state.session ? '模型' : (String(state.newDriver).toLowerCase() === 'codex' ? '模型' : '默认模型')));
@@ -2377,6 +2417,7 @@ function enterMobileDetail(historyHash, opts) {
 }
 
 function showMobileList(opts) {
+  if (window.__grockStudio) window.__grockStudio.close();
   const options = opts || {};
   // Hide overlay chrome without spawning extra history.back() loops; the
   // single detail-entry unwind below owns the back step.
@@ -2554,6 +2595,7 @@ async function loadOlderMessages() {
 
 async function openSession(id) {
   if (!id) return;
+  if (window.__grockStudio) window.__grockStudio.close();
   const changed = state.sessionId !== id;
   const companion = isCompanionSession(id);
   state.companionMode = companion;
@@ -3322,6 +3364,7 @@ function renderCompanionWelcome() {
 }
 
 async function openCompanion() {
+  if (window.__grockStudio) window.__grockStudio.close();
   if (isMobileNav()) enterMobileDetail();
   closeDrawer();
   try { await loadCompanion(); } catch (e) { /* keep going with defaults */ }
@@ -3756,14 +3799,50 @@ function addProbeOption(driverId, kind) {
   dom.sheetBody.appendChild(btn);
 }
 
+function addRefreshModelsOption(driverId, providerId) {
+  const btn = mk('button', 'sheet-option probe-row');
+  btn.type = 'button';
+  btn.appendChild(svg('<path d="M4 12a8 8 0 0 1 8-8"/><path d="M8 12a4 4 0 0 1 4-4"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>', 'opt-mark'));
+  const main = mk('span', 'opt-main');
+  main.appendChild(mk('span', 'opt-title', '刷新最新模型'));
+  const desc = mk('span', 'opt-desc', providerId ? ('从 ' + providerId + ' 拉取最新 /v1/models') : ('重新拉取 ' + agentLabel(driverId) + ' 模型列表'));
+  main.appendChild(desc);
+  btn.appendChild(main);
+  btn.appendChild(svg(ICONS.chevronRight, 'opt-check'));
+  btn.addEventListener('click', async () => {
+    if (btn.dataset.busy) return;
+    btn.dataset.busy = '1';
+    btn.disabled = true;
+    desc.textContent = '正在拉取最新模型…';
+    const cfg = await ensureDriverConfig(driverId, { refresh: true, force: true, provider: providerId || '' });
+    if (!cfg || !cfg.configOptions) {
+      btn.disabled = false;
+      delete btn.dataset.busy;
+      desc.textContent = '刷新失败，可稍后重试';
+      return;
+    }
+    if (state.session && String(state.session.driverId || '').toLowerCase() === String(driverId || '').toLowerCase()) {
+      const merged = mergeRefreshedConfigOptions(state.session.configOptions, cfg.configOptions);
+      state.session.configOptions = merged;
+      const live = state.sessions.find((s) => s.id === state.sessionId);
+      if (live) live.configOptions = merged;
+    }
+    toast('已刷新 ' + (providerId || agentLabel(driverId)) + ' 模型列表');
+    renderHeader();
+    renderChips();
+    if (state.sheetKind === 'model') openChipSheet('model');
+  });
+  dom.sheetBody.appendChild(btn);
+}
+
 function openChipSheet(kind) {
   const groups = configGroups();
   const group = groupFor(kind, groups);
-  const titles = { model: '选择模型', thought_level: '思考强度', mode: '执行模式' };
+  const titles = { provider: '选择 Provider', model: '选择模型', thought_level: '思考强度', mode: '执行模式' };
   openSheet(titles[kind] || '配置', kind);
+  const driverId = String(state.session ? state.session.driverId : state.newDriver || '').toLowerCase();
   if (!group || !group.choices || !group.choices.length) {
     if (kind === 'model') {
-      const driverId = state.session ? state.session.driverId : state.newDriver;
       sheetEmpty('尚无可用模型列表。探测后会直接显示该 Agent 的真实模型。');
       addProbeOption(driverId, kind);
       return;
@@ -3772,18 +3851,22 @@ function openChipSheet(kind) {
     return;
   }
   sheetOptionsFor(group, kind);
+  if (kind === 'model' && driverId === 'codex') {
+    const pg = groupFor('provider', groups);
+    addRefreshModelsOption(driverId, pg ? pg.current : '');
+  }
 }
 
 function openAllConfig() {
   const groups = configGroups();
   openSheet('对话配置', 'all');
-  const labels = { model: '模型', thought_level: '思考强度' };
+  const labels = { provider: 'Provider', model: '模型', thought_level: '思考强度' };
   const visible = groups.filter((g) => {
     const id = String((g && g.id) || '').toLowerCase();
     const cat = String((g && g.category) || '').toLowerCase();
     return id !== 'mode' && cat !== 'mode';
   });
-  for (const kind of ['model', 'thought_level']) {
+  for (const kind of ['provider', 'model', 'thought_level']) {
     const group = groupFor(kind, visible);
     if (!group) continue;
     sheetSection(labels[kind]);
@@ -3792,7 +3875,9 @@ function openAllConfig() {
     btn.type = 'button';
     const main = mk('span', 'opt-main');
     main.appendChild(mk('span', 'opt-title', current ? current.name : (group.current || '默认')));
-    if (kind === 'mode') {
+    if (kind === 'provider' && current && current.desc) {
+      main.appendChild(mk('span', 'opt-desc', current.desc));
+    } else if (kind === 'mode') {
       const meta = MODE_META[String(group.current || '').toLowerCase()];
       if (meta) main.appendChild(mk('span', 'opt-desc', meta.desc));
     } else if (kind === 'thought_level') {
@@ -3813,6 +3898,16 @@ async function chooseConfig(kind, configId, value) {
   closeSheet();
   if (!state.sessionId) {
     state.newPrefs[kind] = value;
+    if (kind === 'provider') {
+      state.newPrefs.model = '';
+      renderChips();
+      renderHeader();
+      toast('已切换预设 Provider，正在加载模型…');
+      await ensureDriverConfig(state.newDriver, { force: true, provider: value, silent: true });
+      renderChips();
+      renderHeader();
+      return;
+    }
     renderChips();
     renderHeader();
     toast('已预设，创建会话后生效');
@@ -3842,7 +3937,7 @@ async function chooseConfig(kind, configId, value) {
     }
     renderChips();
     renderHeader();
-    toast('已切换' + (kind === 'model' ? '模型' : kind === 'mode' ? '模式' : '思考强度'));
+    toast('已切换' + (kind === 'provider' ? ' Provider' : kind === 'model' ? '模型' : kind === 'mode' ? '模式' : '思考强度'));
   } catch (e) {
     toast('切换失败：' + e.message, 'error');
   }
@@ -4759,7 +4854,7 @@ function selectDriver(id) {
     return;
   }
   state.newDriver = next;
-  state.newPrefs = { model: '', thought_level: '' };
+  state.newPrefs = { provider: '', model: '', thought_level: '' };
   renderWelcomeDrivers();
   renderHeader();
   renderChips();
@@ -4822,11 +4917,12 @@ async function ensureSession() {
   if (state.creating) return state.creating;
   state.creating = (async () => {
     const body = { driverId: state.newDriver, cwd: state.newCwd || undefined, title: '' };
+    if (state.newPrefs.provider) body.provider = state.newPrefs.provider;
     if (state.newPrefs.model) body.model = state.newPrefs.model;
     if (state.newPrefs.thought_level) body.thoughtLevel = state.newPrefs.thought_level;
     const sess = await api('/api/sessions', { method: 'POST', body: body });
     state.sessions.unshift(sess);
-    state.newPrefs = { model: '', thought_level: '' };
+    state.newPrefs = { provider: '', model: '', thought_level: '' };
     renderSessions();
     await openSession(sess.id);
     return sess.id;
@@ -5448,12 +5544,14 @@ window.__grockOpenSession = function (sessionId) {
 
 window.__grockHandleBack = function () {
   if (closeTopOverlay()) return true;
+  if (window.__grockStudio && window.__grockStudio.handleOverlayBack()) return true;
   if (isMobileNav()) {
     if (state.mobileView === 'detail') { showMobileList(); return true; }
     // Already on the WeChat-style home list: let Android show its
     // double-back-to-exit toast instead of swallowing the gesture.
     return false;
   }
+  if (window.__grockStudio && window.__grockStudio.close()) return true;
   if (dom.drawer && dom.drawer.classList.contains('open')) { closeDrawer(); return true; }
   return false;
 };
@@ -6851,6 +6949,7 @@ function bindMediaEvents() {
 /* ------------------------------------------------------------------ */
 
 function startNewChat() {
+  if (window.__grockStudio) window.__grockStudio.close();
   if (isMobileNav()) enterMobileDetail();
   state.companionMode = false;
   applyCompanionModeUI();
@@ -6964,6 +7063,8 @@ function bindEvents() {
   });
   if (dom.drawerCompanionBtn) dom.drawerCompanionBtn.addEventListener('click', () => { openCompanion(); });
   if (dom.companionTopBtn) dom.companionTopBtn.addEventListener('click', () => { openCompanion(); });
+  if (dom.drawerStudioBtn) dom.drawerStudioBtn.addEventListener('click', () => { if (window.__grockStudio) window.__grockStudio.open(); });
+  if (dom.studioTopBtn) dom.studioTopBtn.addEventListener('click', () => { if (window.__grockStudio) window.__grockStudio.open(); });
   if (dom.companionProfileBtn) dom.companionProfileBtn.addEventListener('click', () => { openCompanionSheet(); });
   if (dom.companionSheetCloseBtn) dom.companionSheetCloseBtn.addEventListener('click', closeCompanionSheet);
   if (dom.companionSheet) dom.companionSheet.addEventListener('click', (ev) => {
@@ -6972,6 +7073,7 @@ function bindEvents() {
   if (dom.companionTabProfile) dom.companionTabProfile.addEventListener('click', () => setCompanionTab('profile'));
   if (dom.companionTabBrain) dom.companionTabBrain.addEventListener('click', () => setCompanionTab('brain'));
 
+  if (dom.providerChip) dom.providerChip.addEventListener('click', () => openChipSheet('provider'));
   dom.modelChip.addEventListener('click', () => openChipSheet('model'));
   dom.thoughtChip.addEventListener('click', () => openChipSheet('thought_level'));
   dom.contextMeter.addEventListener('click', () => {
@@ -7246,6 +7348,7 @@ function initDom() {
     drawerCompanionBtn: $('drawerCompanionBtn'), drawerCompanionAvatar: $('drawerCompanionAvatar'),
     drawerCompanionName: $('drawerCompanionName'), drawerCompanionPreview: $('drawerCompanionPreview'),
     drawerCompanionUnread: $('drawerCompanionUnread'),
+    drawerStudioBtn: $('drawerStudioBtn'), studioTopBtn: $('studioTopBtn'),
     topCompanionAvatar: $('topCompanionAvatar'), topCompanionDot: $('topCompanionDot'),
     companionSheet: $('companionSheet'), companionSheetCloseBtn: $('companionSheetCloseBtn'),
     companionSheetBody: $('companionSheetBody'),
@@ -7258,6 +7361,7 @@ function initDom() {
     queueTray: $('queueTray'), queueTitle: $('queueTitle'), queueResumeBtn: $('queueResumeBtn'),
     queueToggleBtn: $('queueToggleBtn'), queueList: $('queueList'),
     contextMeter: $('contextMeter'), contextFill: $('contextFill'),
+    providerChip: $('providerChip'), providerChipValue: $('providerChipValue'),
     modelChip: $('modelChip'), modelChipValue: $('modelChipValue'),
     thoughtChip: $('thoughtChip'), thoughtChipValue: $('thoughtChipValue'),
     slashBtn: $('slashBtn'), attachBtn: $('attachBtn'), voiceBtn: $('voiceBtn'),
@@ -7298,6 +7402,20 @@ function initDom() {
 
 async function bootstrap() {
   initDom();
+  window.__grockStudioHost = {
+    api,
+    getToken: () => state.token,
+    toast,
+    confirm: confirmAction,
+    enterMobileDetail,
+    showMobileList,
+    isMobileNav,
+    closeDrawer,
+    onEnterStudio: () => {
+      state.companionMode = false;
+      applyCompanionModeUI();
+    }
+  };
   // Mobile opens on the WeChat-style session-list home; desktop keeps its
   // closed drawer + welcome screen behaviour.
   syncMobileNavChrome();

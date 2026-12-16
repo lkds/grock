@@ -14,6 +14,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="stylesheet" href="/app.css" />
+  <link rel="stylesheet" href="/studio.css" />
   <title>Grock</title>
 </head>
 <body>
@@ -50,6 +51,18 @@
           <span class="companion-entry-sub" id="drawerCompanionPreview">随时聊，不打扰的时候我在自己逛世界</span>
         </span>
         <span class="companion-unread" id="drawerCompanionUnread" hidden>0</span>
+      </button>
+      <button class="studio-entry" id="drawerStudioBtn" type="button">
+        <span class="studio-entry-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" /></svg>
+        </span>
+        <span class="studio-entry-main">
+          <span class="studio-entry-top">
+            <strong>AI 创作</strong>
+            <span class="studio-entry-tag">Studio</span>
+          </span>
+          <span class="studio-entry-sub">百炼极速生图 · Colab ComfyUI</span>
+        </span>
       </button>
       <div class="session-search">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></svg>
@@ -102,6 +115,9 @@
             <span class="companion-avatar mini" id="topCompanionAvatar" data-accent="amber">澈</span>
             <span class="badge-dot" id="topCompanionDot" hidden></span>
           </button>
+          <button class="icon-btn studio-top-btn" id="studioTopBtn" type="button" aria-label="打开 AI 创作" title="AI 创作">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.8L18.5 9.5l-4.7 1.7L12 16l-1.8-4.8L5.5 9.5l4.7-1.7z" /></svg>
+          </button>
           <button class="icon-btn" id="companionProfileBtn" type="button" aria-label="伙伴档案与记忆" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.5" /><path d="M5 19.5c1.5-3.3 4-4.8 7-4.8s5.5 1.5 7 4.8" /></svg>
           </button>
@@ -140,6 +156,10 @@
       <footer class="composer-wrap">
         <div class="composer-bar">
           <div class="chips" id="chips">
+            <button class="chip" id="providerChip" type="button" hidden>
+              <span class="chip-label" id="providerChipValue">Provider</span>
+              <svg class="chip-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4" /></svg>
+            </button>
             <button class="chip" id="modelChip" type="button">
               <svg class="chip-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l1.6 4.4L18 10l-4.4 1.6L12 16l-1.6-4.4L6 10l4.4-1.6z" /></svg>
               <span class="chip-label" id="modelChipValue">模型</span>
@@ -198,6 +218,8 @@
           </div>
         </div>
       </footer>
+
+      <section class="studio-view" id="studioView" hidden aria-label="AI 创作"></section>
     </main>
 
     <!-- generic bottom sheet -->
@@ -458,5 +480,6 @@
   </div>
 
   <script src="/app.js" type="module"></script>
+  <script src="/studio.js" type="module"></script>
 </body>
 </html>

@@ -95,6 +95,8 @@ type Server struct {
 	// non-nil. Tests use an empty slice to keep quota queries hermetic.
 	quotaProvidersOverride []quotaProviderSource
 
+	studio *studioManager
+
 	startedAt  time.Time
 	closing    atomic.Bool
 	closeOnce  sync.Once
@@ -142,6 +144,7 @@ func New(cfg Config) *Server {
 		Logger:     cfg.Logger,
 		ExpireFunc: s.expirePermissionFromHub,
 	})
+	s.studio = newStudioManager(s)
 	s.routes()
 	s.bindUnsolicitedEventSinks()
 	return s
@@ -268,6 +271,41 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/files/git", s.handleFileGit)
 	s.mux.HandleFunc("GET /api/files/preview", s.handleFilePreview)
 	s.mux.HandleFunc("GET /api/files/tree", s.handleFileTree)
+	// AI 创作 (Studio) endpoints
+	s.mux.HandleFunc("GET /api/studio/bootstrap", s.handleStudioBootstrap)
+	s.mux.HandleFunc("GET /api/studio/catalog", s.handleStudioCatalog)
+	s.mux.HandleFunc("GET /api/studio/recipes", s.handleStudioListRecipes)
+	s.mux.HandleFunc("POST /api/studio/recipes", s.handleStudioSaveRecipe)
+	s.mux.HandleFunc("DELETE /api/studio/recipes/{id}", s.handleStudioDeleteRecipe)
+	s.mux.HandleFunc("GET /api/studio/channels", s.handleStudioChannels)
+	s.mux.HandleFunc("GET /api/studio/gpu", s.handleStudioGPUStatus)
+	s.mux.HandleFunc("POST /api/studio/gpu/extend", s.handleStudioGPUExtend)
+	s.mux.HandleFunc("POST /api/studio/gpu/free", s.handleStudioGPUFree)
+	s.mux.HandleFunc("POST /api/studio/gpu/stop", s.handleStudioGPUStop)
+	s.mux.HandleFunc("POST /api/studio/uploads", s.handleStudioUpload)
+	s.mux.HandleFunc("GET /api/studio/jobs", s.handleStudioListJobs)
+	s.mux.HandleFunc("POST /api/studio/jobs", s.handleStudioCreateJob)
+	s.mux.HandleFunc("GET /api/studio/jobs/{id}", s.handleStudioGetJob)
+	s.mux.HandleFunc("POST /api/studio/jobs/{id}/cancel", s.handleStudioCancelJob)
+	s.mux.HandleFunc("GET /api/studio/outputs", s.handleStudioListOutputs)
+	s.mux.HandleFunc("POST /api/studio/outputs/batch-delete", s.handleStudioBatchDeleteOutputs)
+	s.mux.HandleFunc("POST /api/studio/outputs/batch-download", s.handleStudioBatchDownloadOutputs)
+	s.mux.HandleFunc("GET /api/studio/outputs/batch-download", s.handleStudioBatchDownloadOutputs)
+	s.mux.HandleFunc("DELETE /api/studio/outputs/{id}", s.handleStudioDeleteOutput)
+	s.mux.HandleFunc("POST /api/studio/outputs/{id}/archive", s.handleStudioArchiveOutput)
+	s.mux.HandleFunc("GET /api/studio/settings", s.handleStudioGetSettings)
+	s.mux.HandleFunc("PUT /api/studio/settings", s.handleStudioPutSettings)
+	s.mux.HandleFunc("POST /api/studio/cache/prune", s.handleStudioCachePrune)
+	s.mux.HandleFunc("POST /api/studio/copilot/enhance-prompt", s.handleStudioEnhancePrompt)
+	s.mux.HandleFunc("GET /api/studio/copilot/enhance-prompt/{id}", s.handleStudioGetReverseTask)
+	s.mux.HandleFunc("POST /api/studio/copilot/enhance-prompt/{id}/cancel", s.handleStudioCancelReverseTask)
+	s.mux.HandleFunc("POST /api/studio/copilot/reverse-prompt", s.handleStudioReversePrompt)
+	s.mux.HandleFunc("GET /api/studio/copilot/reverse-prompt/{id}", s.handleStudioGetReverseTask)
+	s.mux.HandleFunc("POST /api/studio/copilot/reverse-prompt/{id}/cancel", s.handleStudioCancelReverseTask)
+	s.mux.HandleFunc("GET /api/studio/asset-jobs", s.handleStudioListAssetJobs)
+	s.mux.HandleFunc("POST /api/studio/asset-jobs/migrate", s.handleStudioMigrateAssets)
+	s.mux.HandleFunc("POST /api/studio/asset-jobs/{id}/cancel", s.handleStudioCancelAssetJob)
+	s.mux.HandleFunc("GET /api/studio/ws", s.handleStudioWS)
 	// The embedded mobile-first PWA. ServeMux prefers the more specific
 	// /api, /ws and /download patterns above, so this only sees static paths.
 	s.mux.Handle("/", web.Handler())
@@ -284,6 +322,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) StartBackground() {
 	s.permHub.Start()
 	s.startCompanionScheduler()
+	s.studio.StartBackground()
 }
 
 // PermissionHub exposes the approval expiry hub for diagnostics/tests.
@@ -336,6 +375,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		close(s.shutdownCh)
 		s.permHub.Stop()
 		s.hub.CloseAll()
+		s.studio.Close()
 	})
 	done := make(chan struct{})
 	go func() {

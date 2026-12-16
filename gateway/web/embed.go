@@ -13,7 +13,7 @@ import (
 // FS holds the embedded PWA assets. It is exported so tests and other
 // packages can read individual files (e.g. the manifest) without HTTP.
 //
-//go:embed index.html app.css app.js manifest.json icon.svg
+//go:embed index.html app.css app.js studio.css studio.js manifest.json icon.svg
 var FS embed.FS
 
 // contentTypes pins the MIME types for the handful of embedded assets. We do
@@ -22,6 +22,8 @@ var contentTypes = map[string]string{
 	"index.html":    "text/html; charset=utf-8",
 	"app.css":       "text/css; charset=utf-8",
 	"app.js":        "text/javascript; charset=utf-8",
+	"studio.css":    "text/css; charset=utf-8",
+	"studio.js":     "text/javascript; charset=utf-8",
 	"manifest.json": "application/manifest+json; charset=utf-8",
 	"icon.svg":      "image/svg+xml",
 }
@@ -39,6 +41,10 @@ func Handler() http.Handler {
 			name = "app.css"
 		case "/app.js":
 			name = "app.js"
+		case "/studio.css":
+			name = "studio.css"
+		case "/studio.js":
+			name = "studio.js"
 		case "/manifest.json":
 			name = "manifest.json"
 		case "/icon.svg":

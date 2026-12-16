@@ -52,12 +52,18 @@ type Config struct {
 	ConfigPath string
 	// ConfigTOMLPath is a descriptive alias for ConfigPath.
 	ConfigTOMLPath string
-	// StatePath persists per-session model/thought/mode choices so a gateway
-	// restart does not silently reset them. Defaults to
+	// StatePath persists per-session provider/model/thought/mode choices so a
+	// gateway restart does not silently reset them. Defaults to
 	// ~/.codex/grock-session-config.json.
 	StatePath string
 	// SessionConfigPath is a descriptive alias for StatePath.
 	SessionConfigPath string
+	// HTTPClient overrides the HTTP client used to fetch remote `/models` lists.
+	HTTPClient *http.Client
+	// RemoteModelsTTL overrides the cache TTL for remote `/models` lookups.
+	RemoteModelsTTL time.Duration
+	// DisableRemoteModels disables live `/models` HTTP fetches (tests).
+	DisableRemoteModels bool
 }
 
 // Driver is the Codex CLI implementation of driver.AgentDriver.
@@ -68,10 +74,8 @@ type Driver struct {
 	closed bool
 	sess   map[string]*sessionState
 
-	catalogOnce    sync.Once
-	models         []modelSpec
-	defaultModel   string
-	defaultThought string
+	remoteMu    sync.Mutex
+	remoteCache map[string]remoteModelCacheEntry
 
 	stateMu     sync.Mutex
 	stateLoaded bool
@@ -118,7 +122,12 @@ func New(cfg Config) *Driver {
 	if cfg.StatePath == "" {
 		cfg.StatePath = defaultStatePath()
 	}
-	return &Driver{cfg: cfg, sess: make(map[string]*sessionState), state: make(map[string]sessionPrefs)}
+	return &Driver{
+		cfg:         cfg,
+		sess:        make(map[string]*sessionState),
+		remoteCache: make(map[string]remoteModelCacheEntry),
+		state:       make(map[string]sessionPrefs),
+	}
 }
 
 // Info implements driver.AgentDriver.
@@ -191,7 +200,7 @@ func (d *Driver) NewSession(ctx context.Context, cwd string, _ map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	prefs := d.normalizePrefs(sessionPrefs{})
+	prefs, cat := d.normalizePrefs(ctx, sessionPrefs{})
 	prefs.Mode = ModeFullAuto
 	s := &sessionState{id: id, cwd: resolved, prefs: prefs}
 	d.mu.Lock()
@@ -199,7 +208,7 @@ func (d *Driver) NewSession(ctx context.Context, cwd string, _ map[string]any) (
 	d.mu.Unlock()
 	return &driver.SessionInitResult{
 		NativeSessionID: id,
-		ConfigOptions:   buildConfigOptions(d.mustCatalog(), prefs),
+		ConfigOptions:   buildConfigOptions(cat.providers, cat.models, prefs),
 	}, nil
 }
 
@@ -236,17 +245,15 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 		s.mu.Lock()
 		prefs = s.prefs
 		s.mu.Unlock()
-		prefs = d.normalizePrefs(prefs)
-	} else {
-		prefs = d.normalizePrefs(prefs)
 	}
+	prefs, cat := d.normalizePrefs(ctx, prefs)
 	prefs.Mode = ModeFullAuto
 	s.mu.Lock()
 	s.prefs = prefs
 	s.mu.Unlock()
 	return &driver.SessionInitResult{
 		NativeSessionID: nativeSessionID,
-		ConfigOptions:   buildConfigOptions(d.mustCatalog(), prefs),
+		ConfigOptions:   buildConfigOptions(cat.providers, cat.models, prefs),
 	}, nil
 }
 
@@ -297,8 +304,12 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID, cwd string, input 
 	if thread == "" && !strings.HasPrefix(s.id, NewSessionPrefix) {
 		thread = s.id
 	}
-	prefs := d.normalizePrefs(s.prefs)
+	rawPrefs := s.prefs
 	s.mu.Unlock()
+	prefs, _ := d.normalizePrefs(ctx, rawPrefs)
+	if thread != "" && !strings.HasPrefix(thread, NewSessionPrefix) && prefs.Provider != "" {
+		d.syncThreadProvider(ctx, thread, prefs.Provider)
+	}
 
 	args := buildArgs(resolved, thread, prefs, images, prompt)
 	cmd := exec.Command(d.cfg.Bin, args...)
@@ -342,9 +353,10 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID, cwd string, input 
 	}()
 
 	stderrDone := make(chan struct{})
+	var stderrSummary string
 	go func() {
 		defer close(stderrDone)
-		d.drainStderr(stderr)
+		stderrSummary = d.drainStderr(stderr)
 	}()
 
 	parser := newJSONLParser(emit, d.cfg.Logger)
@@ -361,7 +373,11 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID, cwd string, input 
 	waitErr := cmd.Wait()
 	close(waitExit)
 	if readErr == nil && waitErr != nil {
-		readErr = waitErr
+		if stderrSummary != "" {
+			readErr = fmt.Errorf("%w: %s", waitErr, stderrSummary)
+		} else {
+			readErr = waitErr
+		}
 	}
 	if !turnDone {
 		if readErr == nil {
@@ -420,10 +436,10 @@ func (d *Driver) Cancel(_ context.Context, nativeSessionID string) error {
 	return nil
 }
 
-// SetConfigOption switches model / thinking level / sandbox mode for a
-// session, updates memory, persists the choice and returns fresh
+// SetConfigOption switches provider / model / thinking level / sandbox mode
+// for a session, updates memory, persists the choice and returns fresh
 // configOptions. The values take effect on the next `codex exec` turn.
-func (d *Driver) SetConfigOption(_ context.Context, nativeSessionID, configID, value string) (json.RawMessage, error) {
+func (d *Driver) SetConfigOption(ctx context.Context, nativeSessionID, configID, value string) (json.RawMessage, error) {
 	s := d.lookup(nativeSessionID)
 	if s == nil {
 		return nil, driver.ErrSessionNotFound
@@ -440,10 +456,20 @@ func (d *Driver) SetConfigOption(_ context.Context, nativeSessionID, configID, v
 	prefs := s.prefs
 	s.mu.Unlock()
 	switch configID {
+	case ConfigProvider, "model_provider", "modelProvider":
+		cat := d.resolveCatalogFor(ctx, "", false)
+		matched, ok := findProvider(cat.providers, value)
+		if !ok {
+			if len(cat.providers) == 0 {
+				return nil, fmt.Errorf("codex: no model providers configured in config.toml")
+			}
+			return nil, fmt.Errorf("codex: unknown provider %q (want one of %s)", value, sortedProviderIDs(cat.providers))
+		}
+		prefs.Provider = matched.ID
 	case ConfigModel:
-		if !d.modelExists(value) {
-			models, _, _ := d.catalog()
-			return nil, fmt.Errorf("codex: unknown model %q (want one of %s)", value, sortedModelSlugs(models))
+		cat := d.resolveCatalogFor(ctx, prefs.Provider, false)
+		if !modelInList(cat.models, value) {
+			return nil, fmt.Errorf("codex: unknown model %q (want one of %s)", value, sortedModelSlugs(cat.models))
 		}
 		prefs.Model = value
 	case ConfigThoughtLevel, "thoughtLevel", "thought-level":
@@ -461,7 +487,7 @@ func (d *Driver) SetConfigOption(_ context.Context, nativeSessionID, configID, v
 	default:
 		return nil, fmt.Errorf("codex: unknown configId %q", configID)
 	}
-	prefs = d.normalizePrefs(prefs)
+	prefs, cat := d.normalizePrefs(ctx, prefs)
 	s.mu.Lock()
 	s.prefs = prefs
 	thread := s.thread
@@ -473,13 +499,10 @@ func (d *Driver) SetConfigOption(_ context.Context, nativeSessionID, configID, v
 	if err := d.persistPrefs(key, prefs); err != nil {
 		d.cfg.Logger.Printf("codex: persist session config %s: %v", key, err)
 	}
-	return buildConfigOptions(d.mustCatalog(), prefs), nil
-}
-
-// mustCatalog returns the parsed catalog model list.
-func (d *Driver) mustCatalog() []modelSpec {
-	models, _, _ := d.catalog()
-	return models
+	if key != "" && !strings.HasPrefix(key, NewSessionPrefix) && prefs.Provider != "" {
+		d.syncThreadProvider(ctx, key, prefs.Provider)
+	}
+	return buildConfigOptions(cat.providers, cat.models, prefs), nil
 }
 
 // AvailableCommands is not applicable to Codex (no ACP command catalog).
@@ -587,6 +610,9 @@ func buildArgs(cwd, thread string, prefs sessionPrefs, images []string, prompt s
 	default:
 		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 	}
+	if prefs.Provider != "" {
+		args = append(args, "-c", `model_provider="`+prefs.Provider+`"`)
+	}
 	if prefs.Model != "" {
 		args = append(args, "-m", prefs.Model)
 	}
@@ -606,15 +632,31 @@ func buildArgs(cwd, thread string, prefs sessionPrefs, images []string, prompt s
 	return args
 }
 
-func (d *Driver) drainStderr(r io.Reader) {
+func (d *Driver) drainStderr(r io.Reader) string {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	var lastErr, lastLine string
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line != "" {
-			d.cfg.Logger.Printf("codex stderr: %s", line)
+		if line == "" {
+			continue
+		}
+		d.cfg.Logger.Printf("codex stderr: %s", line)
+		lastLine = line
+		low := strings.ToLower(line)
+		if strings.HasPrefix(low, "error:") || strings.Contains(low, " error ") || strings.Contains(low, "fatal:") {
+			lastErr = line
 		}
 	}
+	picked := lastErr
+	if picked == "" {
+		picked = lastLine
+	}
+	const maxStderrRunes = 500
+	if runes := []rune(picked); len(runes) > maxStderrRunes {
+		picked = string(runes[:maxStderrRunes]) + "…"
+	}
+	return picked
 }
 
 func (s *sessionState) beginTurn(emit func(driver.UnifiedEvent)) error {
