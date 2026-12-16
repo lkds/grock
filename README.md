@@ -10,6 +10,7 @@ Supported agents:
 - **Antigravity** via `agy acp`
 - **Codex CLI**
 - **Qoder CLI** via `qodercli --acp`
+- **Chat** — direct streaming chat with open-source models deployed on Colab GPUs (no agent CLI)
 
 ## Highlights
 

@@ -17,6 +17,7 @@
   --white: #FAFAFA;
   --on-white: #09090B;
   --agy: #10B981;
+  --chat: #F472B6;
   --codex: #A78BFA;
   --qoder: #38BDF8;
   --provider: #FB923C;
@@ -185,6 +186,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .s-agent.agy { color: var(--agy); }
 .s-agent.codex { color: var(--codex); }
 .s-agent.qoder { color: var(--qoder); }
+.s-agent.chat { color: var(--chat); }
 .s-pending {
   position: absolute;
   right: 10px;
@@ -798,6 +800,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .driver-option.agy .dot { color: var(--agy); }
 .driver-option.codex .dot { color: var(--codex); }
 .driver-option.qoder .dot { color: var(--qoder); }
+.driver-option.chat .dot { color: var(--chat); }
 .driver-option.unavailable { opacity: 0.5; }
 
 .dir-bar {
@@ -2512,6 +2515,7 @@ svg.ctx-ring,
 .main[data-driver="agy"] { --agent-rgb: 16, 185, 129; }
 .main[data-driver="codex"] { --agent-rgb: 167, 139, 250; }
 .main[data-driver="qoder"] { --agent-rgb: 56, 189, 248; }
+.main[data-driver="chat"] { --agent-rgb: 244, 114, 182; }
 
 .main::before {
   content: "";
@@ -2865,6 +2869,7 @@ svg.ctx-ring,
 .session-row[data-driver="agy"] { --session-accent: var(--agy); }
 .session-row[data-driver="codex"] { --session-accent: var(--codex); }
 .session-row[data-driver="qoder"] { --session-accent: var(--qoder); }
+.session-row[data-driver="chat"] { --session-accent: var(--chat); }
 
 .session-row.active {
   background: rgba(255, 255, 255, 0.055);

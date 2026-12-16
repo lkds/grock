@@ -1760,6 +1760,7 @@ function agentLabel(driverId) {
   const id = String(driverId || '').toLowerCase();
   if (id === 'codex') return 'CODEX';
   if (id === 'qoder') return 'QODER';
+  if (id === 'chat') return 'CHAT';
   if (id === 'agy') return 'AGY';
   return id ? id.toUpperCase() : 'AGY';
 }
@@ -2177,7 +2178,7 @@ function modelLabel(session) {
 
 function applyAgentTint(driverId) {
   const d = String(driverId || '').toLowerCase();
-  const target = d === 'codex' || d === 'qoder' ? d : 'agy';
+  const target = (d === 'codex' || d === 'qoder' || d === 'chat') ? d : 'agy';
   if (dom.main) dom.main.dataset.driver = target;
   else {
     const main = document.querySelector('.main');
@@ -4858,7 +4859,8 @@ function driverList() {
   return [
     { id: 'agy', name: 'Antigravity', available: true },
     { id: 'qoder', name: 'Qoder CLI', available: true },
-    { id: 'codex', name: 'Codex CLI', available: true }
+    { id: 'codex', name: 'Codex CLI', available: true },
+    { id: 'chat', name: 'Chat (本地模型)', available: true }
   ];
 }
 

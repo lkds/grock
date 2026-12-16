@@ -16,6 +16,7 @@ import (
 	"grock/gateway/internal/config"
 	"grock/gateway/internal/driver"
 	"grock/gateway/internal/driver/agy"
+	"grock/gateway/internal/driver/chat"
 	"grock/gateway/internal/driver/codex"
 	"grock/gateway/internal/driver/qoder"
 	"grock/gateway/internal/server"
@@ -96,6 +97,14 @@ func run() error {
 		return err
 	}
 
+	chatDriver := chat.New(chat.Config{
+		StatePath: filepath.Join(cfg.DataDir, "chat-sessions.json"),
+		Logger:    logger,
+	})
+	if err := registry.Register(chatDriver); err != nil {
+		return err
+	}
+
 	srv := server.New(server.Config{
 		Addr:                   cfg.Addr,
 		Version:                server.Version,
@@ -108,6 +117,23 @@ func run() error {
 		Logger:                 logger,
 		PermissionTimeout:      cfg.PermissionTimeout,
 		PermissionScanInterval: cfg.PermissionScanInterval,
+	})
+
+	// The chat driver lists ready local deployments dynamically.
+	chatDriver.SetTargetsFunc(func() []chat.Target {
+		deps := srv.ChatDeploymentTargets()
+		out := make([]chat.Target, 0, len(deps))
+		for _, d := range deps {
+			out = append(out, chat.Target{
+				ID:      d.ID,
+				Name:    d.Name,
+				ModelID: d.ModelID,
+				BaseURL: d.BaseURL,
+				GPUType: d.GPUType,
+				Status:  d.Status,
+			})
+		}
+		return out
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
