@@ -3891,9 +3891,9 @@ function openChipSheet(kind) {
   if (kind === 'provider' && driverId === 'codex') {
     addRefreshProvidersOption(driverId);
   }
-  if (kind === 'model' && driverId === 'codex') {
+  if (kind === 'model' && (driverId === 'codex' || driverId === 'chat')) {
     const pg = groupFor('provider', groups);
-    addRefreshModelsOption(driverId, pg ? pg.current : '');
+    addRefreshModelsOption(driverId, driverId === 'codex' && pg ? pg.current : '');
   }
 }
 
