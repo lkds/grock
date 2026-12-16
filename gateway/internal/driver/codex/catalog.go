@@ -63,6 +63,9 @@ type modelSpec struct {
 	DisplayName string
 	Description string
 	Default     string
+	// Levels optionally restricts supported reasoning effort levels (e.g.
+	// Qwen4 supports low/high/xhigh only). Empty means the default ladder.
+	Levels []string
 }
 
 // providerSpec describes one `[model_providers.<id>]` section in Codex's
@@ -633,6 +636,28 @@ func (d *Driver) resolveCatalogFor(ctx context.Context, providerOverride string,
 	if len(models) == 0 {
 		models = builtinModels()
 	}
+	if activeSpec != nil && activeSpec.Extra {
+		if meta := d.readExtraCatalog(); len(meta) > 0 {
+			for i := range models {
+				ms, ok := meta[models[i].Slug]
+				if !ok {
+					continue
+				}
+				if ms.DisplayName != "" {
+					models[i].DisplayName = ms.DisplayName
+				}
+				if ms.Description != "" {
+					models[i].Description = ms.Description
+				}
+				if ms.Default != "" {
+					models[i].Default = ms.Default
+				}
+				if len(ms.Levels) > 0 {
+					models[i].Levels = ms.Levels
+				}
+			}
+		}
+	}
 
 	defaultModel := strings.TrimSpace(cfg.Model)
 	if defaultModel == "" {
@@ -672,6 +697,9 @@ func (d *Driver) resolveCatalogFor(ctx context.Context, providerOverride string,
 	}
 	if defaultThought == "" {
 		defaultThought = "high"
+	}
+	if clamped := clampThoughtForModel(models, defaultModel, defaultThought); clamped != "" {
+		defaultThought = clamped
 	}
 
 	return resolvedCatalog{
@@ -754,9 +782,26 @@ func buildConfigOptions(providers []providerSpec, models []modelSpec, prefs sess
 			Options:      providerChoices(providers),
 		})
 	}
+	thoughtOpts := thoughtChoices()
+	if m, ok := findModelSpec(models, prefs.Model); ok && len(m.Levels) > 0 {
+		thoughtOpts = thoughtChoicesFor(m.Levels)
+	}
+	thoughtCurrent := prefs.ThoughtLevel
+	if len(thoughtOpts) > 0 {
+		valid := false
+		for _, c := range thoughtOpts {
+			if c.Value == thoughtCurrent {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			thoughtCurrent = thoughtOpts[0].Value
+		}
+	}
 	opts = append(opts,
 		configOption{ID: ConfigModel, Name: "Model", Category: ConfigModel, Type: "select", CurrentValue: prefs.Model, Options: modelChoices},
-		configOption{ID: ConfigThoughtLevel, Name: "Thinking Level", Category: ConfigThoughtLevel, Type: "select", CurrentValue: prefs.ThoughtLevel, Options: thoughtChoices()},
+		configOption{ID: ConfigThoughtLevel, Name: "Thinking Level", Category: ConfigThoughtLevel, Type: "select", CurrentValue: thoughtCurrent, Options: thoughtOpts},
 		configOption{ID: ConfigMode, Name: "Mode", Category: ConfigMode, Type: "select", CurrentValue: prefs.Mode, Options: modeChoices()},
 	)
 	raw, err := json.Marshal(opts)
@@ -915,6 +960,9 @@ func (d *Driver) normalizePrefs(ctx context.Context, prefs sessionPrefs) (sessio
 	if !validThoughtLevel(prefs.ThoughtLevel) {
 		prefs.ThoughtLevel = cat.defaultThought
 	}
+	if clamped := clampThoughtForModel(cat.models, prefs.Model, prefs.ThoughtLevel); clamped != "" {
+		prefs.ThoughtLevel = clamped
+	}
 	prefs.Mode = ModeFullAuto
 	return prefs, cat
 }
@@ -1024,11 +1072,21 @@ func validProviderID(id string) bool {
 
 // readExtraProviders loads Grock's local deployment provider feed. Missing or
 // malformed files are ignored so the Codex driver keeps working without them.
-func (d *Driver) readExtraProviders() []providerSpec {
-	path := strings.TrimSpace(d.cfg.ExtraProvidersPath)
-	if path == "" {
-		return nil
+// extraFeedPath resolves an explicit feed path, falling back to a file next to
+// the active Codex config (~/.codex by default). Deriving from ConfigPath keeps
+// tests with temp config paths hermetic.
+func (d *Driver) extraFeedPath(explicit, filename string) string {
+	if p := strings.TrimSpace(explicit); p != "" {
+		return p
 	}
+	if cfgPath := strings.TrimSpace(d.cfg.ConfigPath); cfgPath != "" {
+		return filepath.Join(filepath.Dir(cfgPath), filename)
+	}
+	return filepath.Join(codexHomeDir(), filename)
+}
+
+func (d *Driver) readExtraProviders() []providerSpec {
+	path := d.extraFeedPath(d.cfg.ExtraProvidersPath, "grock-providers.json")
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) == 0 || len(data) > maxExtraProviderFileBytes {
 		return nil
@@ -1071,11 +1129,113 @@ func (d *Driver) readExtraProviders() []providerSpec {
 	return out
 }
 
-func (d *Driver) extraCatalogPath() string {
-	path := strings.TrimSpace(d.cfg.ExtraCatalogPath)
-	if path == "" {
+type extraCatalogFile struct {
+	Models []struct {
+		Slug                     string `json:"slug"`
+		DisplayName              string `json:"display_name"`
+		Description              string `json:"description"`
+		DefaultReasoningLevel    string `json:"default_reasoning_level"`
+		SupportedReasoningLevels []struct {
+			Effort string `json:"effort"`
+		} `json:"supported_reasoning_levels"`
+	} `json:"models"`
+}
+
+// readExtraCatalog returns model metadata (display name, reasoning levels)
+// from Grock's generated deployment catalog.
+func (d *Driver) readExtraCatalog() map[string]modelSpec {
+	path := d.extraFeedPath(d.cfg.ExtraCatalogPath, "grock-deployments-catalog.json")
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 || len(data) > maxExtraProviderFileBytes {
+		return nil
+	}
+	var doc extraCatalogFile
+	if json.Unmarshal(data, &doc) != nil {
+		return nil
+	}
+	out := make(map[string]modelSpec, len(doc.Models))
+	for _, m := range doc.Models {
+		slug := strings.TrimSpace(m.Slug)
+		if slug == "" {
+			continue
+		}
+		levels := make([]string, 0, len(m.SupportedReasoningLevels))
+		for _, lv := range m.SupportedReasoningLevels {
+			if e := strings.ToLower(strings.TrimSpace(lv.Effort)); e != "" {
+				levels = append(levels, e)
+			}
+		}
+		out[slug] = modelSpec{
+			Slug:        slug,
+			DisplayName: strings.TrimSpace(m.DisplayName),
+			Description: strings.TrimSpace(m.Description),
+			Default:     strings.ToLower(strings.TrimSpace(m.DefaultReasoningLevel)),
+			Levels:      levels,
+		}
+	}
+	return out
+}
+
+func findModelSpec(models []modelSpec, slug string) (modelSpec, bool) {
+	for _, m := range models {
+		if m.Slug == slug {
+			return m, true
+		}
+	}
+	return modelSpec{}, false
+}
+
+// clampThoughtForModel returns a reasoning level valid for the model. Models
+// with explicit Levels (e.g. Qwen4: low/high/xhigh) reject unsupported values
+// at the API level, so medium is mapped to the model default or first level.
+func clampThoughtForModel(models []modelSpec, slug, want string) string {
+	m, ok := findModelSpec(models, slug)
+	if !ok || len(m.Levels) == 0 {
+		if validThoughtLevel(want) {
+			return want
+		}
 		return ""
 	}
+	for _, l := range m.Levels {
+		if l == want {
+			return want
+		}
+	}
+	if m.Default != "" && validThoughtLevel(m.Default) {
+		for _, l := range m.Levels {
+			if l == m.Default {
+				return m.Default
+			}
+		}
+	}
+	return m.Levels[0]
+}
+
+func thoughtChoicesFor(levels []string) []configChoice {
+	base := thoughtChoices()
+	if len(levels) == 0 {
+		return base
+	}
+	byVal := make(map[string]configChoice, len(base))
+	for _, c := range base {
+		byVal[c.Value] = c
+	}
+	out := make([]configChoice, 0, len(levels))
+	for _, lv := range levels {
+		if c, ok := byVal[lv]; ok {
+			out = append(out, c)
+		} else {
+			out = append(out, configChoice{Value: lv, Name: strings.ToUpper(lv[:1]) + lv[1:], Description: lv})
+		}
+	}
+	if len(out) == 0 {
+		return base
+	}
+	return out
+}
+
+func (d *Driver) extraCatalogPath() string {
+	path := d.extraFeedPath(d.cfg.ExtraCatalogPath, "grock-deployments-catalog.json")
 	st, err := os.Stat(path)
 	if err != nil || st.IsDir() || st.Size() == 0 {
 		return ""

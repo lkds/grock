@@ -129,12 +129,7 @@ func New(cfg Config) *Driver {
 	if cfg.StatePath == "" {
 		cfg.StatePath = defaultStatePath()
 	}
-	if cfg.ExtraProvidersPath == "" {
-		cfg.ExtraProvidersPath = defaultExtraProvidersPath()
-	}
-	if cfg.ExtraCatalogPath == "" {
-		cfg.ExtraCatalogPath = defaultExtraCatalogPath()
-	}
+
 	return &Driver{
 		cfg:         cfg,
 		sess:        make(map[string]*sessionState),

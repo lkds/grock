@@ -593,6 +593,48 @@ func (m *deployManager) updateDeployment(id string, fn func(*ModelDeployment) er
 	return dep, err
 }
 
+// buildDeploySpec translates a deployment + preset into the JSON spec consumed
+// by scripts/llm_runner.py (vLLM or llama.cpp engine).
+func buildDeploySpec(dep ModelDeployment, preset DeployPreset) (map[string]any, error) {
+	ctxLen := presetContextLen(preset, dep.GPUType)
+	if ctxLen <= 0 {
+		ctxLen = 32768
+	}
+	switch presetEngine(preset) {
+	case "llama_cpp":
+		if strings.TrimSpace(preset.GGUFRepo) == "" || len(preset.GGUFFiles) == 0 {
+			return nil, fmt.Errorf("preset %s: llama_cpp requires ggufRepo and ggufFiles", preset.ID)
+		}
+		return map[string]any{
+			"engine":           "llama_cpp",
+			"session_name":     dep.SessionName,
+			"gpu_type":         dep.GPUType,
+			"model_id":         dep.ModelID,
+			"gguf_repo":        preset.GGUFRepo,
+			"gguf_files":       preset.GGUFFiles,
+			"gguf_sizes":       preset.GGUFSizes,
+			"llama_extra_args": preset.LlamaExtraArgs,
+			"max_model_len":    ctxLen,
+			"port":             deployTunnelRemotePort,
+		}, nil
+	default:
+		return map[string]any{
+			"engine":                 "vllm",
+			"session_name":           dep.SessionName,
+			"gpu_type":               dep.GPUType,
+			"hf_repo":                dep.HFRepo,
+			"served_model_name":      dep.ModelID,
+			"max_model_len":          ctxLen,
+			"dtype":                  dtypeForDeployGPU(dep.GPUType),
+			"port":                   deployTunnelRemotePort,
+			"tool_call_parser":       preset.ToolCallParser,
+			"reasoning_parser":       preset.ReasoningParser,
+			"trust_remote_code":      preset.TrustRemoteCode,
+			"gpu_memory_utilization": 0.90,
+		}, nil
+	}
+}
+
 func (m *deployManager) runDeploy(ctx context.Context, dep ModelDeployment) {
 	dir := m.deployDir(dep.ID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -603,17 +645,10 @@ func (m *deployManager) runDeploy(ctx context.Context, dep ModelDeployment) {
 	logPath := filepath.Join(dir, "deploy.log")
 	preset, _ := findDeployPreset(dep.PresetID)
 
-	spec := map[string]any{
-		"session_name":           dep.SessionName,
-		"gpu_type":               dep.GPUType,
-		"hf_repo":                dep.HFRepo,
-		"served_model_name":      dep.ModelID,
-		"max_model_len":          presetContextLen(preset, dep.GPUType),
-		"dtype":                  dtypeForDeployGPU(dep.GPUType),
-		"port":                   deployTunnelRemotePort,
-		"tool_call_parser":       preset.ToolCallParser,
-		"reasoning_parser":       preset.ReasoningParser,
-		"gpu_memory_utilization": 0.90,
+	spec, serr := buildDeploySpec(dep, preset)
+	if serr != nil {
+		m.failDeployment(dep.ID, serr.Error())
+		return
 	}
 	specRaw, _ := json.MarshalIndent(spec, "", "  ")
 	if err := os.WriteFile(specPath, specRaw, 0o644); err != nil {

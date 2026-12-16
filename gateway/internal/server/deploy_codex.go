@@ -47,17 +47,33 @@ func buildCodexDeployCatalogEntry(dep ModelDeployment, priority int) map[string]
 	if ctxLen <= 0 {
 		ctxLen = 32768
 	}
-	levels := []map[string]string{
-		{"effort": "low", "description": "Fast responses with lighter reasoning"},
-		{"effort": "medium", "description": "Balances speed and reasoning depth"},
-		{"effort": "high", "description": "Greater reasoning depth for complex problems"},
-		{"effort": "xhigh", "description": "Extra high reasoning depth for complex problems"},
+	levelDescriptions := map[string]string{
+		"low":    "Fast responses with lighter reasoning",
+		"medium": "Balances speed and reasoning depth",
+		"high":   "Greater reasoning depth for complex problems",
+		"xhigh":  "Extra high reasoning depth for complex problems",
+	}
+	levelOrder := []string{"low", "medium", "high", "xhigh"}
+	if len(preset.ReasoningLevels) > 0 {
+		levelOrder = preset.ReasoningLevels
+	}
+	levels := make([]map[string]string, 0, len(levelOrder))
+	for _, lv := range levelOrder {
+		desc := levelDescriptions[lv]
+		if desc == "" {
+			desc = lv
+		}
+		levels = append(levels, map[string]string{"effort": lv, "description": desc})
+	}
+	defaultLevel := "medium"
+	if preset.DefaultReasoningLevel != "" {
+		defaultLevel = preset.DefaultReasoningLevel
 	}
 	return map[string]any{
 		"slug":                             dep.ModelID,
 		"display_name":                     dep.Name,
 		"description":                      "Grock 本机部署 · Colab " + dep.GPUType,
-		"default_reasoning_level":          "medium",
+		"default_reasoning_level":          defaultLevel,
 		"supported_reasoning_levels":       levels,
 		"context_window":                   ctxLen,
 		"effective_context_window_percent": 90,

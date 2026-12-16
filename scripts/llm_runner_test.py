@@ -100,3 +100,66 @@ class LlmRunnerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LlamaRunnerTests(unittest.TestCase):
+    def test_build_llama_server_args(self):
+        spec = {
+            "model_id": "qwen4-35b-a3b-abliterated",
+            "port": 8000,
+            "max_model_len": 32768,
+            "llama_extra_args": ["--load-mode", "mmap", "-ot", "per_layer_token_embd=CPU"],
+        }
+        args = lr.build_llama_server_args(spec, "/content/models/main.gguf")
+        joined = " ".join(args)
+        self.assertIn("-m /content/models/main.gguf", joined)
+        self.assertIn("--host 127.0.0.1", joined)
+        self.assertIn("-ngl 99", joined)
+        self.assertIn("-c 32768", joined)
+        self.assertIn("--jinja", joined)
+        self.assertIn("--alias qwen4-35b-a3b-abliterated", joined)
+        self.assertIn("-ot per_layer_token_embd=CPU", joined)
+
+    def test_vllm_args_trust_remote_code(self):
+        args = lr.build_vllm_args({
+            "hf_repo": "huihui-ai/Huihui-Qwen3.5-4B-abliterated",
+            "served_model_name": "qwen3.5-4b-abliterated",
+            "port": 8000,
+            "max_model_len": 16384,
+            "dtype": "float16",
+            "tool_call_parser": "qwen3_coder",
+            "reasoning_parser": "qwen3",
+            "trust_remote_code": True,
+        })
+        self.assertIn("--trust-remote-code", args)
+        self.assertIn("qwen3_coder", args)
+
+    def test_remote_llama_script_compiles(self):
+        spec = {
+            "session_name": "studio-llm-test",
+            "gpu_type": "L4",
+            "model_id": "qwen4-35b-a3b-abliterated",
+            "gguf_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+            "gguf_files": ["UD-IQ4_XS/main-00001-of-00002.gguf", "UD-IQ4_XS/main-00002-of-00002.gguf"],
+            "gguf_sizes": [20516282464, 11520258240],
+            "max_model_len": 32768,
+            "port": 8000,
+            "llama_extra_args": ["-ot", "per_layer_token_embd=CPU"],
+        }
+        release = {
+            "tag": "b13360",
+            "llama_url": "https://example.invalid/llama.tar.gz",
+            "cudart_url": "https://example.invalid/cudart.tar.gz",
+        }
+        script = lr.build_remote_llama_script(spec, release)
+        self.assertIn("GROCK_EVENT:", script)
+        self.assertIn("llama-server", script)
+        self.assertIn("per_layer_token_embd=CPU", script)
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(script)
+            path = tf.name
+        try:
+            proc = subprocess.run([sys.executable, "-m", "py_compile", path], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        finally:
+            os.remove(path)

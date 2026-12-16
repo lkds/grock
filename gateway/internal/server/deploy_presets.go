@@ -41,7 +41,8 @@ type DeployPreset struct {
 	Name            string         `json:"name"`
 	Subtitle        string         `json:"subtitle"`
 	Description     string         `json:"description"`
-	HFRepo          string         `json:"hfRepo"`
+	Engine          string         `json:"engine,omitempty"` // "" (vllm) | "llama_cpp"
+	HFRepo          string         `json:"hfRepo,omitempty"` // vLLM engine
 	ModelID         string         `json:"modelId"`
 	SizeLabel       string         `json:"sizeLabel"`
 	ContextLen      int            `json:"contextLen"`
@@ -49,6 +50,25 @@ type DeployPreset struct {
 	GPUs            []string       `json:"gpus"`
 	ToolCallParser  string         `json:"toolCallParser,omitempty"`
 	ReasoningParser string         `json:"reasoningParser,omitempty"`
+	TrustRemoteCode bool           `json:"trustRemoteCode,omitempty"`
+	// ReasoningLevels restricts the Codex reasoning ladder for this model
+	// (e.g. Qwen4 accepts only low/high/xhigh).
+	ReasoningLevels       []string `json:"reasoningLevels,omitempty"`
+	DefaultReasoningLevel string   `json:"defaultReasoningLevel,omitempty"`
+
+	// GGUF / llama.cpp engine fields.
+	GGUFRepo       string   `json:"ggufRepo,omitempty"`
+	GGUFFiles      []string `json:"ggufFiles,omitempty"`
+	GGUFSizes      []int64  `json:"-"`
+	LlamaExtraArgs []string `json:"-"`
+}
+
+func presetEngine(p DeployPreset) string {
+	e := strings.ToLower(strings.TrimSpace(p.Engine))
+	if e == "" {
+		return "vllm"
+	}
+	return e
 }
 
 var deployPresets = []DeployPreset{
@@ -105,6 +125,58 @@ var deployPresets = []DeployPreset{
 		GPUs:            []string{"A100", "H100"},
 		ToolCallParser:  "hermes",
 		ReasoningParser: "qwen3",
+	},
+	{
+		ID:          "qwen3.5-4b-abliterated-gguf",
+		Name:        "Qwen3.5 4B (无审查 · GGUF)",
+		Subtitle:    "无审查 · T4 最快",
+		Description: "huihui-ai Qwen3.5-4B-abliterated 的 Q4_K_M GGUF（约 2.7GB），llama.cpp 提供 OpenAI Responses 兼容 API；T4 16GB 宽裕，启动快。",
+		Engine:      "llama_cpp",
+		ModelID:     "qwen3.5-4b-abliterated",
+		SizeLabel:   "4B · Q4_K_M · ~2.7GB",
+		ContextLen:  32768,
+		GPUs:        []string{"T4", "L4", "G4", "A100", "H100"},
+		GGUFRepo:    "mradermacher/Huihui-Qwen3.5-4B-abliterated-GGUF",
+		GGUFFiles:   []string{"Huihui-Qwen3.5-4B-abliterated.Q4_K_M.gguf"},
+		GGUFSizes:   []int64{2707514688},
+	},
+	{
+		ID:          "qwen3.5-9b-abliterated-gguf",
+		Name:        "Qwen3.5 9B (无审查 · GGUF)",
+		Subtitle:    "无审查 · GGUF 低显存",
+		Description: "huihui-ai Qwen3.5-9B-abliterated 的 Q4_K_M GGUF（约 5.6GB），由 llama.cpp 提供 OpenAI Responses 兼容 API，T4 16GB 宽裕。",
+		Engine:      "llama_cpp",
+		ModelID:     "qwen3.5-9b-abliterated",
+		SizeLabel:   "9B · Q4_K_M · ~5.6GB",
+		ContextLen:  32768,
+		GPUs:        []string{"T4", "L4", "G4", "A100", "H100"},
+		GGUFRepo:    "mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF",
+		GGUFFiles:   []string{"Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"},
+		GGUFSizes:   []int64{5627045248},
+	},
+	{
+		ID:          "qwen4-35b-a3b-abliterated",
+		Name:        "Qwen4 35B-A3B (无审查 · GGUF)",
+		Subtitle:    "无审查 · L4 需 GGUF",
+		Description: "SC117 Qwen4-35B-A3B-abliterated 的 UD-IQ4_XS GGUF：主权重 20.5GB 进显存，PLE 11.5GB 驻留系统内存；需要 L4 24GB 及以上 GPU（不支持 T4）。",
+		Engine:      "llama_cpp",
+		ModelID:     "qwen4-35b-a3b-abliterated",
+		SizeLabel:   "35B-A3B · IQ4_XS · 主 20.5GB + PLE 11.5GB",
+		ContextLen:  32768,
+		GPUs:        []string{"L4", "G4", "A100", "H100"},
+		GGUFRepo:    "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+		GGUFFiles: []string{
+			"UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+			"UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf",
+		},
+		GGUFSizes:             []int64{20516282464, 11520258240},
+		ReasoningLevels:       []string{"low", "high", "xhigh"},
+		DefaultReasoningLevel: "high",
+		LlamaExtraArgs: []string{
+			"--load-mode", "mmap",
+			"--lazy-mode", "on",
+			"-ot", "per_layer_token_embd=CPU",
+		},
 	},
 }
 

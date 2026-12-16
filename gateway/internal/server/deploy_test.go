@@ -330,3 +330,65 @@ func TestDeployReconcileAfterRestart(t *testing.T) {
 		t.Fatalf("mid after reconcile = %+v", gotMid)
 	}
 }
+
+func TestDeploySpecBuildingForEngines(t *testing.T) {
+	// vLLM preset (Qwen3-8B on L4)
+	dep := ModelDeployment{
+		ID: "dep_x", Name: "q38", PresetID: "qwen3-8b", ModelID: "qwen3-8b",
+		HFRepo: "Qwen/Qwen3-8B", GPUType: "L4",
+		SessionName: "studio-llm-x", LocalPort: 18000, Status: deployStatusQueued,
+	}
+	preset, ok := findDeployPreset(dep.PresetID)
+	if !ok {
+		t.Fatalf("preset missing")
+	}
+	spec, err := buildDeploySpec(dep, preset)
+	if err != nil {
+		t.Fatalf("vllm spec: %v", err)
+	}
+	if spec["engine"] != "vllm" {
+		t.Fatalf("vllm spec = %+v", spec)
+	}
+	if spec["max_model_len"] != 32768 || spec["dtype"] != "bfloat16" {
+		t.Fatalf("vllm L4 spec dtype/ctx = %+v", spec)
+	}
+	if _, _, err := validateDeployRequest("qwen3.5-9b-abliterated-gguf", "T4"); err != nil {
+		t.Fatalf("Qwen3.5 9B GGUF on T4 should be valid: %v", err)
+	}
+	if _, _, err := validateDeployRequest("qwen3.5-4b-abliterated-gguf", "T4"); err != nil {
+		t.Fatalf("Qwen3.5 4B GGUF on T4 should be valid: %v", err)
+	}
+	if spec["tool_call_parser"] != "hermes" || spec["reasoning_parser"] != "qwen3" {
+		t.Fatalf("vllm parsers = %+v", spec)
+	}
+
+	// llama.cpp preset (Qwen4 abliterated on L4)
+	q4, ok := findDeployPreset("qwen4-35b-a3b-abliterated")
+	if !ok {
+		t.Fatalf("qwen4 preset missing")
+	}
+	q4dep := ModelDeployment{
+		ID: "dep_q4", Name: "q4", PresetID: q4.ID, ModelID: q4.ModelID, GPUType: "L4",
+		SessionName: "studio-llm-q4", LocalPort: 18001, Status: deployStatusQueued,
+	}
+	lspec, err := buildDeploySpec(q4dep, q4)
+	if err != nil {
+		t.Fatalf("llama spec: %v", err)
+	}
+	if lspec["engine"] != "llama_cpp" {
+		t.Fatalf("llama spec engine = %v", lspec["engine"])
+	}
+	files, _ := lspec["gguf_files"].([]string)
+	if len(files) != 2 {
+		t.Fatalf("gguf files = %v", lspec["gguf_files"])
+	}
+	if lspec["model_id"] != "qwen4-35b-a3b-abliterated" {
+		t.Fatalf("model id = %v", lspec["model_id"])
+	}
+	if _, _, err := validateDeployRequest("qwen4-35b-a3b-abliterated", "T4"); err == nil {
+		t.Fatalf("qwen4 on T4 must be rejected")
+	}
+	if _, _, err := validateDeployRequest("qwen3.5-9b-abliterated-gguf", "T4"); err != nil {
+		t.Fatalf("qwen3.5-9b gguf on T4 should be valid: %v", err)
+	}
+}
