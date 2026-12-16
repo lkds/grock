@@ -64,6 +64,13 @@ type Config struct {
 	RemoteModelsTTL time.Duration
 	// DisableRemoteModels disables live `/models` HTTP fetches (tests).
 	DisableRemoteModels bool
+	// ExtraProvidersPath points at Grock's local deployment provider feed
+	// (default ~/.codex/grock-providers.json). Extra providers are merged on
+	// top of config.toml without modifying it.
+	ExtraProvidersPath string
+	// ExtraCatalogPath points at the Codex model-catalog JSON generated for
+	// the deployed models (default ~/.codex/grock-deployments-catalog.json).
+	ExtraCatalogPath string
 }
 
 // Driver is the Codex CLI implementation of driver.AgentDriver.
@@ -121,6 +128,12 @@ func New(cfg Config) *Driver {
 	}
 	if cfg.StatePath == "" {
 		cfg.StatePath = defaultStatePath()
+	}
+	if cfg.ExtraProvidersPath == "" {
+		cfg.ExtraProvidersPath = defaultExtraProvidersPath()
+	}
+	if cfg.ExtraCatalogPath == "" {
+		cfg.ExtraCatalogPath = defaultExtraCatalogPath()
 	}
 	return &Driver{
 		cfg:         cfg,
@@ -306,12 +319,16 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID, cwd string, input 
 	}
 	rawPrefs := s.prefs
 	s.mu.Unlock()
-	prefs, _ := d.normalizePrefs(ctx, rawPrefs)
+	prefs, cat := d.normalizePrefs(ctx, rawPrefs)
 	if thread != "" && !strings.HasPrefix(thread, NewSessionPrefix) && prefs.Provider != "" {
 		d.syncThreadProvider(ctx, thread, prefs.Provider)
 	}
 
-	args := buildArgs(resolved, thread, prefs, images, prompt)
+	extraCatalog := ""
+	if p, ok := findProvider(cat.providers, prefs.Provider); ok && p.Extra {
+		extraCatalog = d.extraCatalogPath()
+	}
+	args := buildArgsWithProviders(resolved, thread, prefs, images, prompt, cat.providers, extraCatalog)
 	cmd := exec.Command(d.cfg.Bin, args...)
 	cmd.Dir = resolved
 	cmd.Env = d.cfg.Env
@@ -588,6 +605,10 @@ func (d *Driver) buildPrompt(input driver.PromptInput) (string, []string, error)
 // (`-c sandbox_mode=...`); full-auto uses the dangerous bypass flag so no
 // approval prompt can ever block a headless turn.
 func buildArgs(cwd, thread string, prefs sessionPrefs, images []string, prompt string) []string {
+	return buildArgsWithProviders(cwd, thread, prefs, images, prompt, nil, "")
+}
+
+func buildArgsWithProviders(cwd, thread string, prefs sessionPrefs, images []string, prompt string, providers []providerSpec, extraCatalogPath string) []string {
 	args := []string{"exec"}
 	resume := thread != "" && !strings.HasPrefix(thread, NewSessionPrefix)
 	if resume {
@@ -612,6 +633,9 @@ func buildArgs(cwd, thread string, prefs sessionPrefs, images []string, prompt s
 	}
 	if prefs.Provider != "" {
 		args = append(args, "-c", `model_provider="`+prefs.Provider+`"`)
+		if p, ok := findProvider(providers, prefs.Provider); ok && p.Extra {
+			args = append(args, extraProviderArgs(p, extraCatalogPath)...)
+		}
 	}
 	if prefs.Model != "" {
 		args = append(args, "-m", prefs.Model)

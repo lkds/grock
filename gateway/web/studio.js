@@ -93,7 +93,15 @@
     activeReverseCallbacks: {},
     activeEnhanceProgress: {},
     activeEnhanceTask: null,
-    activeEnhanceCallbacks: {}
+    activeEnhanceCallbacks: {},
+    deployments: [],
+    deployPresets: [],
+    deployGpus: [],
+    deployPresetId: '',
+    deployGpuType: '',
+    deployMetaLoaded: false,
+    deploySubmitting: false,
+    deployLogs: {}
   };
 
   let lbScale = 1;
@@ -240,11 +248,12 @@
         </button>
         <div class="studio-title-wrap">
           <strong>AI 创作</strong>
-          <small id="studioSubtitle">百炼极速 + Colab ComfyUI</small>
+          <small id="studioSubtitle">百炼生图 · Colab ComfyUI · 模型部署</small>
         </div>
         <div class="studio-desktop-switch" id="studioDesktopSwitch">
           <button class="studio-pill active" id="studioDeskGalleryBtn" type="button">画廊</button>
           <button class="studio-pill" id="studioDeskAssetsBtn" type="button">资产 <span class="studio-tab-badge" id="studioDeskAssetBadge" hidden>0</span></button>
+          <button class="studio-pill" id="studioDeskDeployBtn" type="button">模型</button>
         </div>
         <button class="studio-capsule" id="studioCapsuleBtn" type="button" data-tone="online">
           <span class="studio-capsule-dot" aria-hidden="true"></span>
@@ -292,6 +301,32 @@
             <div class="studio-gallery-footer" id="studioGalleryFooter" hidden></div>
           </div>
         </section>
+
+        <section class="studio-pane" data-pane="deploy">
+          <div class="studio-scroll">
+            <div class="deploy-intro">
+              <strong>本机模型部署</strong>
+              <small>Colab GPU 上跑 vLLM，经 SSH 端口转发只暴露在本机 127.0.0.1，并自动接入 Codex Provider。</small>
+            </div>
+            <div class="deploy-form">
+              <label class="deploy-field">
+                <span>模型预设</span>
+                <select class="text-input" id="deployPresetSel"></select>
+              </label>
+              <label class="deploy-field">
+                <span>Colab GPU</span>
+                <select class="text-input" id="deployGpuSel"></select>
+              </label>
+              <label class="deploy-field">
+                <span>显示名称</span>
+                <input class="text-input" id="deployNameInp" placeholder="可选，默认使用模型名" autocomplete="off" />
+              </label>
+              <div class="deploy-preset-desc" id="deployPresetDesc"></div>
+              <button class="studio-generate-btn" id="deploySubmitBtn" type="button">部署到 Colab GPU</button>
+            </div>
+            <div class="deploy-list" id="deployList"></div>
+          </div>
+        </section>
       </div>
 
       <nav class="studio-bottom-tabs" role="tablist" aria-label="AI 创作视图">
@@ -302,6 +337,7 @@
         <button class="studio-tab-btn" id="studioTabGallery" type="button" data-studio-tab="gallery">
           画廊 <span class="studio-tab-badge" id="studioGalleryBadge" hidden>0</span>
         </button>
+        <button class="studio-tab-btn" id="studioTabDeploy" type="button" data-studio-tab="deploy">模型</button>
       </nav>
 
       <div class="sheet" id="studioSheet" hidden>
@@ -372,6 +408,28 @@
     $('studioTabGallery').addEventListener('click', () => setActiveTab('gallery'));
     $('studioDeskGalleryBtn').addEventListener('click', () => setActiveTab('gallery'));
     $('studioDeskAssetsBtn').addEventListener('click', () => setActiveTab('assets'));
+    $('studioTabDeploy').addEventListener('click', () => setActiveTab('deploy'));
+    $('studioDeskDeployBtn').addEventListener('click', () => setActiveTab('deploy'));
+    $('deployPresetSel').addEventListener('change', (ev) => {
+      st.deployPresetId = ev.target.value;
+      ensureDeployGpuSelection();
+      renderDeployPane();
+    });
+    $('deployGpuSel').addEventListener('change', (ev) => {
+      st.deployGpuType = ev.target.value;
+      renderDeployPane();
+    });
+    $('deployNameInp').addEventListener('input', (ev) => { st.deployName = ev.target.value; });
+    $('deploySubmitBtn').addEventListener('click', () => submitDeploy());
+    $('deployList').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-deploy-action]');
+      if (!btn) return;
+      const id = btn.dataset.deployId;
+      const act = btn.dataset.deployAction;
+      if (act === 'stop') stopDeployment(id, btn);
+      else if (act === 'logs') toggleDeployLogs(id);
+      else if (act === 'copy') copyDeployUrl(id);
+    });
     $('studioAssetSearchInp').addEventListener('input', (ev) => {
       st.assetSearch = ev.target.value || '';
       renderAssetsPane();
@@ -402,6 +460,8 @@
     if (tab === 'gallery' || tab === 'assets') {
       st.activeTab = tab;
       st.desktopRight = tab;
+    } else if (tab === 'deploy') {
+      st.activeTab = 'deploy';
     } else {
       st.activeTab = 'create';
     }
@@ -413,11 +473,16 @@
     $('studioTabCreate')?.classList.toggle('active', st.activeTab === 'create');
     $('studioTabAssets')?.classList.toggle('active', st.activeTab === 'assets');
     $('studioTabGallery')?.classList.toggle('active', st.activeTab === 'gallery');
-    $('studioDeskGalleryBtn')?.classList.toggle('active', st.desktopRight === 'gallery');
-    $('studioDeskAssetsBtn')?.classList.toggle('active', st.desktopRight === 'assets');
+    $('studioTabDeploy')?.classList.toggle('active', st.activeTab === 'deploy');
+    $('studioDeskGalleryBtn')?.classList.toggle('active', st.activeTab !== 'deploy' && st.desktopRight === 'gallery');
+    $('studioDeskAssetsBtn')?.classList.toggle('active', st.activeTab !== 'deploy' && st.desktopRight === 'assets');
+    $('studioDeskDeployBtn')?.classList.toggle('active', st.activeTab === 'deploy');
     if (st.activeTab === 'gallery') {
       st.unseenOutputs = 0;
       renderGalleryBadge();
+    }
+    if (st.activeTab === 'deploy') {
+      refreshDeployments();
     }
   }
 
@@ -4076,6 +4141,300 @@
     }
   }
 
+  function upsertDeployment(dep) {
+    if (!dep || !dep.id) return;
+    const idx = st.deployments.findIndex((d) => d.id === dep.id);
+    if (idx >= 0) st.deployments[idx] = dep;
+    else st.deployments.unshift(dep);
+  }
+
+  function deployStatusText(dep) {
+    const map = {
+      queued: '排队中',
+      starting_gpu: '分配 GPU 中',
+      installing: '安装依赖中',
+      starting_server: '加载模型 / 下载权重',
+      connecting: '建立本机转发',
+      ready: '就绪',
+      degraded: '等待恢复',
+      stopping: '停止中',
+      stopped: '已停止',
+      failed: '部署失败'
+    };
+    return map[dep.status] || dep.status || '未知';
+  }
+
+  function deployStatusTone(dep) {
+    if (dep.status === 'ready') return 'ok';
+    if (dep.status === 'failed') return 'err';
+    if (dep.status === 'stopped' || dep.status === 'stopping') return 'muted';
+    if (dep.status === 'degraded') return 'warn';
+    return 'busy';
+  }
+
+  function deployIsActive(dep) {
+    return !['stopped', 'failed'].includes(dep.status || '');
+  }
+
+  function selectedDeployPreset() {
+    return st.deployPresets.find((p) => p.id === st.deployPresetId) || st.deployPresets[0] || null;
+  }
+
+  function ensureDeployGpuSelection() {
+    const preset = selectedDeployPreset();
+    if (!preset) return;
+    const allowed = preset.gpus || [];
+    if (!allowed.length) return;
+    if (!allowed.includes(st.deployGpuType)) {
+      st.deployGpuType = allowed.includes('L4') ? 'L4' : allowed[0];
+    }
+  }
+
+  function deployBaseUrl(dep) {
+    return 'http://127.0.0.1:' + (dep.localPort || 0) + '/v1';
+  }
+
+  async function refreshDeployments() {
+    try {
+      const data = await api('/api/deployments');
+      if (!data) return;
+      if (Array.isArray(data.presets)) st.deployPresets = data.presets;
+      if (Array.isArray(data.gpus)) st.deployGpus = data.gpus;
+      if (Array.isArray(data.deployments)) st.deployments = data.deployments;
+      st.deployMetaLoaded = true;
+      if (st.deployPresets.length && !st.deployPresets.some((p) => p.id === st.deployPresetId)) {
+        st.deployPresetId = st.deployPresets[0].id;
+      }
+      ensureDeployGpuSelection();
+      renderDeployPane();
+    } catch (err) {
+      // keep last known state; WS updates will refresh when available
+    }
+  }
+
+  function renderDeployPane() {
+    const presetSel = $('deployPresetSel');
+    const gpuSel = $('deployGpuSel');
+    const desc = $('deployPresetDesc');
+    const list = $('deployList');
+    if (!presetSel || !gpuSel || !list) return;
+
+    const preset = selectedDeployPreset();
+    const presetsKey = st.deployPresets.map((p) => p.id).join(',');
+    if (presetSel.dataset.optsKey !== presetsKey) {
+      presetSel.innerHTML = '';
+      st.deployPresets.forEach((p) => {
+        const op = document.createElement('option');
+        op.value = p.id;
+        op.textContent = p.name + (p.sizeLabel ? ' · ' + p.sizeLabel : '');
+        presetSel.appendChild(op);
+      });
+      presetSel.dataset.optsKey = presetsKey;
+    }
+    if (preset) presetSel.value = preset.id;
+
+    const allowedGpus = preset ? (preset.gpus || []) : [];
+    const gpuOpts = st.deployGpus.filter((g) => !allowedGpus.length || allowedGpus.includes(g.id));
+    const gpuKey = gpuOpts.map((g) => g.id).join(',');
+    if (gpuSel.dataset.optsKey !== gpuKey) {
+      gpuSel.innerHTML = '';
+      gpuOpts.forEach((g) => {
+        const op = document.createElement('option');
+        op.value = g.id;
+        op.textContent = g.label + (g.vramGb ? ' · ' + g.vramGb + 'GB' : '') + (g.paid ? ' · 需确认' : '');
+        gpuSel.appendChild(op);
+      });
+      gpuSel.dataset.optsKey = gpuKey;
+    }
+    ensureDeployGpuSelection();
+    if (st.deployGpuType) gpuSel.value = st.deployGpuType;
+
+    if (desc) {
+      if (!preset) {
+        desc.textContent = '';
+      } else {
+        const g = st.deployGpus.find((x) => x.id === st.deployGpuType);
+        desc.textContent = (preset.description || '') + (g && g.desc ? ' · ' + g.desc : '');
+      }
+    }
+    const nameInp = $('deployNameInp');
+    if (nameInp && document.activeElement !== nameInp && nameInp.value !== (st.deployName || '')) {
+      nameInp.value = st.deployName || '';
+    }
+    const submitBtn = $('deploySubmitBtn');
+    if (submitBtn) {
+      submitBtn.disabled = st.deploySubmitting || !preset;
+      submitBtn.textContent = st.deploySubmitting ? '提交中…' : '部署到 Colab GPU';
+    }
+
+    list.innerHTML = '';
+    const deps = st.deployments || [];
+    if (!deps.length) {
+      list.appendChild(mk('div', 'deploy-empty', '还没有部署。选择模型和 GPU 后点上方按钮；首次需安装 vLLM 并下载模型权重。'));
+      return;
+    }
+    deps.forEach((dep) => {
+      const card = mk('div', 'deploy-card');
+      card.dataset.status = dep.status || '';
+
+      const head = mk('div', 'deploy-card-head');
+      const title = mk('div', 'deploy-card-title');
+      title.appendChild(mk('strong', '', dep.name || dep.modelId || ''));
+      title.appendChild(mk('small', '', (dep.modelId || '') + ' · ' + (dep.gpuType || '') + ' · 127.0.0.1:' + (dep.localPort || '')));
+      head.appendChild(title);
+      head.appendChild(mk('span', 'deploy-status ' + deployStatusTone(dep), deployStatusText(dep)));
+      card.appendChild(head);
+
+      if (deployIsActive(dep) && dep.status !== 'ready') {
+        const wrap = mk('div', 'deploy-progress');
+        const bar = mk('div', 'deploy-progress-bar');
+        const fill = mk('div', 'deploy-progress-fill');
+        fill.style.width = Math.max(4, Math.min(100, Number(dep.progressPct) || 0)) + '%';
+        bar.appendChild(fill);
+        wrap.appendChild(bar);
+        wrap.appendChild(mk('small', 'deploy-stage', dep.stageLabel || '处理中…'));
+        card.appendChild(wrap);
+      } else if (dep.stageLabel) {
+        card.appendChild(mk('div', 'deploy-stage-line', dep.stageLabel));
+      }
+      if (dep.error) card.appendChild(mk('div', 'deploy-error', dep.error));
+
+      const actions = mk('div', 'deploy-actions');
+      if (dep.status === 'ready' || dep.status === 'degraded') {
+        const urlBox = mk('div', 'deploy-url');
+        urlBox.appendChild(mk('code', '', deployBaseUrl(dep)));
+        actions.appendChild(urlBox);
+        const copyBtn = mk('button', 'btn ghost sm', '复制地址');
+        copyBtn.type = 'button';
+        copyBtn.dataset.deployAction = 'copy';
+        copyBtn.dataset.deployId = dep.id;
+        actions.appendChild(copyBtn);
+      }
+      const logBtn = mk('button', 'btn ghost sm', st.deployLogs[dep.id] && st.deployLogs[dep.id].open ? '收起日志' : '日志');
+      logBtn.type = 'button';
+      logBtn.dataset.deployAction = 'logs';
+      logBtn.dataset.deployId = dep.id;
+      actions.appendChild(logBtn);
+      if (deployIsActive(dep) && dep.status !== 'stopping') {
+        const stopBtn = mk('button', 'btn ghost sm danger', '停止');
+        stopBtn.type = 'button';
+        stopBtn.dataset.deployAction = 'stop';
+        stopBtn.dataset.deployId = dep.id;
+        actions.appendChild(stopBtn);
+      }
+      card.appendChild(actions);
+
+      if (dep.status === 'ready') {
+        card.appendChild(mk('div', 'deploy-hint', '已接入会话 Provider：' + (dep.providerId || ('colab_' + dep.id)) + '（在模型选择里选「Colab · ' + (dep.name || dep.modelId) + '」）'));
+      }
+      if (st.deployLogs[dep.id] && st.deployLogs[dep.id].open) {
+        const logText = st.deployLogs[dep.id].loading ? '加载日志中…' : (st.deployLogs[dep.id].text || '（暂无日志）');
+        card.appendChild(mk('pre', 'deploy-log-pre', logText));
+      }
+      list.appendChild(card);
+    });
+  }
+
+  async function submitDeploy() {
+    if (st.deploySubmitting) return;
+    const preset = selectedDeployPreset();
+    if (!preset) return;
+    const gpu = st.deployGpuType;
+    if (!gpu) {
+      toast('请选择 GPU', 'error');
+      return;
+    }
+    const gpuMeta = (st.deployGpus || []).find((g) => g.id === gpu);
+    if (gpuMeta && gpuMeta.paid) {
+      const ok = host().confirm
+        ? await host().confirm('高算力 GPU 确认', `部署将使用 ${gpu}，会消耗较多 Colab CU，确认继续？`, '确认部署')
+        : window.confirm(`部署将使用 ${gpu}，会消耗较多 Colab CU，确认继续？`);
+      if (!ok) return;
+    }
+    st.deploySubmitting = true;
+    renderDeployPane();
+    try {
+      const res = await api('/api/deployments', {
+        method: 'POST',
+        body: { presetId: preset.id, gpuType: gpu, name: st.deployName || '' }
+      });
+      if (res && res.deployment) {
+        upsertDeployment(res.deployment);
+        st.deployName = '';
+        renderDeployPane();
+        toast('部署已开始，正在分配 Colab GPU…');
+      }
+    } catch (err) {
+      toast('部署失败: ' + (err && err.message ? err.message : err), 'error');
+    } finally {
+      st.deploySubmitting = false;
+      renderDeployPane();
+    }
+  }
+
+  async function stopDeployment(id, btn) {
+    const dep = st.deployments.find((d) => d.id === id);
+    const ok = host().confirm
+      ? await host().confirm('停止部署', `确认停止「${dep ? dep.name : id}」并释放 Colab GPU？`, '停止')
+      : window.confirm('确认停止并释放 Colab GPU？');
+    if (!ok) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/deployments/' + encodeURIComponent(id), { method: 'DELETE' });
+      if (res && res.deployment) {
+        upsertDeployment(res.deployment);
+        toast('已停止并释放 GPU');
+      }
+    } catch (err) {
+      toast('停止失败: ' + (err && err.message ? err.message : err), 'error');
+    } finally {
+      renderDeployPane();
+    }
+  }
+
+  async function loadDeployLogs(id) {
+    st.deployLogs[id] = Object.assign({}, st.deployLogs[id] || {}, { open: true, loading: true });
+    renderDeployPane();
+    try {
+      const res = await api('/api/deployments/' + encodeURIComponent(id) + '/logs');
+      st.deployLogs[id] = { open: true, loading: false, text: (res && res.logs) || '' };
+    } catch (err) {
+      st.deployLogs[id] = { open: true, loading: false, text: '加载日志失败: ' + (err && err.message ? err.message : err) };
+    }
+    renderDeployPane();
+  }
+
+  function toggleDeployLogs(id) {
+    const cur = st.deployLogs[id];
+    if (cur && cur.open) {
+      st.deployLogs[id] = Object.assign({}, cur, { open: false });
+      renderDeployPane();
+      return;
+    }
+    loadDeployLogs(id);
+  }
+
+  async function copyDeployUrl(id) {
+    const dep = st.deployments.find((d) => d.id === id);
+    if (!dep) return;
+    const url = deployBaseUrl(dep);
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const tmp = document.createElement('textarea');
+        tmp.value = url;
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand('copy');
+        document.body.removeChild(tmp);
+      }
+      toast('已复制：' + url);
+    } catch (err) {
+      toast('复制失败', 'error');
+    }
+  }
+
   function renderAll() {
     renderCapsule();
     renderEngineFilter();
@@ -4083,6 +4442,7 @@
     renderCreateForm();
     renderAssetsPane();
     renderGallery();
+    renderDeployPane();
   }
 
   async function refreshBootstrap() {
@@ -4105,10 +4465,12 @@
         st.assetJobs = data.assetJobs || [];
         st.activeReverseTask = data.activeReverseTask || null;
         st.activeEnhanceTask = data.activeEnhanceTask || null;
+        if (Array.isArray(data.deployments)) st.deployments = data.deployments;
         mergeOutputsList(data.recentOutputs || [], data.outputsTotal);
         if (!st.selectedGpuType && st.settings.defaultGpu) st.selectedGpuType = st.settings.defaultGpu;
         st.bootstrapped = true;
         renderAll();
+        refreshDeployments();
       }
     } catch (err) {
       toast('加载 AI 创作数据失败: ' + err.message, 'error');
@@ -4178,6 +4540,9 @@
         if (!st.outputs.length) st.gallerySelectMode = false;
         renderGallery();
         renderAssetsPane();
+      } else if (frame.type === 'deployment_update' && frame.payload) {
+        upsertDeployment(frame.payload);
+        renderDeployPane();
       } else if (frame.type === 'gpu_state' && frame.payload) {
         st.gpu = Object.assign({}, st.gpu, frame.payload);
         renderCapsule();

@@ -68,12 +68,16 @@ type modelSpec struct {
 // providerSpec describes one `[model_providers.<id>]` section in Codex's
 // config.toml.
 type providerSpec struct {
-	ID          string
-	Name        string
-	BaseURL     string
-	WireAPI     string
-	BearerToken string
-	EnvKey      string
+	ID                 string
+	Name               string
+	BaseURL            string
+	WireAPI            string
+	BearerToken        string
+	EnvKey             string
+	RequiresOpenAIAuth bool
+	// Extra marks providers coming from Grock's deployment feed; they are
+	// passed to `codex exec` via -c overrides instead of config.toml.
+	Extra bool
 }
 
 // codexTOMLConfig captures the subset of ~/.codex/config.toml Grock needs.
@@ -303,6 +307,8 @@ func parseCodexConfig(data []byte) codexTOMLConfig {
 				p.BearerToken = val
 			case "env_key":
 				p.EnvKey = val
+			case "requires_openai_auth":
+				p.RequiresOpenAIAuth = strings.EqualFold(strings.TrimSpace(val), "true")
 			}
 		}
 	}
@@ -589,6 +595,11 @@ func mergeProviderModels(p *providerSpec, localCatalog []modelSpec, remoteIDs []
 func (d *Driver) resolveCatalogFor(ctx context.Context, providerOverride string, forceRefresh bool) resolvedCatalog {
 	localCatalog, _ := readModelCatalog(d.cfg.CatalogPath)
 	cfg := readCodexConfig(d.cfg.ConfigPath)
+	for _, ep := range d.readExtraProviders() {
+		if _, exists := findProvider(cfg.Providers, ep.ID); !exists {
+			cfg.Providers = append(cfg.Providers, ep)
+		}
+	}
 
 	defaultProvider := ""
 	if p, ok := findProvider(cfg.Providers, cfg.ModelProvider); ok {
@@ -974,4 +985,121 @@ func configChoiceNames(choices []configChoice) string {
 		names = append(names, c.Value)
 	}
 	return strings.Join(names, ", ")
+}
+
+// ---- Grock local deployment provider feed ---------------------------------
+
+const maxExtraProviderFileBytes = 1 << 20
+
+type extraProviderEntry struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	BaseURL            string `json:"base_url"`
+	WireAPI            string `json:"wire_api"`
+	BearerToken        string `json:"experimental_bearer_token,omitempty"`
+	EnvKey             string `json:"env_key,omitempty"`
+	RequiresOpenAIAuth *bool  `json:"requires_openai_auth,omitempty"`
+}
+
+func defaultExtraProvidersPath() string {
+	return filepath.Join(codexHomeDir(), "grock-providers.json")
+}
+
+func defaultExtraCatalogPath() string {
+	return filepath.Join(codexHomeDir(), "grock-deployments-catalog.json")
+}
+
+func validProviderID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// readExtraProviders loads Grock's local deployment provider feed. Missing or
+// malformed files are ignored so the Codex driver keeps working without them.
+func (d *Driver) readExtraProviders() []providerSpec {
+	path := strings.TrimSpace(d.cfg.ExtraProvidersPath)
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 || len(data) > maxExtraProviderFileBytes {
+		return nil
+	}
+	var entries []extraProviderEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil
+	}
+	out := make([]providerSpec, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		id := strings.TrimSpace(e.ID)
+		baseURL := strings.TrimSpace(e.BaseURL)
+		if !validProviderID(id) || baseURL == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		wire := strings.TrimSpace(e.WireAPI)
+		if wire == "" {
+			wire = "responses"
+		}
+		name := strings.TrimSpace(e.Name)
+		if name == "" {
+			name = id
+		}
+		p := providerSpec{
+			ID:          id,
+			Name:        name,
+			BaseURL:     baseURL,
+			WireAPI:     wire,
+			BearerToken: strings.TrimSpace(e.BearerToken),
+			EnvKey:      strings.TrimSpace(e.EnvKey),
+			Extra:       true,
+		}
+		if e.RequiresOpenAIAuth != nil {
+			p.RequiresOpenAIAuth = *e.RequiresOpenAIAuth
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (d *Driver) extraCatalogPath() string {
+	path := strings.TrimSpace(d.cfg.ExtraCatalogPath)
+	if path == "" {
+		return ""
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || st.Size() == 0 {
+		return ""
+	}
+	return path
+}
+
+// extraProviderArgs renders the per-invocation `-c` overrides that define a
+// Grock deployment provider for `codex exec` without editing config.toml.
+func extraProviderArgs(p providerSpec, extraCatalogPath string) []string {
+	args := []string{
+		"-c", fmt.Sprintf(`model_providers.%s.name=%q`, p.ID, p.Name),
+		"-c", fmt.Sprintf(`model_providers.%s.base_url=%q`, p.ID, p.BaseURL),
+		"-c", fmt.Sprintf(`model_providers.%s.wire_api=%q`, p.ID, p.WireAPI),
+		"-c", fmt.Sprintf(`model_providers.%s.requires_openai_auth=%t`, p.ID, p.RequiresOpenAIAuth),
+	}
+	if p.BearerToken != "" {
+		args = append(args, "-c", fmt.Sprintf(`model_providers.%s.experimental_bearer_token=%q`, p.ID, p.BearerToken))
+	}
+	if p.EnvKey != "" {
+		args = append(args, "-c", fmt.Sprintf(`model_providers.%s.env_key=%q`, p.ID, p.EnvKey))
+	}
+	if extraCatalogPath != "" {
+		args = append(args, "-c", fmt.Sprintf(`model_catalog_json=%q`, extraCatalogPath))
+	}
+	return args
 }

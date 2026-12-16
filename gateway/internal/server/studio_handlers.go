@@ -80,6 +80,7 @@ func (s *Server) handleStudioBootstrap(w http.ResponseWriter, r *http.Request) {
 		"outputsTotal":      outputsTotal,
 		"activeReverseTask": m.GetActiveReverseTask(),
 		"activeEnhanceTask": m.GetActiveEnhanceTask(),
+		"deployments":       s.deploy.List(ctx),
 	})
 }
 
@@ -788,6 +789,7 @@ func (s *Server) handleStudioWS(w http.ResponseWriter, r *http.Request) {
 			"outputsTotal":      outputsTotal,
 			"activeReverseTask": s.studio.GetActiveReverseTask(),
 			"activeEnhanceTask": s.studio.GetActiveEnhanceTask(),
+			"deployments":       s.deploy.List(ctx),
 			"gpu":               s.studio.buildGPUStatusSnapshot(ctx),
 			"channels":          channels,
 			"settings":          settings,

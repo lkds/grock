@@ -96,6 +96,7 @@ type Server struct {
 	quotaProvidersOverride []quotaProviderSource
 
 	studio *studioManager
+	deploy *deployManager
 
 	startedAt  time.Time
 	closing    atomic.Bool
@@ -145,6 +146,7 @@ func New(cfg Config) *Server {
 		ExpireFunc: s.expirePermissionFromHub,
 	})
 	s.studio = newStudioManager(s)
+	s.deploy = newDeployManager(s)
 	s.routes()
 	s.bindUnsolicitedEventSinks()
 	return s
@@ -306,6 +308,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/studio/asset-jobs/migrate", s.handleStudioMigrateAssets)
 	s.mux.HandleFunc("POST /api/studio/asset-jobs/{id}/cancel", s.handleStudioCancelAssetJob)
 	s.mux.HandleFunc("GET /api/studio/ws", s.handleStudioWS)
+	// Local model deployment endpoints (Colab GPU + OpenSSH local forward)
+	s.mux.HandleFunc("GET /api/deployments", s.handleDeploymentsList)
+	s.mux.HandleFunc("POST /api/deployments", s.handleDeploymentCreate)
+	s.mux.HandleFunc("GET /api/deployments/{id}", s.handleDeploymentGet)
+	s.mux.HandleFunc("GET /api/deployments/{id}/logs", s.handleDeploymentLogs)
+	s.mux.HandleFunc("DELETE /api/deployments/{id}", s.handleDeploymentStop)
 	// The embedded mobile-first PWA. ServeMux prefers the more specific
 	// /api, /ws and /download patterns above, so this only sees static paths.
 	s.mux.Handle("/", web.Handler())
@@ -323,6 +331,7 @@ func (s *Server) StartBackground() {
 	s.permHub.Start()
 	s.startCompanionScheduler()
 	s.studio.StartBackground()
+	s.deploy.StartBackground()
 }
 
 // PermissionHub exposes the approval expiry hub for diagnostics/tests.
@@ -375,6 +384,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		close(s.shutdownCh)
 		s.permHub.Stop()
 		s.hub.CloseAll()
+		s.deploy.Close()
 		s.studio.Close()
 	})
 	done := make(chan struct{})

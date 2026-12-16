@@ -267,6 +267,27 @@ func (s *studioStore) migrate(ctx context.Context) error {
 			value_json TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS model_deployments (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			preset_id TEXT NOT NULL,
+			model_id TEXT NOT NULL,
+			hf_repo TEXT NOT NULL DEFAULT '',
+			gpu_type TEXT NOT NULL,
+			session_name TEXT NOT NULL,
+			local_port INTEGER NOT NULL DEFAULT 0,
+			provider_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			stage_label TEXT NOT NULL DEFAULT '',
+			progress_pct INTEGER NOT NULL DEFAULT 0,
+			error TEXT NOT NULL DEFAULT '',
+			log_path TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			started_at TEXT NOT NULL DEFAULT '',
+			ready_at TEXT NOT NULL DEFAULT '',
+			stopped_at TEXT NOT NULL DEFAULT '',
+			last_health_at TEXT NOT NULL DEFAULT ''
+		)`,
 		`CREATE TABLE IF NOT EXISTS studio_asset_jobs (
 			id TEXT PRIMARY KEY,
 			asset_id TEXT NOT NULL DEFAULT '',
@@ -291,6 +312,8 @@ func (s *studioStore) migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_studio_outputs_job ON studio_outputs(job_id, seq ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_studio_leases_status ON studio_gpu_leases(status, last_active_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_studio_asset_jobs_created ON studio_asset_jobs(created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_model_deployments_created ON model_deployments(created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_model_deployments_status ON model_deployments(status)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
