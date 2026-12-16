@@ -46,6 +46,10 @@ type Target struct {
 	BaseURL string `json:"baseUrl"`
 	GPUType string `json:"gpuType,omitempty"`
 	Status  string `json:"status,omitempty"`
+	APIKey  string `json:"-"`
+	// Source is "deploy" for Colab deployments and "external" for
+	// user-configured third-party OpenAI-compatible APIs.
+	Source string `json:"source,omitempty"`
 }
 
 // Config configures the chat driver.
@@ -210,7 +214,9 @@ func (d *Driver) buildConfigOptions(currentModel, currentThought string) json.Ra
 		"currentValue": validModel,
 		"options":      choices,
 	}}
-	if len(targets) > 0 {
+	// Thinking-level control is model-specific (llama-server template / vLLM
+	// chat_template_kwargs); third-party APIs only get the plain chat modes.
+	if len(targets) > 0 && selected.Source != "external" {
 		thoughtChoices := d.thoughtChoicesFor(selected)
 		thought := d.clampThought(selected, currentThought)
 		opts = append(opts, map[string]any{
@@ -285,6 +291,9 @@ func (d *Driver) clampThought(target Target, want string) string {
 // reasoningCaps queries llama-server's /props chat_template_caps once per TTL.
 // vLLM endpoints (no /props) fall back to auto/off only.
 func (d *Driver) reasoningCaps(target Target) reasoningCaps {
+	if target.Source == "external" {
+		return reasoningCaps{}
+	}
 	root := strings.TrimSuffix(strings.TrimRight(target.BaseURL, "/"), "/v1")
 	if root == "" {
 		return reasoningCaps{}
@@ -529,13 +538,15 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 		"messages": trimmed,
 		"stream":   true,
 	}
-	switch strings.ToLower(strings.TrimSpace(thought)) {
-	case "", ThoughtAuto, "default":
-		// model default thinking behavior
-	case ThoughtOff, "none":
-		payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
-	default:
-		payload["reasoning_effort"] = strings.ToLower(strings.TrimSpace(thought))
+	if target.Source != "external" {
+		switch strings.ToLower(strings.TrimSpace(thought)) {
+		case "", ThoughtAuto, "default":
+			// model default thinking behavior
+		case ThoughtOff, "none":
+			payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+		default:
+			payload["reasoning_effort"] = strings.ToLower(strings.TrimSpace(thought))
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -546,6 +557,9 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if key := strings.TrimSpace(target.APIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 
 	client := d.cfg.HTTPClient
 	if client == nil {

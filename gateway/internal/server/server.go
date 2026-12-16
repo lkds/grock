@@ -314,6 +314,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/deployments/{id}", s.handleDeploymentGet)
 	s.mux.HandleFunc("GET /api/deployments/{id}/logs", s.handleDeploymentLogs)
 	s.mux.HandleFunc("DELETE /api/deployments/{id}", s.handleDeploymentStop)
+	// Third-party OpenAI-compatible API providers
+	s.mux.HandleFunc("GET /api/llm-providers", s.handleExternalProvidersList)
+	s.mux.HandleFunc("POST /api/llm-providers", s.handleExternalProviderCreate)
+	s.mux.HandleFunc("PUT /api/llm-providers/{id}", s.handleExternalProviderUpdate)
+	s.mux.HandleFunc("DELETE /api/llm-providers/{id}", s.handleExternalProviderDelete)
+	s.mux.HandleFunc("POST /api/llm-providers/{id}/models", s.handleExternalProviderModels)
 	// The embedded mobile-first PWA. ServeMux prefers the more specific
 	// /api, /ws and /download patterns above, so this only sees static paths.
 	s.mux.Handle("/", web.Handler())

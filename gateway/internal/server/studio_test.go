@@ -37,6 +37,7 @@ func newStudioTestEnv(t *testing.T) (*Server, *httptest.Server, string) {
 	})
 	srv.studio.bailian = newStudioBailianInspector(filepath.Join(tmpDir, "missing-bailian.json"), "bl")
 	srv.studio.bailian.skipQuota = true
+	srv.deploy.codexHome = filepath.Join(tmpDir, "codex")
 	t.Cleanup(func() {
 		_ = srv.Shutdown(context.Background())
 	})

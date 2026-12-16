@@ -12,11 +12,12 @@ import (
 // driver merges these into its provider list; per-session `-c` overrides carry
 // the same definition to `codex exec` without touching config.toml.
 type grockCodexProvider struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	BaseURL            string `json:"base_url"`
-	WireAPI            string `json:"wire_api"`
-	RequiresOpenAIAuth bool   `json:"requires_openai_auth"`
+	ID                      string `json:"id"`
+	Name                    string `json:"name"`
+	BaseURL                 string `json:"base_url"`
+	WireAPI                 string `json:"wire_api"`
+	RequiresOpenAIAuth      bool   `json:"requires_openai_auth"`
+	ExperimentalBearerToken string `json:"experimental_bearer_token,omitempty"`
 }
 
 type grockCodexCatalog struct {
@@ -101,7 +102,8 @@ func writeJSONAtomic(path string, value any) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	// The provider feed may contain API keys for third-party services.
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -134,6 +136,65 @@ func (m *deployManager) syncCodexProviders(ctx context.Context) {
 		models = append(models, buildCodexDeployCatalogEntry(dep, priority))
 		priority++
 	}
+	if provs, perr := m.store.ListExternalProviders(ctx); perr == nil {
+		for _, p := range provs {
+			if !p.ForCodex || strings.TrimSpace(p.ModelID) == "" {
+				continue
+			}
+			name := strings.TrimSpace(p.Name)
+			if name == "" {
+				name = p.ModelID
+			}
+			providers = append(providers, grockCodexProvider{
+				ID:                      p.ID,
+				Name:                    "API · " + name,
+				BaseURL:                 p.BaseURL,
+				WireAPI:                 "responses",
+				RequiresOpenAIAuth:      false,
+				ExperimentalBearerToken: p.APIKey,
+			})
+			models = append(models, buildExternalCodexCatalogEntry(p, priority))
+			priority++
+		}
+	}
 	_ = writeJSONAtomic(filepath.Join(m.codexHome, grockCodexProvidersFile), providers)
 	_ = writeJSONAtomic(filepath.Join(m.codexHome, grockCodexCatalogFile), grockCodexCatalog{Models: models})
+}
+
+func buildExternalCodexCatalogEntry(p ExternalProvider, priority int) map[string]any {
+	ctxLen := p.ContextLen
+	if ctxLen <= 0 {
+		ctxLen = 32768
+	}
+	levels := []map[string]string{
+		{"effort": "low", "description": "Fast responses with lighter reasoning"},
+		{"effort": "medium", "description": "Balances speed and reasoning depth"},
+		{"effort": "high", "description": "Greater reasoning depth for complex problems"},
+		{"effort": "xhigh", "description": "Extra high reasoning depth for complex problems"},
+	}
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		name = p.ModelID
+	}
+	return map[string]any{
+		"slug":                             p.ModelID,
+		"display_name":                     name,
+		"description":                      "第三方 API · " + strings.TrimSpace(p.BaseURL),
+		"default_reasoning_level":          "medium",
+		"supported_reasoning_levels":       levels,
+		"context_window":                   ctxLen,
+		"effective_context_window_percent": 90,
+		"supports_parallel_tool_calls":     false,
+		"supports_image_detail_original":   false,
+		"input_modalities":                 []string{"text"},
+		"shell_type":                       "default",
+		"visibility":                       "list",
+		"supported_in_api":                 true,
+		"priority":                         priority,
+		"base_instructions":                "",
+		"support_verbosity":                false,
+		"supports_reasoning_summaries":     false,
+		"experimental_supported_tools":     []string{},
+		"truncation_policy":                map[string]any{"mode": "bytes", "limit": 10000},
+	}
 }

@@ -1252,14 +1252,32 @@ func extraProviderArgs(p providerSpec, extraCatalogPath string) []string {
 		"-c", fmt.Sprintf(`model_providers.%s.wire_api=%q`, p.ID, p.WireAPI),
 		"-c", fmt.Sprintf(`model_providers.%s.requires_openai_auth=%t`, p.ID, p.RequiresOpenAIAuth),
 	}
+	// Tokens from the deployment feed are passed via a child env var (not
+	// argv) so they do not show up in process listings.
 	if p.BearerToken != "" {
-		args = append(args, "-c", fmt.Sprintf(`model_providers.%s.experimental_bearer_token=%q`, p.ID, p.BearerToken))
-	}
-	if p.EnvKey != "" {
+		args = append(args, "-c", fmt.Sprintf(`model_providers.%s.env_key=%q`, p.ID, extraProviderEnvVar(p.ID)))
+	} else if p.EnvKey != "" {
 		args = append(args, "-c", fmt.Sprintf(`model_providers.%s.env_key=%q`, p.ID, p.EnvKey))
 	}
 	if extraCatalogPath != "" {
 		args = append(args, "-c", fmt.Sprintf(`model_catalog_json=%q`, extraCatalogPath))
 	}
 	return args
+}
+
+// extraProviderEnvVar derives a safe environment variable name that carries a
+// third-party provider's bearer token to the codex child process.
+func extraProviderEnvVar(providerID string) string {
+	var b strings.Builder
+	for _, r := range providerID {
+		switch {
+		case r >= 'a' && r <= 'z':
+			b.WriteRune(r - 32)
+		case (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return "GROCK_PROVIDER_KEY_" + b.String()
 }

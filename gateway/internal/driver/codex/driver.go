@@ -330,6 +330,12 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID, cwd string, input 
 	if cmd.Env == nil {
 		cmd.Env = os.Environ()
 	}
+	if p, ok := findProvider(cat.providers, prefs.Provider); ok && p.Extra && p.BearerToken != "" {
+		envName := extraProviderEnvVar(p.ID)
+		env := append([]string(nil), cmd.Env...)
+		env = append(env, envName+"="+p.BearerToken)
+		cmd.Env = env
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

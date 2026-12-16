@@ -101,7 +101,10 @@
     deployGpuType: '',
     deployMetaLoaded: false,
     deploySubmitting: false,
-    deployLogs: {}
+    deployLogs: {},
+    extProviders: [],
+    extEditingId: '',
+    extSaving: false
   };
 
   let lbScale = 1;
@@ -325,6 +328,24 @@
               <button class="studio-generate-btn" id="deploySubmitBtn" type="button">部署到 Colab GPU</button>
             </div>
             <div class="deploy-list" id="deployList"></div>
+
+            <div class="deploy-divider"></div>
+            <div class="deploy-intro deploy-intro-sub">
+              <strong>第三方 API（OpenAI 兼容）</strong>
+              <small>接入外部 OpenAI 兼容服务（DeepSeek / OpenRouter / 自建网关等）。保存后可直接在 CHAT 模式的模型列表里选到；勾选后也会出现在 Codex 的 Provider 列表。</small>
+            </div>
+            <div class="deploy-form" id="extForm">
+              <label class="deploy-field"><span>名称</span><input class="text-input" id="extNameInp" placeholder="如 DeepSeek API" autocomplete="off" /></label>
+              <label class="deploy-field"><span>Base URL</span><input class="text-input" id="extBaseUrlInp" placeholder="https://api.deepseek.com/v1" autocomplete="off" /></label>
+              <label class="deploy-field"><span>API Key</span><input class="text-input" id="extApiKeyInp" type="password" placeholder="sk-..." autocomplete="off" /></label>
+              <label class="deploy-field"><span>模型 ID</span><input class="text-input" id="extModelIdInp" placeholder="deepseek-chat / gpt-4o-mini" autocomplete="off" /></label>
+              <label class="ext-check"><input type="checkbox" id="extForCodexChk" /> 同时作为 Codex Provider（服务需支持 Responses API）</label>
+              <div class="deploy-actions">
+                <button class="studio-generate-btn ext-save-btn" id="extSaveBtn" type="button">保存第三方 API</button>
+                <button class="btn ghost sm" id="extCancelBtn" type="button" hidden>取消编辑</button>
+              </div>
+            </div>
+            <div class="deploy-list" id="extList"></div>
           </div>
         </section>
       </div>
@@ -429,6 +450,22 @@
       if (act === 'stop') stopDeployment(id, btn);
       else if (act === 'logs') toggleDeployLogs(id);
       else if (act === 'copy') copyDeployUrl(id);
+    });
+    $('extSaveBtn').addEventListener('click', () => saveExtProvider());
+    $('extCancelBtn').addEventListener('click', () => resetExtForm());
+    $('extList').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-ext-action]');
+      if (!btn) return;
+      const id = btn.dataset.extId;
+      const act = btn.dataset.extAction;
+      if (act === 'edit') editExtProvider(id);
+      else if (act === 'delete') deleteExtProvider(id, btn);
+      else if (act === 'models') fetchExtModels(id, btn);
+    });
+    $('extList').addEventListener('change', (ev) => {
+      const sel = ev.target.closest('[data-ext-model]');
+      if (!sel) return;
+      updateExtModel(sel.dataset.extModel, sel.value);
     });
     $('studioAssetSearchInp').addEventListener('input', (ev) => {
       st.assetSearch = ev.target.value || '';
@@ -4210,6 +4247,7 @@
     } catch (err) {
       // keep last known state; WS updates will refresh when available
     }
+    refreshExtProviders();
   }
 
   function renderDeployPane() {
@@ -4335,6 +4373,200 @@
     });
   }
 
+  async function refreshExtProviders() {
+    try {
+      const data = await api('/api/llm-providers');
+      if (data && Array.isArray(data.providers)) {
+        st.extProviders = data.providers;
+        renderExtProviders();
+      }
+    } catch (err) {
+      // ignore transient errors
+    }
+  }
+
+  function renderExtProviders() {
+    const list = $('extList');
+    if (!list) return;
+    list.innerHTML = '';
+    const provs = st.extProviders || [];
+    if (!provs.length) {
+      list.appendChild(mk('div', 'deploy-empty', '还没有第三方 API。填写上面的名称、Base URL、API Key 和模型 ID 即可接入。'));
+      return;
+    }
+    provs.forEach((p) => {
+      const card = mk('div', 'deploy-card');
+      const head = mk('div', 'deploy-card-head');
+      const title = mk('div', 'deploy-card-title');
+      title.appendChild(mk('strong', '', p.name || '第三方 API'));
+      title.appendChild(mk('small', '', (p.baseUrl || '') + ' · ' + (p.modelId || '未选模型')));
+      head.appendChild(title);
+      head.appendChild(mk('span', 'deploy-status ok', p.forCodex ? 'API · Codex' : 'API'));
+      card.appendChild(head);
+
+      const hint = (p.hasApiKey ? ('API Key: ' + (p.apiKeyHint || '已保存')) : '未设置 API Key（部分本地网关可匿名访问）')
+        + (p.contextLen ? (' · 上下文 ' + p.contextLen) : '');
+      card.appendChild(mk('div', 'deploy-hint', hint));
+
+      if (Array.isArray(p.models) && p.models.length) {
+        const sel = document.createElement('select');
+        sel.className = 'text-input ext-model-sel';
+        sel.dataset.extModel = p.id;
+        const cur = document.createElement('option');
+        cur.value = p.modelId || '';
+        cur.textContent = '当前模型：' + (p.modelId || '未选择');
+        if (!p.modelId) sel.appendChild(cur);
+        p.models.forEach((m) => {
+          const op = document.createElement('option');
+          op.value = m;
+          op.textContent = m;
+          if (m === p.modelId) op.selected = true;
+          sel.appendChild(op);
+        });
+        card.appendChild(sel);
+      }
+
+      const actions = mk('div', 'deploy-actions');
+      const mBtn = mk('button', 'btn ghost sm', '拉取模型');
+      mBtn.type = 'button';
+      mBtn.dataset.extAction = 'models';
+      mBtn.dataset.extId = p.id;
+      actions.appendChild(mBtn);
+      const eBtn = mk('button', 'btn ghost sm', '编辑');
+      eBtn.type = 'button';
+      eBtn.dataset.extAction = 'edit';
+      eBtn.dataset.extId = p.id;
+      actions.appendChild(eBtn);
+      const dBtn = mk('button', 'btn ghost sm danger', '删除');
+      dBtn.type = 'button';
+      dBtn.dataset.extAction = 'delete';
+      dBtn.dataset.extId = p.id;
+      actions.appendChild(dBtn);
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  function resetExtForm() {
+    st.extEditingId = '';
+    ['extNameInp', 'extBaseUrlInp', 'extApiKeyInp', 'extModelIdInp'].forEach((id) => {
+      const el = $(id);
+      if (el) el.value = '';
+    });
+    const chk = $('extForCodexChk');
+    if (chk) chk.checked = false;
+    const cancel = $('extCancelBtn');
+    if (cancel) cancel.hidden = true;
+    const save = $('extSaveBtn');
+    if (save) save.textContent = '保存第三方 API';
+  }
+
+  function editExtProvider(id) {
+    const p = (st.extProviders || []).find((x) => x.id === id);
+    if (!p) return;
+    st.extEditingId = id;
+    const set = (elId, val) => { const el = $(elId); if (el) el.value = val || ''; };
+    set('extNameInp', p.name);
+    set('extBaseUrlInp', p.baseUrl);
+    set('extModelIdInp', p.modelId);
+    const keyInp = $('extApiKeyInp');
+    if (keyInp) {
+      keyInp.value = '';
+      keyInp.placeholder = p.hasApiKey ? '留空保持不变（' + (p.apiKeyHint || '已保存') + '）' : 'sk-...';
+    }
+    const chk = $('extForCodexChk');
+    if (chk) chk.checked = !!p.forCodex;
+    const cancel = $('extCancelBtn');
+    if (cancel) cancel.hidden = false;
+    const save = $('extSaveBtn');
+    if (save) save.textContent = '保存修改';
+    const form = $('extForm');
+    if (form && form.scrollIntoView) form.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  async function saveExtProvider() {
+    if (st.extSaving) return;
+    const name = ($('extNameInp')?.value || '').trim();
+    const baseUrl = ($('extBaseUrlInp')?.value || '').trim();
+    const apiKey = ($('extApiKeyInp')?.value || '').trim();
+    const modelId = ($('extModelIdInp')?.value || '').trim();
+    const forCodex = !!($('extForCodexChk')?.checked);
+    if (!name || !baseUrl || !modelId) {
+      toast('请填写名称、Base URL 和模型 ID', 'error');
+      return;
+    }
+    st.extSaving = true;
+    const btn = $('extSaveBtn');
+    if (btn) btn.disabled = true;
+    try {
+      if (st.extEditingId) {
+        const body = { name, baseUrl, modelId, forCodex };
+        if (apiKey) body.apiKey = apiKey;
+        await api('/api/llm-providers/' + encodeURIComponent(st.extEditingId), { method: 'PUT', body });
+        toast('第三方 API 已更新');
+      } else {
+        await api('/api/llm-providers', { method: 'POST', body: { name, baseUrl, apiKey, modelId, forCodex } });
+        toast('第三方 API 已保存');
+      }
+      resetExtForm();
+      await refreshExtProviders();
+    } catch (err) {
+      toast('保存失败: ' + (err && err.message ? err.message : err), 'error');
+    } finally {
+      st.extSaving = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function deleteExtProvider(id, btn) {
+    const p = (st.extProviders || []).find((x) => x.id === id);
+    const ok = host().confirm
+      ? await host().confirm('删除第三方 API', `确认删除「${p ? p.name : id}」？`, '删除')
+      : window.confirm('确认删除？');
+    if (!ok) return;
+    if (btn) btn.disabled = true;
+    try {
+      await api('/api/llm-providers/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('已删除第三方 API');
+      if (st.extEditingId === id) resetExtForm();
+      await refreshExtProviders();
+    } catch (err) {
+      toast('删除失败: ' + (err && err.message ? err.message : err), 'error');
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function fetchExtModels(id, btn) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '拉取中…';
+    }
+    try {
+      const res = await api('/api/llm-providers/' + encodeURIComponent(id) + '/models', { method: 'POST' });
+      const models = (res && res.models) || [];
+      toast('已拉取 ' + models.length + ' 个模型');
+      await refreshExtProviders();
+    } catch (err) {
+      toast('拉取模型失败: ' + (err && err.message ? err.message : err), 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '拉取模型';
+      }
+    }
+  }
+
+  async function updateExtModel(id, modelId) {
+    if (!modelId) return;
+    try {
+      await api('/api/llm-providers/' + encodeURIComponent(id), { method: 'PUT', body: { modelId } });
+      toast('已切换模型：' + modelId);
+      await refreshExtProviders();
+    } catch (err) {
+      toast('切换模型失败: ' + (err && err.message ? err.message : err), 'error');
+    }
+  }
+
   async function submitDeploy() {
     if (st.deploySubmitting) return;
     const preset = selectedDeployPreset();
@@ -4443,6 +4675,7 @@
     renderAssetsPane();
     renderGallery();
     renderDeployPane();
+    renderExtProviders();
   }
 
   async function refreshBootstrap() {

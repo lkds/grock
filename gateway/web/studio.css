@@ -1241,3 +1241,22 @@
   .studio-view[data-active-tab="assets"] .studio-pane[data-pane="deploy"],
   .studio-view[data-active-tab="gallery"] .studio-pane[data-pane="deploy"] { display: none; }
 }
+
+/* ---- Third-party OpenAI-compatible API providers ---- */
+.deploy-divider {
+  height: 1px;
+  margin: 18px 0 12px;
+  background: var(--line);
+}
+.deploy-intro-sub { padding-top: 0; }
+.ext-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+.ext-check input { width: 15px; height: 15px; flex: none; }
+.ext-save-btn { width: 100%; height: 38px; }
+.ext-model-sel { width: 100%; }

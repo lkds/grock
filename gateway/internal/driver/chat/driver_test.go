@@ -444,3 +444,59 @@ func TestChatDriverThoughtChoicesFallbackWithoutProps(t *testing.T) {
 		t.Fatalf("fallback thought choices = %v, want auto/off only", vals)
 	}
 }
+
+func TestChatDriverExternalTargetAuthAndNoThoughtOption(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"external ok"}}]}` + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	d := New(Config{})
+	d.SetTargetsFunc(func() []Target {
+		return []Target{{
+			ID: "ext_1", Name: "API · DeepSeek", ModelID: "deepseek-chat",
+			BaseURL: srv.URL + "/v1", APIKey: "sk-external-test", Source: "external", Status: "ready",
+		}}
+	})
+	ctx := context.Background()
+	res, err := d.NewSession(ctx, "/tmp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opts []struct {
+		ID           string `json:"id"`
+		CurrentValue string `json:"currentValue"`
+	}
+	if err := json.Unmarshal(res.ConfigOptions, &opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(opts) != 1 || opts[0].ID != "model" || opts[0].CurrentValue != "ext_1" {
+		t.Fatalf("external config options = %+v (should be model only)", opts)
+	}
+	var text strings.Builder
+	emit := func(ev driver.UnifiedEvent) {
+		if ev.Kind == driver.KindTextDelta {
+			var p struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			text.WriteString(p.Text)
+		}
+	}
+	if err := d.Prompt(ctx, res.NativeSessionID, "/tmp", driver.PromptInput{Text: "hi"}, emit); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if gotAuth != "Bearer sk-external-test" {
+		t.Fatalf("Authorization = %q", gotAuth)
+	}
+	if text.String() != "external ok" {
+		t.Fatalf("reply = %q", text.String())
+	}
+}

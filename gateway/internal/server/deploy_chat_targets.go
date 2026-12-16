@@ -1,6 +1,9 @@
 package server
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // ChatDeploymentTarget is the subset of a ready model deployment needed by the
 // direct-chat driver ("CHAT" mode).
@@ -11,6 +14,8 @@ type ChatDeploymentTarget struct {
 	BaseURL string
 	GPUType string
 	Status  string
+	APIKey  string
+	Source  string // "deploy" | "external"
 }
 
 // ChatDeploymentTargets lists ready (or degraded/reconnecting) deployments.
@@ -34,7 +39,28 @@ func (s *Server) ChatDeploymentTargets() []ChatDeploymentTarget {
 			BaseURL: dep.LocalBaseURL(),
 			GPUType: dep.GPUType,
 			Status:  dep.Status,
+			Source:  "deploy",
 		})
+	}
+	if provs, perr := s.deploy.store.ListExternalProviders(context.Background()); perr == nil {
+		for _, p := range provs {
+			if strings.TrimSpace(p.ModelID) == "" || strings.TrimSpace(p.BaseURL) == "" {
+				continue
+			}
+			name := strings.TrimSpace(p.Name)
+			if name == "" {
+				name = p.ModelID
+			}
+			out = append(out, ChatDeploymentTarget{
+				ID:      p.ID,
+				Name:    "API · " + name,
+				ModelID: p.ModelID,
+				BaseURL: p.BaseURL,
+				Status:  "ready",
+				APIKey:  p.APIKey,
+				Source:  "external",
+			})
+		}
 	}
 	return out
 }

@@ -207,3 +207,22 @@ func TestExtraDeploymentReasoningLevelsClamp(t *testing.T) {
 		t.Fatalf("thought current = %q, want high", opts["thought_level"].CurrentValue)
 	}
 }
+
+func TestExtraProviderTokenUsesEnvVar(t *testing.T) {
+	p := providerSpec{
+		ID: "ext_x", Name: "API X", BaseURL: "http://127.0.0.1:1/v1",
+		WireAPI: "responses", BearerToken: "sk-should-not-leak", Extra: true,
+	}
+	args := extraProviderArgs(p, "")
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "sk-should-not-leak") {
+		t.Fatalf("bearer token leaked into argv: %s", joined)
+	}
+	wantEnv := `model_providers.ext_x.env_key="` + extraProviderEnvVar("ext_x") + `"`
+	if !strings.Contains(joined, wantEnv) {
+		t.Fatalf("args missing env_key %q: %s", wantEnv, joined)
+	}
+	if got := extraProviderEnvVar("ext_x"); got != "GROCK_PROVIDER_KEY_EXT_X" {
+		t.Fatalf("env var name = %q", got)
+	}
+}

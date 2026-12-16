@@ -131,6 +131,8 @@ func run() error {
 				BaseURL: d.BaseURL,
 				GPUType: d.GPUType,
 				Status:  d.Status,
+				APIKey:  d.APIKey,
+				Source:  d.Source,
 			})
 		}
 		return out
