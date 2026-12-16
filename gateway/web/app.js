@@ -3835,6 +3835,42 @@ function addRefreshModelsOption(driverId, providerId) {
   dom.sheetBody.appendChild(btn);
 }
 
+function addRefreshProvidersOption(driverId) {
+  const btn = mk('button', 'sheet-option probe-row');
+  btn.type = 'button';
+  btn.appendChild(svg('<path d="M4 12a8 8 0 0 1 8-8"/><path d="M8 12a4 4 0 0 1 4-4"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>', 'opt-mark'));
+  const main = mk('span', 'opt-main');
+  main.appendChild(mk('span', 'opt-title', '刷新 Provider 列表'));
+  const desc = mk('span', 'opt-desc', '重新读取本机部署模型与 config.toml 的 Provider');
+  main.appendChild(desc);
+  btn.appendChild(main);
+  btn.appendChild(svg(ICONS.chevronRight, 'opt-check'));
+  btn.addEventListener('click', async () => {
+    if (btn.dataset.busy) return;
+    btn.dataset.busy = '1';
+    btn.disabled = true;
+    desc.textContent = '正在刷新…';
+    const cfg = await ensureDriverConfig(driverId, { force: true, silent: true });
+    if (!cfg || !cfg.configOptions) {
+      btn.disabled = false;
+      delete btn.dataset.busy;
+      desc.textContent = '刷新失败，可稍后重试';
+      return;
+    }
+    if (state.session && String(state.session.driverId || '').toLowerCase() === String(driverId || '').toLowerCase()) {
+      const merged = mergeRefreshedConfigOptions(state.session.configOptions, cfg.configOptions);
+      state.session.configOptions = merged;
+      const live = state.sessions.find((s) => s.id === state.sessionId);
+      if (live) live.configOptions = merged;
+    }
+    toast('已刷新 Provider 列表');
+    renderHeader();
+    renderChips();
+    if (state.sheetKind === 'provider') openChipSheet('provider');
+  });
+  dom.sheetBody.appendChild(btn);
+}
+
 function openChipSheet(kind) {
   const groups = configGroups();
   const group = groupFor(kind, groups);
@@ -3851,6 +3887,9 @@ function openChipSheet(kind) {
     return;
   }
   sheetOptionsFor(group, kind);
+  if (kind === 'provider' && driverId === 'codex') {
+    addRefreshProvidersOption(driverId);
+  }
   if (kind === 'model' && driverId === 'codex') {
     const pg = groupFor('provider', groups);
     addRefreshModelsOption(driverId, pg ? pg.current : '');

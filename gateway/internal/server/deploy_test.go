@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -390,5 +394,112 @@ func TestDeploySpecBuildingForEngines(t *testing.T) {
 	}
 	if _, _, err := validateDeployRequest("qwen3.5-9b-abliterated-gguf", "T4"); err != nil {
 		t.Fatalf("qwen3.5-9b gguf on T4 should be valid: %v", err)
+	}
+}
+
+func TestDeploymentChatProxy(t *testing.T) {
+	var gotPath, gotModel, gotSystem string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		var body struct {
+			Model    string `json:"model"`
+			Stream   bool   `json:"stream"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel = body.Model
+		if len(body.Messages) > 0 {
+			gotSystem = body.Messages[0].Role + ":" + body.Messages[0].Content
+		}
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		if !body.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Hello"}}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer upstream.Close()
+	u, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, ts, _ := newStudioTestEnv(t)
+	ctx := context.Background()
+	dep := ModelDeployment{
+		ID: "dep_chat", Name: "chat", PresetID: "qwen3-8b", ModelID: "qwen3-8b",
+		GPUType: "L4", SessionName: "studio-llm-chat", LocalPort: port,
+		ProviderID: "colab_dep_chat", Status: deployStatusReady,
+	}
+	if err := srv.deploy.store.CreateDeployment(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+
+	// Streaming mode.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/deployments/dep_chat/chat",
+		strings.NewReader(`{"system":"be nice","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("chat request: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chat status=%d body=%s", resp.StatusCode, raw)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("content-type = %q", resp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(raw), "Hel") || !strings.Contains(string(raw), "lo") {
+		t.Fatalf("stream body = %s", raw)
+	}
+	if gotPath != "/v1/chat/completions" || gotModel != "qwen3-8b" || gotSystem != "system:be nice" {
+		t.Fatalf("upstream saw path=%q model=%q system=%q", gotPath, gotModel, gotSystem)
+	}
+
+	// Non-streaming mode.
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/deployments/dep_chat/chat",
+		strings.NewReader(`{"stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("chat non-stream: %v", err)
+	}
+	raw2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(raw2), "Hello") {
+		t.Fatalf("non-stream status=%d body=%s", resp2.StatusCode, raw2)
+	}
+
+	// Not-ready deployment must be rejected cleanly.
+	notReady := dep
+	notReady.ID = "dep_wait"
+	notReady.SessionName = "studio-llm-wait"
+	notReady.Status = deployStatusStartingServer
+	if err := srv.deploy.store.CreateDeployment(ctx, notReady); err != nil {
+		t.Fatal(err)
+	}
+	code, _, raw3 := doStudioJSON(t, http.MethodPost, ts.URL+"/api/deployments/dep_wait/chat",
+		map[string]any{"messages": []map[string]string{{"role": "user", "content": "hi"}}})
+	if code != http.StatusConflict {
+		t.Fatalf("not-ready status=%d body=%s", code, raw3)
 	}
 }

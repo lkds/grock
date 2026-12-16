@@ -101,7 +101,10 @@
     deployGpuType: '',
     deployMetaLoaded: false,
     deploySubmitting: false,
-    deployLogs: {}
+    deployLogs: {},
+    chatByDep: {},
+    chatDepId: '',
+    chatRaf: 0
   };
 
   let lbScale = 1;
@@ -254,6 +257,7 @@
           <button class="studio-pill active" id="studioDeskGalleryBtn" type="button">画廊</button>
           <button class="studio-pill" id="studioDeskAssetsBtn" type="button">资产 <span class="studio-tab-badge" id="studioDeskAssetBadge" hidden>0</span></button>
           <button class="studio-pill" id="studioDeskDeployBtn" type="button">模型</button>
+          <button class="studio-pill" id="studioDeskChatBtn" type="button">对话</button>
         </div>
         <button class="studio-capsule" id="studioCapsuleBtn" type="button" data-tone="online">
           <span class="studio-capsule-dot" aria-hidden="true"></span>
@@ -327,6 +331,21 @@
             <div class="deploy-list" id="deployList"></div>
           </div>
         </section>
+
+        <section class="studio-pane" data-pane="chat">
+          <div class="chat-shell">
+            <div class="chat-toolbar">
+              <select class="text-input chat-model-sel" id="chatModelSel" aria-label="选择聊天模型"></select>
+              <button class="btn ghost sm" id="chatClearBtn" type="button">清空</button>
+            </div>
+            <div class="chat-thread" id="chatThread"></div>
+            <form class="chat-composer" id="chatForm">
+              <textarea class="chat-input" id="chatInput" rows="1" placeholder="直接和部署的模型聊天，Enter 发送，Shift+Enter 换行"></textarea>
+              <button class="studio-generate-btn chat-send-btn" id="chatSendBtn" type="submit">发送</button>
+              <button class="btn ghost chat-stop-btn" id="chatStopBtn" type="button" hidden>停止</button>
+            </form>
+          </div>
+        </section>
       </div>
 
       <nav class="studio-bottom-tabs" role="tablist" aria-label="AI 创作视图">
@@ -338,6 +357,7 @@
           画廊 <span class="studio-tab-badge" id="studioGalleryBadge" hidden>0</span>
         </button>
         <button class="studio-tab-btn" id="studioTabDeploy" type="button" data-studio-tab="deploy">模型</button>
+        <button class="studio-tab-btn" id="studioTabChat" type="button" data-studio-tab="chat">对话</button>
       </nav>
 
       <div class="sheet" id="studioSheet" hidden>
@@ -410,6 +430,24 @@
     $('studioDeskAssetsBtn').addEventListener('click', () => setActiveTab('assets'));
     $('studioTabDeploy').addEventListener('click', () => setActiveTab('deploy'));
     $('studioDeskDeployBtn').addEventListener('click', () => setActiveTab('deploy'));
+    $('studioTabChat').addEventListener('click', () => setActiveTab('chat'));
+    $('studioDeskChatBtn').addEventListener('click', () => setActiveTab('chat'));
+    $('chatModelSel').addEventListener('change', (ev) => {
+      st.chatDepId = ev.target.value;
+      renderChatPane();
+    });
+    $('chatClearBtn').addEventListener('click', () => clearChat());
+    $('chatForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      submitChat();
+    });
+    $('chatInput').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+        ev.preventDefault();
+        submitChat();
+      }
+    });
+    $('chatStopBtn').addEventListener('click', () => stopChat());
     $('deployPresetSel').addEventListener('change', (ev) => {
       st.deployPresetId = ev.target.value;
       ensureDeployGpuSelection();
@@ -429,6 +467,7 @@
       if (act === 'stop') stopDeployment(id, btn);
       else if (act === 'logs') toggleDeployLogs(id);
       else if (act === 'copy') copyDeployUrl(id);
+      else if (act === 'chat') openChatForDeployment(id);
     });
     $('studioAssetSearchInp').addEventListener('input', (ev) => {
       st.assetSearch = ev.target.value || '';
@@ -462,6 +501,8 @@
       st.desktopRight = tab;
     } else if (tab === 'deploy') {
       st.activeTab = 'deploy';
+    } else if (tab === 'chat') {
+      st.activeTab = 'chat';
     } else {
       st.activeTab = 'create';
     }
@@ -474,15 +515,21 @@
     $('studioTabAssets')?.classList.toggle('active', st.activeTab === 'assets');
     $('studioTabGallery')?.classList.toggle('active', st.activeTab === 'gallery');
     $('studioTabDeploy')?.classList.toggle('active', st.activeTab === 'deploy');
-    $('studioDeskGalleryBtn')?.classList.toggle('active', st.activeTab !== 'deploy' && st.desktopRight === 'gallery');
-    $('studioDeskAssetsBtn')?.classList.toggle('active', st.activeTab !== 'deploy' && st.desktopRight === 'assets');
+    $('studioTabChat')?.classList.toggle('active', st.activeTab === 'chat');
+    const fullPane = st.activeTab === 'deploy' || st.activeTab === 'chat';
+    $('studioDeskGalleryBtn')?.classList.toggle('active', !fullPane && st.desktopRight === 'gallery');
+    $('studioDeskAssetsBtn')?.classList.toggle('active', !fullPane && st.desktopRight === 'assets');
     $('studioDeskDeployBtn')?.classList.toggle('active', st.activeTab === 'deploy');
+    $('studioDeskChatBtn')?.classList.toggle('active', st.activeTab === 'chat');
     if (st.activeTab === 'gallery') {
       st.unseenOutputs = 0;
       renderGalleryBadge();
     }
     if (st.activeTab === 'deploy') {
       refreshDeployments();
+    }
+    if (st.activeTab === 'chat') {
+      renderChatPane();
     }
   }
 
@@ -4309,6 +4356,11 @@
         copyBtn.dataset.deployAction = 'copy';
         copyBtn.dataset.deployId = dep.id;
         actions.appendChild(copyBtn);
+        const chatBtn = mk('button', 'btn ghost sm', '聊天');
+        chatBtn.type = 'button';
+        chatBtn.dataset.deployAction = 'chat';
+        chatBtn.dataset.deployId = dep.id;
+        actions.appendChild(chatBtn);
       }
       const logBtn = mk('button', 'btn ghost sm', st.deployLogs[dep.id] && st.deployLogs[dep.id].open ? '收起日志' : '日志');
       logBtn.type = 'button';
@@ -4435,6 +4487,224 @@
     }
   }
 
+  function readyDeployments() {
+    return (st.deployments || []).filter((d) => d.status === 'ready' || d.status === 'degraded');
+  }
+
+  function chatSession(depId) {
+    if (!st.chatByDep[depId]) st.chatByDep[depId] = { messages: [], streaming: false, abort: null };
+    return st.chatByDep[depId];
+  }
+
+  function ensureChatSelection() {
+    const ready = readyDeployments();
+    if (!ready.length) {
+      st.chatDepId = '';
+      return null;
+    }
+    if (!st.chatDepId || !ready.some((d) => d.id === st.chatDepId)) {
+      st.chatDepId = ready[0].id;
+    }
+    return ready.find((d) => d.id === st.chatDepId) || ready[0];
+  }
+
+  function openChatForDeployment(id) {
+    st.chatDepId = id;
+    setActiveTab('chat');
+  }
+
+  function scheduleChatRender() {
+    if (st.chatRaf) return;
+    st.chatRaf = requestAnimationFrame(() => {
+      st.chatRaf = 0;
+      renderChatThread();
+    });
+  }
+
+  function renderChatPane() {
+    const sel = $('chatModelSel');
+    const thread = $('chatThread');
+    const sendBtn = $('chatSendBtn');
+    const stopBtn = $('chatStopBtn');
+    if (!sel || !thread) return;
+
+    const ready = readyDeployments();
+    const dep = ensureChatSelection();
+    const key = ready.map((d) => d.id).join(',');
+    if (sel.dataset.optsKey !== key) {
+      sel.innerHTML = '';
+      if (!ready.length) {
+        const op = document.createElement('option');
+        op.value = '';
+        op.textContent = '暂无就绪部署，请先到「模型」页部署';
+        sel.appendChild(op);
+      } else {
+        ready.forEach((d) => {
+          const op = document.createElement('option');
+          op.value = d.id;
+          op.textContent = (d.name || d.modelId) + (d.gpuType ? ' · ' + d.gpuType : '');
+          sel.appendChild(op);
+        });
+      }
+      sel.dataset.optsKey = key;
+    }
+    sel.disabled = !ready.length;
+    if (dep) sel.value = dep.id;
+
+    const sess = dep ? chatSession(dep.id) : null;
+    if (sendBtn) {
+      sendBtn.disabled = !dep || !!(sess && sess.streaming);
+      sendBtn.textContent = sess && sess.streaming ? '生成中…' : '发送';
+    }
+    if (stopBtn) stopBtn.hidden = !(sess && sess.streaming);
+    renderChatThread();
+  }
+
+  function renderChatThread() {
+    const thread = $('chatThread');
+    if (!thread) return;
+    const dep = ensureChatSelection();
+    thread.innerHTML = '';
+    if (!dep) {
+      thread.appendChild(mk('div', 'chat-empty', '还没有就绪的模型。先到「模型」页部署一个（比如 Qwen3.5 4B 无审查 GGUF），再回来直接聊天。'));
+      return;
+    }
+    const sess = chatSession(dep.id);
+    if (!sess.messages.length) {
+      thread.appendChild(mk('div', 'chat-empty', '直接对话模式：消息会经网关转发到本机部署的「' + (dep.name || dep.modelId) + '」/v1/chat/completions，不经过 Codex。'));
+      return;
+    }
+    sess.messages.forEach((m) => {
+      const row = mk('div', 'chat-msg ' + (m.role === 'user' ? 'user' : 'assistant'));
+      if (m.role === 'assistant' && (m.reasoning || '').trim()) {
+        const details = document.createElement('details');
+        details.className = 'chat-reasoning';
+        const streamingNow = sess.streaming && m === sess.messages[sess.messages.length - 1];
+        if (streamingNow) details.open = true;
+        const summary = document.createElement('summary');
+        summary.textContent = streamingNow ? '思考中…' : '思考过程';
+        details.appendChild(summary);
+        const pre = document.createElement('pre');
+        pre.textContent = m.reasoning;
+        details.appendChild(pre);
+        row.appendChild(details);
+      }
+      if ((m.content || '').trim() || (m.role === 'assistant' && !(m.error || '').trim())) {
+        const textEl = mk('div', 'chat-msg-text', m.content || (sess.streaming ? '…' : ''));
+        row.appendChild(textEl);
+      }
+      if (m.error) row.appendChild(mk('div', 'chat-msg-error', m.error));
+      thread.appendChild(row);
+    });
+    thread.scrollTop = thread.scrollHeight;
+  }
+
+  async function submitChat() {
+    const inp = $('chatInput');
+    if (!inp) return;
+    const text = (inp.value || '').trim();
+    if (!text) return;
+    const dep = ensureChatSelection();
+    if (!dep) {
+      toast('还没有就绪的模型，请先到「模型」页部署', 'error');
+      return;
+    }
+    const sess = chatSession(dep.id);
+    if (sess.streaming) return;
+    inp.value = '';
+    const apiMessages = [];
+    sess.messages.forEach((m) => {
+      if (m.role === 'user' || (m.role === 'assistant' && (m.content || '').trim())) {
+        apiMessages.push({ role: m.role, content: m.content || '' });
+      }
+    });
+    apiMessages.push({ role: 'user', content: text });
+    sess.messages.push({ role: 'user', content: text });
+    const assistant = { role: 'assistant', content: '', reasoning: '', error: '' };
+    sess.messages.push(assistant);
+    sess.streaming = true;
+    const ac = new AbortController();
+    sess.abort = ac;
+    renderChatPane();
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      const tok = host().getToken ? host().getToken() : '';
+      if (tok) headers.Authorization = 'Bearer ' + tok;
+      const res = await fetch('/api/deployments/' + encodeURIComponent(dep.id) + '/chat', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ messages: apiMessages, stream: true }),
+        signal: ac.signal
+      });
+      if (!res.ok) {
+        let msg = res.status + ' ' + res.statusText;
+        try {
+          const j = await res.json();
+          if (j && j.error) msg = j.error;
+        } catch (e) { /* ignore */ }
+        throw new Error(msg);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buf += dec.decode(chunk.value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line || !line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          let ev;
+          try { ev = JSON.parse(data); } catch (e) { continue; }
+          const ch = ev && ev.choices && ev.choices[0];
+          if (!ch || !ch.delta) continue;
+          const d = ch.delta;
+          if (typeof d.reasoning_content === 'string' && d.reasoning_content) assistant.reasoning += d.reasoning_content;
+          else if (typeof d.reasoning === 'string' && d.reasoning) assistant.reasoning += d.reasoning;
+          if (typeof d.content === 'string' && d.content) assistant.content += d.content;
+          scheduleChatRender();
+        }
+      }
+      if (!(assistant.content || '').trim() && !(assistant.reasoning || '').trim()) {
+        assistant.content = '（空回复）';
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (!(assistant.content || '').trim()) assistant.content = '（已停止）';
+      } else {
+        assistant.error = '请求失败: ' + (err && err.message ? err.message : err);
+      }
+    } finally {
+      sess.streaming = false;
+      sess.abort = null;
+      renderChatPane();
+    }
+  }
+
+  function stopChat() {
+    const dep = ensureChatSelection();
+    if (!dep) return;
+    const sess = chatSession(dep.id);
+    if (sess.abort) {
+      try { sess.abort.abort(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function clearChat() {
+    const dep = ensureChatSelection();
+    if (!dep) return;
+    const sess = chatSession(dep.id);
+    if (sess.streaming && sess.abort) {
+      try { sess.abort.abort(); } catch (e) { /* ignore */ }
+    }
+    st.chatByDep[dep.id] = { messages: [], streaming: false, abort: null };
+    renderChatPane();
+  }
+
   function renderAll() {
     renderCapsule();
     renderEngineFilter();
@@ -4443,6 +4713,7 @@
     renderAssetsPane();
     renderGallery();
     renderDeployPane();
+    renderChatPane();
   }
 
   async function refreshBootstrap() {
@@ -4543,6 +4814,7 @@
       } else if (frame.type === 'deployment_update' && frame.payload) {
         upsertDeployment(frame.payload);
         renderDeployPane();
+        renderChatPane();
       } else if (frame.type === 'gpu_state' && frame.payload) {
         st.gpu = Object.assign({}, st.gpu, frame.payload);
         renderCapsule();

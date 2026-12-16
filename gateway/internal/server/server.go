@@ -313,6 +313,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/deployments", s.handleDeploymentCreate)
 	s.mux.HandleFunc("GET /api/deployments/{id}", s.handleDeploymentGet)
 	s.mux.HandleFunc("GET /api/deployments/{id}/logs", s.handleDeploymentLogs)
+	s.mux.HandleFunc("POST /api/deployments/{id}/chat", s.handleDeploymentChat)
 	s.mux.HandleFunc("DELETE /api/deployments/{id}", s.handleDeploymentStop)
 	// The embedded mobile-first PWA. ServeMux prefers the more specific
 	// /api, /ws and /download patterns above, so this only sees static paths.
