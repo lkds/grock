@@ -8,14 +8,15 @@ import (
 // ChatDeploymentTarget is the subset of a ready model deployment needed by the
 // direct-chat driver ("CHAT" mode).
 type ChatDeploymentTarget struct {
-	ID      string
-	Name    string
-	ModelID string
-	BaseURL string
-	GPUType string
-	Status  string
-	APIKey  string
-	Source  string // "deploy" | "external"
+	ID          string
+	Name        string
+	ModelID     string
+	BaseURL     string
+	GPUType     string
+	Status      string
+	APIKey      string
+	Source      string // "deploy" | "external"
+	ImageDetail string // external providers: auto/low/high/original ("" = provider default)
 }
 
 // ChatDeploymentTargets lists ready (or degraded/reconnecting) deployments.
@@ -52,13 +53,14 @@ func (s *Server) ChatDeploymentTargets() []ChatDeploymentTarget {
 				name = p.ModelID
 			}
 			out = append(out, ChatDeploymentTarget{
-				ID:      p.ID,
-				Name:    "API · " + name,
-				ModelID: p.ModelID,
-				BaseURL: p.BaseURL,
-				Status:  "ready",
-				APIKey:  p.APIKey,
-				Source:  "external",
+				ID:          p.ID,
+				Name:        "API · " + name,
+				ModelID:     p.ModelID,
+				BaseURL:     p.BaseURL,
+				Status:      "ready",
+				APIKey:      p.APIKey,
+				Source:      "external",
+				ImageDetail: p.ImageDetail,
 			})
 		}
 	}

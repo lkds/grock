@@ -339,6 +339,15 @@
               <label class="deploy-field"><span>Base URL</span><input class="text-input" id="extBaseUrlInp" placeholder="https://api.deepseek.com/v1" autocomplete="off" /></label>
               <label class="deploy-field"><span>API Key</span><input class="text-input" id="extApiKeyInp" type="password" placeholder="sk-..." autocomplete="off" /></label>
               <label class="deploy-field"><span>模型 ID</span><input class="text-input" id="extModelIdInp" placeholder="deepseek-chat / gpt-4o-mini" autocomplete="off" /></label>
+              <label class="deploy-field">
+                <span>图片细节（控上下文占用）</span>
+                <select class="text-input" id="extImageDetailSel">
+                  <option value="">自动（服务端默认 auto）</option>
+                  <option value="low">low · 省 token / 缩小图片</option>
+                  <option value="high">high · 细节优先</option>
+                  <option value="original">original · 原始分辨率（模型支持时）</option>
+                </select>
+              </label>
               <label class="ext-check"><input type="checkbox" id="extForCodexChk" /> 同时作为 Codex Provider（服务需支持 Responses API）</label>
               <div class="deploy-actions">
                 <button class="studio-generate-btn ext-save-btn" id="extSaveBtn" type="button">保存第三方 API</button>
@@ -4404,7 +4413,9 @@
       head.appendChild(mk('span', 'deploy-status ok', p.forCodex ? 'API · Codex' : 'API'));
       card.appendChild(head);
 
+      const detailLabels = { low: 'low（省 token）', high: 'high', original: 'original' };
       const hint = (p.hasApiKey ? ('API Key: ' + (p.apiKeyHint || '已保存')) : '未设置 API Key（部分本地网关可匿名访问）')
+        + (p.imageDetail ? (' · 图片细节 ' + (detailLabels[p.imageDetail] || p.imageDetail)) : '')
         + (p.contextLen ? (' · 上下文 ' + p.contextLen) : '');
       card.appendChild(mk('div', 'deploy-hint', hint));
 
@@ -4453,6 +4464,8 @@
       const el = $(id);
       if (el) el.value = '';
     });
+    const detailSel = $('extImageDetailSel');
+    if (detailSel) detailSel.value = '';
     const chk = $('extForCodexChk');
     if (chk) chk.checked = false;
     const cancel = $('extCancelBtn');
@@ -4474,6 +4487,8 @@
       keyInp.value = '';
       keyInp.placeholder = p.hasApiKey ? '留空保持不变（' + (p.apiKeyHint || '已保存') + '）' : 'sk-...';
     }
+    const detailSel = $('extImageDetailSel');
+    if (detailSel) detailSel.value = p.imageDetail || '';
     const chk = $('extForCodexChk');
     if (chk) chk.checked = !!p.forCodex;
     const cancel = $('extCancelBtn');
@@ -4491,6 +4506,7 @@
     const apiKey = ($('extApiKeyInp')?.value || '').trim();
     const modelId = ($('extModelIdInp')?.value || '').trim();
     const forCodex = !!($('extForCodexChk')?.checked);
+    const imageDetail = ($('extImageDetailSel')?.value || '').trim();
     if (!name || !baseUrl || !modelId) {
       toast('请填写名称、Base URL 和模型 ID', 'error');
       return;
@@ -4500,12 +4516,12 @@
     if (btn) btn.disabled = true;
     try {
       if (st.extEditingId) {
-        const body = { name, baseUrl, modelId, forCodex };
+        const body = { name, baseUrl, modelId, forCodex, imageDetail };
         if (apiKey) body.apiKey = apiKey;
         await api('/api/llm-providers/' + encodeURIComponent(st.extEditingId), { method: 'PUT', body });
         toast('第三方 API 已更新');
       } else {
-        await api('/api/llm-providers', { method: 'POST', body: { name, baseUrl, apiKey, modelId, forCodex } });
+        await api('/api/llm-providers', { method: 'POST', body: { name, baseUrl, apiKey, modelId, forCodex, imageDetail } });
         toast('第三方 API 已保存');
       }
       resetExtForm();

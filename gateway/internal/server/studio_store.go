@@ -124,12 +124,12 @@ type StudioAssetJob struct {
 
 // StudioSettings persists Studio preferences across gateway restarts.
 type StudioSettings struct {
-	DefaultGPU            string `json:"defaultGpu"`
-	LeaseTTLSec           int    `json:"leaseTtlSec"`
-	AutoArchiveQuark      bool   `json:"autoArchiveQuark"`
-	QuarkParentFID        string `json:"quarkParentFid"`
-	LocalCacheMaxMB       int    `json:"localCacheMaxMb"`
-	DefaultBailianChannel string `json:"defaultBailianChannel"`
+	DefaultGPU             string `json:"defaultGpu"`
+	LeaseTTLSec            int    `json:"leaseTtlSec"`
+	AutoArchiveQuark       bool   `json:"autoArchiveQuark"`
+	QuarkParentFID         string `json:"quarkParentFid"`
+	LocalCacheMaxMB        int    `json:"localCacheMaxMb"`
+	DefaultBailianChannel  string `json:"defaultBailianChannel"`
 	CopilotProvider        string `json:"copilotProvider"`
 	CopilotEnhanceProvider string `json:"copilotEnhanceProvider"`
 	CopilotVisionModel     string `json:"copilotVisionModel"`
@@ -321,6 +321,7 @@ func (s *studioStore) migrate(ctx context.Context) error {
 			models_json TEXT NOT NULL DEFAULT '[]',
 			context_len INTEGER NOT NULL DEFAULT 0,
 			for_codex INTEGER NOT NULL DEFAULT 0,
+			image_detail TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
@@ -332,7 +333,36 @@ func (s *studioStore) migrate(ctx context.Context) error {
 			return fmt.Errorf("studio store: migrate: %w", err)
 		}
 	}
+	// Columns added after initial release (SQLite has no ADD COLUMN IF NOT EXISTS).
+	if err := s.ensureColumn(ctx, "external_providers", "image_detail", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("studio store: migrate external_providers.image_detail: %w", err)
+	}
 	return nil
+}
+
+func (s *studioStore) ensureColumn(ctx context.Context, table, column, ddl string) error {
+	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+column+" "+ddl)
+	return err
 }
 
 func (s *studioStore) Close() error {

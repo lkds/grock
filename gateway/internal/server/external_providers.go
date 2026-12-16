@@ -18,18 +18,31 @@ import (
 // service (DeepSeek, OpenRouter, a self-hosted gateway, ...). It can be used
 // directly in CHAT mode and optionally exposed to Codex as a provider.
 type ExternalProvider struct {
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	BaseURL    string   `json:"baseUrl"`
-	APIKey     string   `json:"-"`
-	HasAPIKey  bool     `json:"hasApiKey"`
-	APIKeyHint string   `json:"apiKeyHint,omitempty"`
-	ModelID    string   `json:"modelId"`
-	Models     []string `json:"models,omitempty"`
-	ContextLen int      `json:"contextLen,omitempty"`
-	ForCodex   bool     `json:"forCodex,omitempty"`
-	CreatedAt  string   `json:"createdAt"`
-	UpdatedAt  string   `json:"updatedAt"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	BaseURL     string   `json:"baseUrl"`
+	APIKey      string   `json:"-"`
+	HasAPIKey   bool     `json:"hasApiKey"`
+	APIKeyHint  string   `json:"apiKeyHint,omitempty"`
+	ModelID     string   `json:"modelId"`
+	Models      []string `json:"models,omitempty"`
+	ContextLen  int      `json:"contextLen,omitempty"`
+	ForCodex    bool     `json:"forCodex,omitempty"`
+	ImageDetail string   `json:"imageDetail,omitempty"`
+	CreatedAt   string   `json:"createdAt"`
+	UpdatedAt   string   `json:"updatedAt"`
+}
+
+// normalizeImageDetail restricts the OpenAI image detail hint to the standard
+// values. Empty means "let the provider decide (auto)".
+func normalizeImageDetail(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "auto", "low", "high", "original":
+		return v, nil
+	default:
+		return "", &studioBadRequestError{Msg: "imageDetail 仅支持 auto / low / high / original"}
+	}
 }
 
 func (p *ExternalProvider) redact() {
@@ -81,9 +94,9 @@ func (s *studioStore) CreateExternalProvider(ctx context.Context, p ExternalProv
 		modelsJSON = []byte("[]")
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO external_providers
-		(id, name, base_url, api_key, model_id, models_json, context_len, for_codex, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.BaseURL, p.APIKey, p.ModelID, string(modelsJSON), p.ContextLen, boolToInt(p.ForCodex), p.CreatedAt, p.UpdatedAt)
+		(id, name, base_url, api_key, model_id, models_json, context_len, for_codex, image_detail, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, p.APIKey, p.ModelID, string(modelsJSON), p.ContextLen, boolToInt(p.ForCodex), p.ImageDetail, p.CreatedAt, p.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("external provider: create: %w", err)
 	}
@@ -97,9 +110,9 @@ func (s *studioStore) UpdateExternalProvider(ctx context.Context, p ExternalProv
 		modelsJSON = []byte("[]")
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE external_providers SET
-		name = ?, base_url = ?, api_key = ?, model_id = ?, models_json = ?, context_len = ?, for_codex = ?, updated_at = ?
+		name = ?, base_url = ?, api_key = ?, model_id = ?, models_json = ?, context_len = ?, for_codex = ?, image_detail = ?, updated_at = ?
 		WHERE id = ?`,
-		p.Name, p.BaseURL, p.APIKey, p.ModelID, string(modelsJSON), p.ContextLen, boolToInt(p.ForCodex), p.UpdatedAt, p.ID)
+		p.Name, p.BaseURL, p.APIKey, p.ModelID, string(modelsJSON), p.ContextLen, boolToInt(p.ForCodex), p.ImageDetail, p.UpdatedAt, p.ID)
 	if err != nil {
 		return fmt.Errorf("external provider: update: %w", err)
 	}
@@ -122,7 +135,7 @@ func (s *studioStore) DeleteExternalProvider(ctx context.Context, id string) err
 
 func (s *studioStore) GetExternalProvider(ctx context.Context, id string) (ExternalProvider, error) {
 	p, err := scanExternalProvider(s.db.QueryRowContext(ctx, `SELECT
-		id, name, base_url, api_key, model_id, models_json, context_len, for_codex, created_at, updated_at
+		id, name, base_url, api_key, model_id, models_json, context_len, for_codex, image_detail, created_at, updated_at
 		FROM external_providers WHERE id = ?`, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -135,7 +148,7 @@ func (s *studioStore) GetExternalProvider(ctx context.Context, id string) (Exter
 
 func (s *studioStore) ListExternalProviders(ctx context.Context) ([]ExternalProvider, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT
-		id, name, base_url, api_key, model_id, models_json, context_len, for_codex, created_at, updated_at
+		id, name, base_url, api_key, model_id, models_json, context_len, for_codex, image_detail, created_at, updated_at
 		FROM external_providers ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("external provider: list: %w", err)
@@ -159,7 +172,7 @@ func scanExternalProvider(scanner interface{ Scan(...any) error }) (ExternalProv
 	var p ExternalProvider
 	var modelsJSON string
 	var forCodex int
-	if err := scanner.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.ModelID, &modelsJSON, &p.ContextLen, &forCodex, &p.CreatedAt, &p.UpdatedAt); err != nil {
+	if err := scanner.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.ModelID, &modelsJSON, &p.ContextLen, &forCodex, &p.ImageDetail, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return ExternalProvider{}, err
 	}
 	p.ForCodex = forCodex != 0
@@ -179,13 +192,14 @@ func boolToInt(b bool) int {
 // ---- HTTP handlers --------------------------------------------------------
 
 type externalProviderRequest struct {
-	Name        string `json:"name"`
-	BaseURL     string `json:"baseUrl"`
-	APIKey      string `json:"apiKey"`
-	ModelID     string `json:"modelId"`
-	ContextLen  int    `json:"contextLen"`
-	ForCodex    *bool  `json:"forCodex"`
-	ClearAPIKey bool   `json:"clearApiKey"`
+	Name        string  `json:"name"`
+	BaseURL     string  `json:"baseUrl"`
+	APIKey      string  `json:"apiKey"`
+	ModelID     string  `json:"modelId"`
+	ContextLen  int     `json:"contextLen"`
+	ForCodex    *bool   `json:"forCodex"`
+	ImageDetail *string `json:"imageDetail"`
+	ClearAPIKey bool    `json:"clearApiKey"`
 }
 
 func (s *Server) listExternalProvidersMasked(ctx context.Context) []ExternalProvider {
@@ -229,16 +243,26 @@ func (s *Server) handleExternalProviderCreate(w http.ResponseWriter, r *http.Req
 	if req.ForCodex != nil {
 		forCodex = *req.ForCodex
 	}
+	imageDetail := ""
+	if req.ImageDetail != nil {
+		v, verr := normalizeImageDetail(*req.ImageDetail)
+		if verr != nil {
+			s.studioWriteErr(w, verr)
+			return
+		}
+		imageDetail = v
+	}
 	p := ExternalProvider{
-		ID:         "ext_" + newDeployID(),
-		Name:       name,
-		BaseURL:    baseURL,
-		APIKey:     strings.TrimSpace(req.APIKey),
-		ModelID:    modelID,
-		ContextLen: req.ContextLen,
-		ForCodex:   forCodex,
-		CreatedAt:  studioNowISO(),
-		UpdatedAt:  studioNowISO(),
+		ID:          "ext_" + newDeployID(),
+		Name:        name,
+		BaseURL:     baseURL,
+		APIKey:      strings.TrimSpace(req.APIKey),
+		ModelID:     modelID,
+		ContextLen:  req.ContextLen,
+		ForCodex:    forCodex,
+		ImageDetail: imageDetail,
+		CreatedAt:   studioNowISO(),
+		UpdatedAt:   studioNowISO(),
 	}
 	if err := s.studio.store.CreateExternalProvider(ctx, p); err != nil {
 		s.studioWriteErr(w, err)
@@ -287,6 +311,14 @@ func (s *Server) handleExternalProviderUpdate(w http.ResponseWriter, r *http.Req
 	}
 	if req.ForCodex != nil {
 		existing.ForCodex = *req.ForCodex
+	}
+	if req.ImageDetail != nil {
+		v, verr := normalizeImageDetail(*req.ImageDetail)
+		if verr != nil {
+			s.studioWriteErr(w, verr)
+			return
+		}
+		existing.ImageDetail = v
 	}
 	if err := s.studio.store.UpdateExternalProvider(ctx, existing); err != nil {
 		s.studioWriteErr(w, err)

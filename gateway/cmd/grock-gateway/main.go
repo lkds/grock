@@ -125,14 +125,15 @@ func run() error {
 		out := make([]chat.Target, 0, len(deps))
 		for _, d := range deps {
 			out = append(out, chat.Target{
-				ID:      d.ID,
-				Name:    d.Name,
-				ModelID: d.ModelID,
-				BaseURL: d.BaseURL,
-				GPUType: d.GPUType,
-				Status:  d.Status,
-				APIKey:  d.APIKey,
-				Source:  d.Source,
+				ID:          d.ID,
+				Name:        d.Name,
+				ModelID:     d.ModelID,
+				BaseURL:     d.BaseURL,
+				GPUType:     d.GPUType,
+				Status:      d.Status,
+				APIKey:      d.APIKey,
+				Source:      d.Source,
+				ImageDetail: d.ImageDetail,
 			})
 		}
 		return out

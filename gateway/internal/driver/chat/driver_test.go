@@ -600,3 +600,67 @@ func TestChatDriverNonImageAttachmentInline(t *testing.T) {
 		t.Fatalf("inline attachment message = %+v", req.Messages)
 	}
 }
+
+func TestChatDriverExternalImageDetail(t *testing.T) {
+	var mu sync.Mutex
+	var captured []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		captured = append(captured, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"ok"}}]}` + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	imgPath := filepath.Join(t.TempDir(), "pic.png")
+	if err := os.WriteFile(imgPath, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, detail := range []string{"low", ""} {
+		d := New(Config{})
+		d.SetTargetsFunc(func() []Target {
+			return []Target{{
+				ID: "ext_1", Name: "API · X", ModelID: "m", BaseURL: srv.URL + "/v1",
+				APIKey: "sk-x", Source: "external", ImageDetail: detail,
+			}}
+		})
+		ctx := context.Background()
+		res, err := d.NewSession(ctx, "/tmp", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Prompt(ctx, res.NativeSessionID, "/tmp", driver.PromptInput{
+			Text: "看图", Attachments: []driver.Attachment{{Path: imgPath, Name: "pic.png", MimeType: "image/png"}},
+		}, func(driver.UnifiedEvent) {}); err != nil {
+			t.Fatalf("detail=%q prompt: %v", detail, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2 {
+		t.Fatalf("captured %d requests", len(captured))
+	}
+	imgURL := func(body map[string]any) map[string]any {
+		msgs, _ := body["messages"].([]any)
+		msg, _ := msgs[0].(map[string]any)
+		parts, _ := msg["content"].([]any)
+		part, _ := parts[1].(map[string]any)
+		iu, _ := part["image_url"].(map[string]any)
+		return iu
+	}
+	first := imgURL(captured[0])
+	if first["detail"] != "low" {
+		t.Fatalf("detail(low) image_url = %#v", first)
+	}
+	second := imgURL(captured[1])
+	if _, has := second["detail"]; has {
+		t.Fatalf("empty detail should be omitted, got %#v", second)
+	}
+}

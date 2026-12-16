@@ -163,3 +163,48 @@ func TestExternalProviderValidation(t *testing.T) {
 		t.Fatalf("delete missing status=%d", code)
 	}
 }
+
+func TestExternalProviderImageDetail(t *testing.T) {
+	_, ts, _ := newStudioTestEnv(t)
+	code, body, raw := doStudioJSON(t, http.MethodPost, ts.URL+"/api/llm-providers", map[string]any{
+		"name": "V", "baseUrl": "https://vision.example/v1", "modelId": "v-model",
+		"imageDetail": "low",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create status=%d raw=%s", code, raw)
+	}
+	prov, _ := body["provider"].(map[string]any)
+	if prov["imageDetail"] != "low" {
+		t.Fatalf("imageDetail = %v", prov["imageDetail"])
+	}
+	id, _ := prov["id"].(string)
+	code, body, _ = doStudioJSON(t, http.MethodPut, ts.URL+"/api/llm-providers/"+id, map[string]any{"imageDetail": "high"})
+	if code != http.StatusOK || body["provider"].(map[string]any)["imageDetail"] != "high" {
+		t.Fatalf("update imageDetail failed: %v", body)
+	}
+	code, _, _ = doStudioJSON(t, http.MethodPut, ts.URL+"/api/llm-providers/"+id, map[string]any{"imageDetail": "bogus"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid imageDetail status=%d, want 400", code)
+	}
+}
+
+func TestExternalProviderRetryAfterAddColumn(t *testing.T) {
+	// Older studio.db files lack external_providers.image_detail; migrate must
+	// add it without failing.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "studio.db")
+	st1, err := openStudioStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1.Close()
+	st2, err := openStudioStore(path)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer st2.Close()
+	p := ExternalProvider{ID: "ext_x", Name: "n", BaseURL: "https://x/v1", ModelID: "m", ImageDetail: "low"}
+	if err := st2.CreateExternalProvider(context.Background(), p); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+}

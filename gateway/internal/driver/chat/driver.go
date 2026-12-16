@@ -54,6 +54,9 @@ type Target struct {
 	// Source is "deploy" for Colab deployments and "external" for
 	// user-configured third-party OpenAI-compatible APIs.
 	Source string `json:"source,omitempty"`
+	// ImageDetail is the OpenAI image_url.detail hint for external providers
+	// ("low" | "high" | "original"); empty means provider default.
+	ImageDetail string `json:"-"`
 }
 
 // Config configures the chat driver.
@@ -490,10 +493,6 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	if rawText == "" && len(input.Attachments) == 0 {
 		return driver.ErrEmptyPrompt
 	}
-	userContent, cerr := buildUserContent(rawText, input.Attachments)
-	if cerr != nil {
-		return cerr
-	}
 	// Text-only history entry (images are sent on this turn only).
 	historyText := rawText
 	if historyText == "" {
@@ -533,6 +532,14 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	target, found := d.findTarget(modelID)
 	if !found {
 		target = targets[0]
+	}
+	imageDetail := ""
+	if target.Source == "external" {
+		imageDetail = strings.TrimSpace(target.ImageDetail)
+	}
+	userContent, cerr := buildUserContent(rawText, input.Attachments, imageDetail)
+	if cerr != nil {
+		return cerr
 	}
 	history = append(history, message{Role: "user", Content: historyText})
 	trimmed := trimHistory(history)
@@ -772,7 +779,7 @@ func attachmentMime(att driver.Attachment) string {
 // buildUserContent renders the user turn as plain text or, when image
 // attachments are present, as OpenAI-compatible multimodal content parts
 // (text + image_url data URLs). Text-only attachments are noted inline.
-func buildUserContent(text string, attachments []driver.Attachment) (any, error) {
+func buildUserContent(text string, attachments []driver.Attachment, imageDetail string) (any, error) {
 	var images []driver.Attachment
 	var notes []string
 	for _, att := range attachments {
@@ -817,9 +824,16 @@ func buildUserContent(text string, attachments []driver.Attachment) (any, error)
 			return nil, fmt.Errorf("chat: 图片 %s 超过 10MB 上限", img.Name)
 		}
 		dataURL := "data:" + attachmentMime(img) + ";base64," + base64.StdEncoding.EncodeToString(data)
+		imageObj := map[string]any{"url": dataURL}
+		// OpenAI-compatible detail hint: low = fewer tokens, high = finer detail,
+		// original = full resolution when supported. "auto" / empty = omit the
+		// field so the provider applies its own default.
+		if d := strings.ToLower(strings.TrimSpace(imageDetail)); d != "" && d != "auto" {
+			imageObj["detail"] = d
+		}
 		parts = append(parts, map[string]any{
 			"type":      "image_url",
-			"image_url": map[string]any{"url": dataURL},
+			"image_url": imageObj,
 		})
 	}
 	if len(notes) > 0 {
