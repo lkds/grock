@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -97,9 +98,17 @@ func run() error {
 		return err
 	}
 
+	mcpConfigPath := strings.TrimSpace(os.Getenv("GROCK_MCP_CONFIG"))
+	if mcpConfigPath == "" {
+		if homeDir, hErr := os.UserHomeDir(); hErr == nil && strings.TrimSpace(homeDir) != "" {
+			mcpConfigPath = filepath.Join(homeDir, ".gemini", "config", "mcp_config.json")
+		}
+	}
+
 	chatDriver := chat.New(chat.Config{
-		StatePath: filepath.Join(cfg.DataDir, "chat-sessions.json"),
-		Logger:    logger,
+		StatePath:     filepath.Join(cfg.DataDir, "chat-sessions.json"),
+		MCPConfigPath: mcpConfigPath,
+		Logger:        logger,
 	})
 	if err := registry.Register(chatDriver); err != nil {
 		return err
@@ -111,12 +120,14 @@ func run() error {
 		Token:                  cfg.Token,
 		AllowedRoot:            cfg.AllowedRoot,
 		APKPath:                cfg.APKPath,
+		WebDir:                 cfg.WebDir,
 		DataDir:                cfg.DataDir,
 		Registry:               registry,
 		Store:                  st,
 		Logger:                 logger,
 		PermissionTimeout:      cfg.PermissionTimeout,
 		PermissionScanInterval: cfg.PermissionScanInterval,
+		MCPManager:             chatDriver.MCPManager(),
 	})
 
 	// The chat driver lists ready local deployments dynamically.

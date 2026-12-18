@@ -124,22 +124,38 @@ type StudioAssetJob struct {
 
 // StudioSettings persists Studio preferences across gateway restarts.
 type StudioSettings struct {
-	DefaultGPU             string `json:"defaultGpu"`
-	LeaseTTLSec            int    `json:"leaseTtlSec"`
-	AutoArchiveQuark       bool   `json:"autoArchiveQuark"`
-	QuarkParentFID         string `json:"quarkParentFid"`
-	LocalCacheMaxMB        int    `json:"localCacheMaxMb"`
-	DefaultBailianChannel  string `json:"defaultBailianChannel"`
-	CopilotProvider        string `json:"copilotProvider"`
-	CopilotEnhanceProvider string `json:"copilotEnhanceProvider"`
-	CopilotVisionModel     string `json:"copilotVisionModel"`
-	CopilotTextModel       string `json:"copilotTextModel"`
-	CopilotReverseStyle    string `json:"copilotReverseStyle"`
-	CopilotEnhanceStyle    string `json:"copilotEnhanceStyle"`
+	DefaultGPU             string   `json:"defaultGpu"`
+	LeaseTTLSec            int      `json:"leaseTtlSec"`
+	AutoArchiveQuark       bool     `json:"autoArchiveQuark"`
+	QuarkParentFID         string   `json:"quarkParentFid"`
+	LocalCacheMaxMB        int      `json:"localCacheMaxMb"`
+	DefaultBailianChannel  string   `json:"defaultBailianChannel"`
+	CopilotProvider        string   `json:"copilotProvider"`
+	CopilotEnhanceProvider string   `json:"copilotEnhanceProvider"`
+	CopilotVisionModel     string   `json:"copilotVisionModel"`
+	CopilotTextModel       string   `json:"copilotTextModel"`
+	CopilotReverseStyle    string   `json:"copilotReverseStyle"`
+	CopilotEnhanceStyle    string   `json:"copilotEnhanceStyle"`
+	AIAPIEnabled           *bool    `json:"aiApiEnabled"`
+	AIAllowPaidGPU         string   `json:"aiAllowPaidGpu"`
+	AIAllowPaygBailian     string   `json:"aiAllowPaygBailian"`
+	AIAllowColdStartGPU    string   `json:"aiAllowColdStartGpu"`
+	AIMaxBatchPerJob       int      `json:"aiMaxBatchPerJob"`
+	AIAllowedGPUs          []string `json:"aiAllowedGpus"`
+}
+
+func ptrBool(v bool) *bool { return &v }
+
+// IsAIAPIEnabled returns whether external AI callers (Skill / MCP) are allowed to invoke Studio actions.
+func (s StudioSettings) IsAIAPIEnabled() bool {
+	if s.AIAPIEnabled == nil {
+		return true
+	}
+	return *s.AIAPIEnabled
 }
 
 func defaultStudioSettings() StudioSettings {
-	return StudioSettings{
+	return normalizeStudioSettings(StudioSettings{
 		DefaultGPU:            "L4",
 		LeaseTTLSec:           600,
 		AutoArchiveQuark:      false,
@@ -148,11 +164,101 @@ func defaultStudioSettings() StudioSettings {
 		DefaultBailianChannel: "",
 		CopilotReverseStyle:   "zh_natural",
 		CopilotEnhanceStyle:   "zh_rich",
+		AIAPIEnabled:          ptrBool(true),
+		AIAllowPaidGPU:        "ask",
+		AIAllowPaygBailian:    "ask",
+		AIAllowColdStartGPU:   "allow",
+		AIMaxBatchPerJob:      2,
+		AIAllowedGPUs:         []string{"L4", "G4", "T4", "A100", "H100"},
+	})
+}
+
+func normalizePolicyChoice(raw, def string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "allow", "ask", "deny":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return def
 	}
 }
 
+func normalizeStudioSettings(st StudioSettings) StudioSettings {
+	return normalizeStudioSettingsWithGPUs(st, defaultStudioRuntimeConfig().EnabledGPUIDs())
+}
+
+func normalizeStudioSettingsWithGPUs(st StudioSettings, validGPUList []string) StudioSettings {
+	if strings.TrimSpace(st.DefaultGPU) == "" {
+		st.DefaultGPU = "L4"
+	}
+	st.DefaultGPU = strings.ToUpper(strings.TrimSpace(st.DefaultGPU))
+	if st.LeaseTTLSec <= 0 {
+		st.LeaseTTLSec = 600
+	} else if st.LeaseTTLSec < 60 {
+		st.LeaseTTLSec = 60
+	} else if st.LeaseTTLSec > 7200 {
+		st.LeaseTTLSec = 7200
+	}
+	if st.LocalCacheMaxMB <= 0 {
+		st.LocalCacheMaxMB = 2048
+	} else if st.LocalCacheMaxMB < 256 {
+		st.LocalCacheMaxMB = 256
+	}
+	st.CopilotProvider = strings.TrimSpace(st.CopilotProvider)
+	st.CopilotEnhanceProvider = strings.TrimSpace(st.CopilotEnhanceProvider)
+	st.CopilotVisionModel = strings.TrimSpace(st.CopilotVisionModel)
+	st.CopilotTextModel = strings.TrimSpace(st.CopilotTextModel)
+	if strings.TrimSpace(st.CopilotReverseStyle) == "" {
+		st.CopilotReverseStyle = "zh_natural"
+	} else {
+		st.CopilotReverseStyle = strings.TrimSpace(st.CopilotReverseStyle)
+	}
+	if strings.TrimSpace(st.CopilotEnhanceStyle) == "" {
+		st.CopilotEnhanceStyle = "zh_rich"
+	} else {
+		st.CopilotEnhanceStyle = strings.TrimSpace(st.CopilotEnhanceStyle)
+	}
+	if st.AIAPIEnabled == nil {
+		st.AIAPIEnabled = ptrBool(true)
+	} else {
+		st.AIAPIEnabled = ptrBool(*st.AIAPIEnabled)
+	}
+	st.AIAllowPaidGPU = normalizePolicyChoice(st.AIAllowPaidGPU, "ask")
+	st.AIAllowPaygBailian = normalizePolicyChoice(st.AIAllowPaygBailian, "ask")
+	st.AIAllowColdStartGPU = normalizePolicyChoice(st.AIAllowColdStartGPU, "allow")
+	if st.AIMaxBatchPerJob <= 0 {
+		st.AIMaxBatchPerJob = 2
+	} else if st.AIMaxBatchPerJob > 4 {
+		st.AIMaxBatchPerJob = 4
+	}
+	if len(validGPUList) == 0 {
+		validGPUList = defaultStudioRuntimeConfig().EnabledGPUIDs()
+	}
+	validGPUs := make(map[string]bool, len(validGPUList))
+	for _, vg := range validGPUList {
+		ug := strings.ToUpper(strings.TrimSpace(vg))
+		if ug != "" {
+			validGPUs[ug] = true
+		}
+	}
+	seenGPU := map[string]bool{}
+	cleanedGPUs := make([]string, 0, len(validGPUList))
+	for _, g := range st.AIAllowedGPUs {
+		ug := strings.ToUpper(strings.TrimSpace(g))
+		if validGPUs[ug] && !seenGPU[ug] {
+			seenGPU[ug] = true
+			cleanedGPUs = append(cleanedGPUs, ug)
+		}
+	}
+	if len(cleanedGPUs) == 0 {
+		cleanedGPUs = append(cleanedGPUs, validGPUList...)
+	}
+	st.AIAllowedGPUs = cleanedGPUs
+	return st
+}
+
 type studioStore struct {
-	db *sql.DB
+	db          *sql.DB
+	validGPUsFn func() []string
 }
 
 func openStudioStore(path string) (*studioStore, error) {
@@ -1027,65 +1133,35 @@ func (s *studioStore) ListLeases(ctx context.Context, limit int) ([]StudioGPULea
 
 const studioSettingsKey = "studio_settings_v1"
 
+func (s *studioStore) validGPUsList() []string {
+	if s.validGPUsFn != nil {
+		if list := s.validGPUsFn(); len(list) > 0 {
+			return list
+		}
+	}
+	return defaultStudioRuntimeConfig().EnabledGPUIDs()
+}
+
 func (s *studioStore) LoadSettings(ctx context.Context) (StudioSettings, error) {
 	st := defaultStudioSettings()
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM studio_settings WHERE key = ?`, studioSettingsKey).Scan(&raw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return st, nil
+			return normalizeStudioSettingsWithGPUs(st, s.validGPUsList()), nil
 		}
 		return st, fmt.Errorf("studio store: load settings: %w", err)
 	}
 	if strings.TrimSpace(raw) != "" {
 		if err := json.Unmarshal([]byte(raw), &st); err != nil {
-			return defaultStudioSettings(), nil
+			return normalizeStudioSettingsWithGPUs(defaultStudioSettings(), s.validGPUsList()), nil
 		}
 	}
-	if st.DefaultGPU == "" {
-		st.DefaultGPU = "L4"
-	}
-	if st.LeaseTTLSec <= 0 {
-		st.LeaseTTLSec = 600
-	}
-	if st.LocalCacheMaxMB <= 0 {
-		st.LocalCacheMaxMB = 2048
-	}
-	if strings.TrimSpace(st.CopilotReverseStyle) == "" {
-		st.CopilotReverseStyle = "zh_natural"
-	}
-	if strings.TrimSpace(st.CopilotEnhanceStyle) == "" {
-		st.CopilotEnhanceStyle = "zh_rich"
-	}
-	return st, nil
+	return normalizeStudioSettingsWithGPUs(st, s.validGPUsList()), nil
 }
 
 func (s *studioStore) SaveSettings(ctx context.Context, st StudioSettings) (StudioSettings, error) {
-	if strings.TrimSpace(st.DefaultGPU) == "" {
-		st.DefaultGPU = "L4"
-	}
-	st.DefaultGPU = strings.ToUpper(strings.TrimSpace(st.DefaultGPU))
-	if st.LeaseTTLSec < 60 {
-		st.LeaseTTLSec = 60
-	}
-	if st.LeaseTTLSec > 7200 {
-		st.LeaseTTLSec = 7200
-	}
-	if st.LocalCacheMaxMB < 256 {
-		st.LocalCacheMaxMB = 256
-	}
-	st.CopilotProvider = strings.TrimSpace(st.CopilotProvider)
-	st.CopilotEnhanceProvider = strings.TrimSpace(st.CopilotEnhanceProvider)
-	st.CopilotVisionModel = strings.TrimSpace(st.CopilotVisionModel)
-	st.CopilotTextModel = strings.TrimSpace(st.CopilotTextModel)
-	st.CopilotReverseStyle = strings.TrimSpace(st.CopilotReverseStyle)
-	if st.CopilotReverseStyle == "" {
-		st.CopilotReverseStyle = "zh_natural"
-	}
-	st.CopilotEnhanceStyle = strings.TrimSpace(st.CopilotEnhanceStyle)
-	if st.CopilotEnhanceStyle == "" {
-		st.CopilotEnhanceStyle = "zh_rich"
-	}
+	st = normalizeStudioSettingsWithGPUs(st, s.validGPUsList())
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return st, err

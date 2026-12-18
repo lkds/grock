@@ -49,6 +49,7 @@ const (
 	EnvCodexBin               = "GROCK_CODEX_BIN"
 	EnvQoderBin               = "GROCK_QODER_BIN"
 	EnvAPKPath                = "GROCK_APK_PATH"
+	EnvWebDir                 = "GROCK_WEB_DIR"
 	EnvPermissionTimeout      = "GROCK_PERMISSION_TIMEOUT"
 	EnvPermissionScanInterval = "GROCK_PERMISSION_SCAN_INTERVAL"
 )
@@ -76,6 +77,8 @@ type Config struct {
 	QoderBin string
 	// APKPath is served by /download/grock.apk in M3.
 	APKPath string
+	// WebDir optionally overrides the embedded PWA directory for live hot-reload.
+	WebDir string
 	// PermissionTimeout is how long pending approvals live before expiry.
 	PermissionTimeout time.Duration
 	// PermissionScanInterval is how often expired approvals are swept.
@@ -102,6 +105,7 @@ func LoadWith(args, environ []string, usage io.Writer) (*Config, error) {
 		CodexBin:    envString(env, EnvCodexBin, DefaultCodexBin),
 		QoderBin:    envString(env, EnvQoderBin, DefaultQoderBin),
 		APKPath:     envString(env, EnvAPKPath, DefaultAPKPath),
+		WebDir:      envString(env, EnvWebDir, ""),
 	}
 	sandbox, err := envBool(env, EnvAgySandbox, false)
 	if err != nil {
@@ -136,6 +140,7 @@ func LoadWith(args, environ []string, usage io.Writer) (*Config, error) {
 	fs.StringVar(&cfg.CodexBin, "codex-bin", cfg.CodexBin, "path to the codex executable (reserved for M2)")
 	fs.StringVar(&cfg.QoderBin, "qoder-bin", cfg.QoderBin, "path to the qodercli executable")
 	fs.StringVar(&cfg.APKPath, "apk-path", cfg.APKPath, "Android APK served at /download/grock.apk")
+	fs.StringVar(&cfg.WebDir, "web-dir", cfg.WebDir, "optional PWA asset directory overriding embedded UI for live hot-reload")
 	fs.DurationVar(&cfg.PermissionTimeout, "permission-timeout", cfg.PermissionTimeout, "pending approval lifetime")
 	fs.DurationVar(&cfg.PermissionScanInterval, "permission-scan-interval", cfg.PermissionScanInterval, "expired approval sweep interval")
 

@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import struct
@@ -943,6 +944,1350 @@ class StudioRunnerTests(unittest.TestCase):
         )
         self.assertIn("ensure_vlm_disk_space", llama_py)
         self.assertIn("DOWNLOAD_PROGRESS:", llama_py)
+
+    def test_new_compiler_capabilities_custom_dims_dual_lora_and_windows_paths(self):
+        # 1. Windows backslash normalization + fallback_subdir override
+        idx = {
+            "models": [
+                {
+                    "id": "m_win",
+                    "canonical_filename": "moody_v1.safetensors",
+                    "family": "krea2",
+                    "role": "lora",
+                    "sources": {"remote_url": "https://example.com/moody_v1.safetensors"},
+                },
+                {
+                    "id": "m_svr",
+                    "canonical_filename": "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+                    "family": "seedvr2",
+                    "role": "upscaler",
+                    "sources": {"gdrive": ["upscale/seedvr2_ema_3b_fp8_e4m3fn.safetensors"]},
+                },
+            ],
+            "download_sources": {
+                "seedvr2_ema_3b_fp8_e4m3fn.safetensors": {
+                    "subdir": "upscale_models",
+                    "role": "upscaler",
+                }
+            },
+        }
+        r1 = sr.resolve_asset_source(idx, r"Krea2\风格LoRA\moody_v1.safetensors", fallback_subdir="loras")
+        self.assertIsNotNone(r1)
+        self.assertEqual(r1["canonical_filename"], "moody_v1.safetensors")
+        self.assertEqual(r1["subdir"], "loras")
+        r2 = sr.resolve_asset_source(idx, "seedvr2_ema_3b_fp8_e4m3fn.safetensors", fallback_subdir="diffusion_models")
+        self.assertIsNotNone(r2)
+        self.assertEqual(r2["subdir"], "diffusion_models")
+
+        # 2. Custom resolution snapping + img2img_start_step + dual model_and_clip LoRA + targeted lora_chains
+        ideogram_style = {
+            "id": "colab_ideogram46",
+            "defaults": {
+                "diffusion_model": "ideogram_4.6_int8_convrot.safetensors",
+                "text_encoder": "qwen_3_4b.safetensors",
+                "vae": "ae.safetensors",
+            },
+            "inputs": [
+                {"key": "ratio", "default": "custom", "options": [{"value": "custom", "label": "custom"}]},
+                {"key": "custom_width", "default": 1000},
+                {"key": "custom_height", "default": 140},
+                {"key": "steps", "default": 8},
+                {"key": "denoise", "default": 0.75},
+            ],
+            "comfy": {
+                "graph": {
+                    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{diffusion_model}}"}},
+                    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{text_encoder}}", "type": "lumina2"}},
+                    "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": "{{prompt}}"}},
+                    "4": {"class_type": "EmptyLatentImage", "inputs": {"width": "{{width}}", "height": "{{height}}"}},
+                    "5": {"class_type": "KSamplerAdvanced", "inputs": {"model": ["1", 0], "positive": ["3", 0], "start_at_step": "{{img2img_start_step}}"}},
+                    "11": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": "{{seed_plus_1}}"}},
+                },
+                "macros": {
+                    "lora_chains": [
+                        {
+                            "param": "loras",
+                            "base_ref": ["1", 0],
+                            "clip_ref": ["2", 0],
+                            "mode": "model_and_clip",
+                            "node_id_start": 100,
+                        },
+                        {
+                            "param": "loras_pass2",
+                            "follow_node_input": {"node": "11", "input": "model"},
+                            "target_nodes": ["11"],
+                            "node_id_start": 120,
+                        },
+                    ]
+                },
+            },
+        }
+        g_ideo = sr.compile_comfy_graph(
+            ideogram_style,
+            {
+                "prompt": "poster typo",
+                "loras": [{"name": "style.safetensors", "strength": 1.4, "strength_clip": -0.5}],
+                "loras_pass2": [{"name": "detail.safetensors", "strength": 0.45}],
+            },
+            seed=42,
+            prefix="ideo",
+        )
+        self.assertEqual(g_ideo["4"]["inputs"]["width"], 992)
+        self.assertEqual(g_ideo["4"]["inputs"]["height"], 512)
+        self.assertEqual(g_ideo["5"]["inputs"]["start_at_step"], 2)
+        self.assertEqual(g_ideo["100"]["class_type"], "LoraLoader")
+        self.assertEqual(g_ideo["100"]["inputs"]["strength_model"], 1.4)
+        self.assertEqual(g_ideo["100"]["inputs"]["strength_clip"], -0.5)
+        self.assertEqual(g_ideo["3"]["inputs"]["clip"], ["100", 1])
+        self.assertEqual(g_ideo["5"]["inputs"]["model"], ["100", 0])
+        self.assertEqual(g_ideo["11"]["inputs"]["model"], ["120", 0])
+        self.assertEqual(g_ideo["120"]["inputs"]["model"], ["100", 0])
+
+        # 3. F2K reference_latent_chain macro
+        f2k_recipe = {
+            "id": "colab_f2k_klein",
+            "defaults": {"diffusion_model": "F2K-9b-kleinova_30_fp8.safetensors"},
+            "inputs": [{"key": "ratio", "default": "1:1", "options": [{"value": "1:1", "width": 1024, "height": 1024}]}],
+            "comfy": {
+                "graph": {
+                    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
+                    "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}"}},
+                    "5": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}},
+                    "7": {"class_type": "CFGGuider", "inputs": {"positive": ["4", 0], "negative": ["5", 0]}},
+                },
+                "macros": {
+                    "image_list": {
+                        "param": "images",
+                        "scale_mode": "reference_latent_chain",
+                        "guider_node": "7",
+                        "vae_ref": ["3", 0],
+                        "pos_ref": ["4", 0],
+                        "neg_ref": ["5", 0],
+                        "node_id_start": 200,
+                    }
+                },
+            },
+        }
+        gf = sr.compile_comfy_graph(f2k_recipe, {"prompt": "f2k"}, seed=11, prefix="f2k", remote_images=["a.png", "b.png"])
+        self.assertEqual(gf["200"]["inputs"]["image"], "a.png")
+        self.assertEqual(gf["205"]["inputs"]["image"], "b.png")
+        self.assertEqual(gf["208"]["class_type"], "ReferenceLatent")
+        self.assertEqual(gf["7"]["inputs"]["positive"], ["208", 0])
+        self.assertEqual(gf["7"]["inputs"]["negative"], ["209", 0])
+
+        # 4. Inpaint/Outpaint cases + single_image placeholders + bootstrap .pth cleanup
+        inpaint_recipe = {
+            "id": "colab_inpaint_outpaint",
+            "inputs": [],
+            "comfy": {
+                "graph": {
+                    "4": {"class_type": "LoadImage", "inputs": {"image": "{{source_image}}"}},
+                    "20": {"class_type": "LoadImage", "inputs": {"image": "{{mask_image}}"}},
+                    "22": {"class_type": "WeVisOneDetect", "inputs": {"query": "{{mask_prompt}}"}},
+                    "24": {"class_type": "ImagePadForOutpaint", "inputs": {"left": "{{pad_left}}"}},
+                    "25": {"class_type": "GrowMask", "inputs": {"mask": ["20", 0]}},
+                },
+                "macros": {
+                    "conditional": [
+                        {
+                            "param": "edit_mode",
+                            "cases": {
+                                "hand_mask": {"remove_nodes": ["22", "24"], "patch_nodes": {"25": {"inputs": {"mask": ["20", 0]}}}},
+                                "auto_mask": {"remove_nodes": ["20", "24"], "patch_nodes": {"25": {"inputs": {"mask": ["22", 0]}}}},
+                                "outpaint": {"remove_nodes": ["20", "22"], "patch_nodes": {"25": {"inputs": {"mask": ["24", 1]}}}},
+                            },
+                        }
+                    ]
+                },
+            },
+        }
+        gi_hand = sr.compile_comfy_graph(
+            inpaint_recipe,
+            {"edit_mode": "hand_mask"},
+            seed=5,
+            prefix="ih",
+            remote_single_images={"source_image": "src.png", "mask_image": "msk.png"},
+        )
+        self.assertEqual(gi_hand["4"]["inputs"]["image"], "src.png")
+        self.assertEqual(gi_hand["20"]["inputs"]["image"], "msk.png")
+        self.assertNotIn("22", gi_hand)
+        self.assertNotIn("24", gi_hand)
+
+        gi_out = sr.compile_comfy_graph(
+            inpaint_recipe,
+            {"edit_mode": "outpaint", "pad_left": 128},
+            seed=5,
+            prefix="io",
+            remote_single_images={"source_image": "src.png"},
+        )
+        self.assertNotIn("20", gi_out)
+        self.assertNotIn("22", gi_out)
+        self.assertEqual(gi_out["24"]["inputs"]["left"], 128)
+        self.assertEqual(gi_out["25"]["inputs"]["mask"], ["24", 1])
+
+        boot_py = sr._generate_remote_bootstrap_script([], [], [], False, False, True, min_free_gb=48.0)
+        self.assertIn(".pth", boot_py)
+        self.assertIn("48.0", boot_py)
+
+    def test_flux3_klein_reference_multi_latent_and_defensive_megapixels(self):
+        base_graph = {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{diffusion_model}}", "weight_dtype": "default"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{text_encoder}}", "type": "flux3", "device": "default"}},
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": "{{prompt}}"}},
+            "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+            "7": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
+            "20": {
+                "class_type": "ReferenceMultiLatent",
+                "inputs": {
+                    "positive": ["4", 0],
+                    "negative": ["5", 0],
+                    "vae": ["3", 0],
+                    "resolution": "resize",
+                },
+            },
+        }
+        macros = {
+            "conditional": [
+                {
+                    "param": "images",
+                    "when": "non_empty",
+                    "if_true": {"patch_nodes": {"7": {"inputs": {"conditioning": ["20", 0]}}}},
+                    "if_false": {"remove_nodes": ["5", "20"]},
+                }
+            ],
+            "image_list": {
+                "param": "images",
+                "target_node": "20",
+                "input_prefix": "images.image",
+                "start_index": 0,
+                "scale_mode": "none",
+                "node_id_start": 200,
+            },
+        }
+        legacy_recipe = {
+            "id": "colab_flux3_klein",
+            "defaults": {
+                "diffusion_model": "flux3_image_klein_sd_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_4b_int8_convrot.safetensors",
+                "vae": "flux2-vae.safetensors",
+            },
+            "inputs": [],
+            "comfy": {"graph": base_graph, "macros": macros},
+        }
+
+        # Omitted resolution.megapixels under resolution=resize should be defensively auto-filled to 1.0
+        g_edit = sr.compile_comfy_graph(
+            legacy_recipe,
+            {"prompt": "edit dress color"},
+            seed=7,
+            prefix="f3_edit",
+            remote_images=["ref1.png"],
+        )
+        self.assertEqual(g_edit["7"]["inputs"]["conditioning"], ["20", 0])
+        self.assertEqual(g_edit["200"]["class_type"], "LoadImage")
+        self.assertEqual(g_edit["200"]["inputs"]["image"], "ref1.png")
+        self.assertEqual(g_edit["20"]["inputs"]["images.image0"], ["200", 0])
+        self.assertEqual(g_edit["20"]["inputs"]["resolution"], "resize")
+        self.assertEqual(g_edit["20"]["inputs"]["resolution.megapixels"], 1.0)
+
+        # Explicit resolution.megapixels should be preserved as-is
+        explicit_recipe = copy.deepcopy(legacy_recipe)
+        explicit_recipe["comfy"]["graph"]["20"]["inputs"]["resolution.megapixels"] = 1.5
+        g_explicit = sr.compile_comfy_graph(
+            explicit_recipe,
+            {"prompt": "edit dress"},
+            seed=8,
+            prefix="f3_explicit",
+            remote_images=["ref1.png"],
+        )
+        self.assertEqual(g_explicit["20"]["inputs"]["resolution.megapixels"], 1.5)
+
+        # resolution == "keep resolution" (e.g. Ideogram 4.6) must NOT inject resolution.megapixels
+        keep_recipe = copy.deepcopy(legacy_recipe)
+        keep_recipe["comfy"]["graph"]["20"]["inputs"]["resolution"] = "keep resolution"
+        g_keep = sr.compile_comfy_graph(
+            keep_recipe,
+            {"prompt": "keep res"},
+            seed=9,
+            prefix="f3_keep",
+            remote_images=["ref1.png"],
+        )
+        self.assertNotIn("resolution.megapixels", g_keep["20"]["inputs"])
+
+        # Pure T2I (no images) should strip nodes 5 and 20 and keep BasicGuider on node 4
+        g_t2i = sr.compile_comfy_graph(
+            legacy_recipe,
+            {"prompt": "pure t2i"},
+            seed=10,
+            prefix="f3_t2i",
+            remote_images=[],
+        )
+        self.assertNotIn("5", g_t2i)
+        self.assertNotIn("20", g_t2i)
+        self.assertEqual(g_t2i["7"]["inputs"]["conditioning"], ["4", 0])
+
+    def test_live_hub_recipes_asset_filenames_resolvable(self):
+        hub_idx = os.path.join(sr.DEFAULT_ASSET_HUB_DIR, "catalog", "index.json")
+        if not os.path.exists(hub_idx):
+            self.skipTest("live comfy-asset-hub index.json not present")
+        idx = sr.load_catalog_index(sr.DEFAULT_ASSET_HUB_DIR)
+        expected = [
+            ("flux3_image_klein_sd_int8_convrot.safetensors", "diffusion_models"),
+            ("F2K-9b-kleinova_30_fp8.safetensors", "diffusion_models"),
+            ("minimax_h3_image_pruned_int8_convrot.safetensors", "diffusion_models"),
+            ("qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "text_encoders"),
+            ("minimax_h3_image_vae_fp16.safetensors", "vae"),
+            ("ideogram_4.6_int8_convrot.safetensors", "diffusion_models"),
+            ("qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors", "loras"),
+            ("seedvr2_7b_int8_convrot.safetensors", "diffusion_models"),
+            ("4x-UltraSharp.pth", "upscale_models"),
+            ("wevisone_vl_2b_int8_convrot.safetensors", "text_encoders"),
+        ]
+        for fn, fallback in expected:
+            res = sr.resolve_asset_source(idx, fn, fallback_subdir=fallback)
+            self.assertIsNotNone(res, f"missing asset {fn} in live hub index.json")
+            self.assertEqual(res["subdir"], fallback)
+            self.assertTrue(res["preferred_source"], f"no source tier for {fn}")
+
+    def test_scail2_graph_1seg_animate_and_4seg_replace_relayvsr(self):
+        scail_recipe = {
+            "id": "colab_scail2_video",
+            "mediaType": "video",
+            "category": "video",
+            "defaults": {
+                "diffusion_model": "wan2.1_14B_SCAIL_2_int8_convrot.safetensors",
+                "text_encoder": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+                "vae": "wan_2.1_vae.safetensors",
+                "clip_vision": "clip_vision_h.safetensors",
+                "sam_model": "sam3.1_multiplex_fp16.safetensors",
+                "dpo_lora": "wan2.1_SCAIL_2_DPO_lora_bf16.safetensors",
+                "relight_lora": "wan2.1_SCAIL_2_relight_lora_bf16.safetensors",
+                "turbo_lora": "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors",
+                "relayvsr_model": "relayvsr_x2_lightx2v_int8_convrot.safetensors",
+                "relayvsr_vae": "relayvsr_flash_vae_x2_fp32.safetensors",
+            },
+            "inputs": [
+                {"key": "scail_mode", "default": "animate"},
+                {"key": "ratio", "default": "9:16"},
+                {"key": "max_seconds", "default": "5"},
+                {"key": "use_relayvsr", "default": True},
+                {"key": "use_turbo", "default": True},
+                {"key": "use_dpo", "default": True},
+                {"key": "steps", "default": 6},
+                {"key": "cfg", "default": 1.0},
+                {"key": "shift", "default": 5.0},
+            ],
+            "comfy": {"builder": "scail2_segments"},
+        }
+
+        # 1-segment animate without RelayVSR
+        g1 = sr.compile_comfy_graph(
+            scail_recipe,
+            {"prompt": "static indoor warm light", "scail_mode": "animate", "max_seconds": "3", "use_relayvsr": False, "ratio": "9:16"},
+            seed=101,
+            prefix="sc1",
+            remote_single_images={"source_image": "studio_src.png", "driving_video": "studio_drv.mp4"},
+            media_meta={"driving_video": {"fps": 24.0, "duration_sec": 3.0, "frame_count": 72}},
+        )
+        # Critical fix: BasicScheduler node 6 reads ModelSamplingSD3 node 5
+        self.assertEqual(g1["5"]["class_type"], "ModelSamplingSD3")
+        self.assertEqual(g1["6"]["class_type"], "BasicScheduler")
+        self.assertEqual(g1["6"]["inputs"]["model"], ["5", 0])
+        loras_g1 = [n["inputs"]["lora_name"] for n in g1.values() if n.get("class_type") == "LoraLoaderModelOnly"]
+        self.assertIn("wan2.1_SCAIL_2_DPO_lora_bf16.safetensors", loras_g1)
+        self.assertIn("lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors", loras_g1)
+        self.assertNotIn("wan2.1_SCAIL_2_relight_lora_bf16.safetensors", loras_g1)
+        scail_nodes_1 = [nid for nid, n in g1.items() if n.get("class_type") == "WanSCAILToVideo"]
+        self.assertEqual(scail_nodes_1, ["305"])
+        self.assertFalse(any(n.get("class_type") == "ColorTransfer" for n in g1.values()))
+        self.assertFalse(any(n.get("class_type") == "RelayVSRConditioning" for n in g1.values()))
+        self.assertEqual(g1["471"]["class_type"], "SaveVideo")
+        self.assertEqual(g1["471"]["inputs"]["format"], "mp4")
+        self.assertEqual(g1["471"]["inputs"]["format.codec"], "h264")
+        self.assertEqual(g1["470"]["inputs"]["images"], ["307", 0])
+
+        # 4-segment replace with RelayVSR 2x
+        g4 = sr.compile_comfy_graph(
+            scail_recipe,
+            {"prompt": "dancer", "scail_mode": "replace", "max_seconds": "10", "use_relayvsr": True, "ratio": "9:16"},
+            seed=202,
+            prefix="sc4",
+            remote_single_images={"source_image": "studio_src.png", "driving_video": "studio_drv.mp4"},
+            media_meta={"driving_video": {"fps": 30.0, "duration_sec": 12.0, "frame_count": 360}},
+        )
+        loras_g4 = [n["inputs"]["lora_name"] for n in g4.values() if n.get("class_type") == "LoraLoaderModelOnly"]
+        self.assertIn("wan2.1_SCAIL_2_relight_lora_bf16.safetensors", loras_g4)
+        self.assertEqual(g4["6"]["inputs"]["model"], ["5", 0])
+        scail_nodes_4 = sorted(nid for nid, n in g4.items() if n.get("class_type") == "WanSCAILToVideo")
+        self.assertEqual(scail_nodes_4, ["305", "325", "345", "365"])
+        self.assertEqual(g4["325"]["inputs"]["previous_frames"], ["307", 0])
+        self.assertEqual(g4["325"]["inputs"]["video_frame_offset"], ["305", 3])
+        self.assertTrue(g4["325"]["inputs"]["replacement_mode"])
+        self.assertEqual(g4["330"]["class_type"], "ColorTransfer")
+        self.assertEqual(g4["330"]["inputs"]["method"], "reinhard_lab")
+        self.assertEqual(g4["450"]["class_type"], "BatchImagesNode")
+        self.assertEqual(len(g4["450"]["inputs"]), 4)
+        self.assertEqual(g4["462"]["class_type"], "RelayVSRConditioning")
+        self.assertEqual(g4["464"]["class_type"], "VSRDecode")
+        self.assertEqual(g4["470"]["inputs"]["images"], ["464", 0])
+
+    def test_minimax_h3_video_r2v_and_relayvsr_compile(self):
+        self.assertEqual(sr._snap_minimax_video_frames(5), 124)
+        self.assertEqual(sr._snap_minimax_video_frames(3), 73)
+        self.assertEqual(sr._snap_minimax_video_frames(8), 192)
+
+        fl2v_recipe = {
+            "id": "colab_minimax_h3_video",
+            "mediaType": "video",
+            "defaults": {
+                "diffusion_model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+                "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+            },
+            "inputs": [
+                {"key": "ratio", "default": "16:9"},
+                {"key": "duration_sec", "default": "5"},
+                {"key": "steps", "default": 8},
+                {"key": "loras", "default": [{"name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors", "strength": 1.0}]},
+            ],
+            "comfy": {
+                "graph": {
+                    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{diffusion_model}}", "weight_dtype": "default"}},
+                    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{text_encoder}}", "type": "minimax", "device": "default"}},
+                    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+                    "4": {"class_type": "VAELoader", "inputs": {"vae_name": "{{audio_vae}}"}},
+                    "20": {"class_type": "LoadImage", "inputs": {"image": "{{source_image}}"}},
+                    "21": {"class_type": "LoadImage", "inputs": {"image": "{{end_image}}"}},
+                    "5": {"class_type": "MiniMaxH3ImageToVideo", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "{{prompt}}", "width": "{{width}}", "height": "{{height}}", "length": "{{video_length}}"}},
+                    "6": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["5", 0]}},
+                    "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": "{{seed}}"}},
+                    "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+                    "9": {"class_type": "BasicScheduler", "inputs": {"model": ["1", 0], "scheduler": "simple", "steps": "{{steps}}", "denoise": 1.0}},
+                    "10": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0], "sigmas": ["9", 0], "latent_image": ["5", 1]}},
+                    "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+                    "12": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["10", 0], "vae": ["4", 0]}},
+                    "13": {"class_type": "CreateVideo", "inputs": {"images": ["11", 0], "audio": ["12", 0], "fps": 24.0}},
+                    "14": {"class_type": "SaveVideo", "inputs": {"video": ["13", 0], "filename_prefix": "{{prefix}}", "format": "mp4", "format.codec": "h264"}},
+                },
+                "macros": {
+                    "conditional": [
+                        {"param": "source_image", "when": "non_empty", "if_true": {"patch_nodes": {"5": {"inputs": {"first_frame": ["20", 0]}}}}, "if_false": {"remove_nodes": ["20"]}},
+                        {"param": "end_image", "when": "non_empty", "if_true": {"patch_nodes": {"5": {"inputs": {"last_frame": ["21", 0]}}}}, "if_false": {"remove_nodes": ["21"]}},
+                    ],
+                    "lora_chain": {"param": "loras", "base_ref": ["1", 0], "node_id_start": 100},
+                },
+            },
+        }
+        g_t2v = sr.compile_comfy_graph(fl2v_recipe, {"prompt": "rainy neon street"}, seed=11, prefix="h3_t2v")
+        self.assertNotIn("20", g_t2v)
+        self.assertNotIn("21", g_t2v)
+        self.assertEqual(g_t2v["5"]["inputs"]["length"], 124)
+        self.assertEqual(g_t2v["6"]["inputs"]["model"], ["100", 0])
+        self.assertEqual(g_t2v["9"]["inputs"]["model"], ["100", 0])
+
+        g_fl = sr.compile_comfy_graph(
+            fl2v_recipe,
+            {"prompt": "morphing scene", "duration_sec": "8"},
+            seed=12,
+            prefix="h3_fl",
+            remote_single_images={"source_image": "first.png", "end_image": "last.png"},
+        )
+        self.assertEqual(g_fl["5"]["inputs"]["first_frame"], ["20", 0])
+        self.assertEqual(g_fl["5"]["inputs"]["last_frame"], ["21", 0])
+        self.assertEqual(g_fl["5"]["inputs"]["length"], 192)
+        self.assertEqual(g_fl["14"]["inputs"]["format.codec"], "h264")
+
+        # Ref2VA macro wiring
+        r2v_recipe = copy.deepcopy(fl2v_recipe)
+        r2v_recipe["id"] = "colab_minimax_h3_r2v"
+        r2v_recipe["comfy"]["graph"]["5"] = {
+            "class_type": "MiniMaxH3ReferenceToVideo",
+            "inputs": {"clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0], "prompt": "{{prompt}}", "width": "{{width}}", "height": "{{height}}", "length": "{{video_length}}", "ref_image_size": "match"},
+        }
+        r2v_recipe["comfy"]["macros"] = {
+            "image_list": {"param": "images", "target_node": "5", "input_prefix": "ref_images.ref_image_", "start_index": 0, "scale_mode": "none", "node_id_start": 200}
+        }
+        g_r2v = sr.compile_comfy_graph(r2v_recipe, {"prompt": "<Picture 1> talks to <Picture 2>"}, seed=13, prefix="r2v", remote_images=["a.png", "b.png"])
+        self.assertEqual(g_r2v["5"]["inputs"]["ref_images.ref_image_0"], ["200", 0])
+        self.assertEqual(g_r2v["5"]["inputs"]["ref_images.ref_image_1"], ["201", 0])
+
+        # RelayVSR standalone x4 conditional swap
+        vsr_recipe = {
+            "id": "colab_relayvsr_upscale",
+            "mediaType": "video",
+            "defaults": {
+                "relayvsr_x2_model": "relayvsr_x2_lightx2v_int8_convrot.safetensors",
+                "relayvsr_x2_vae": "relayvsr_flash_vae_x2_fp32.safetensors",
+                "relayvsr_x4_model": "relayvsr_x4_int8_convrot.safetensors",
+                "relayvsr_x4_vae": "relayvsr_flash_vae_x4_fp32.safetensors",
+            },
+            "inputs": [{"key": "upscale_factor", "default": "x2"}, {"key": "max_seconds", "default": "0"}, {"key": "detail", "default": 1.0}],
+            "comfy": {
+                "graph": {
+                    "1": {"class_type": "LoadVideo", "inputs": {"file": "{{source_video}}"}},
+                    "2": {"class_type": "Video Slice", "inputs": {"video": ["1", 0], "start_time": 0.0, "duration": "{{max_seconds_float}}", "strict_duration": False}},
+                    "4": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{relayvsr_x2_model}}", "weight_dtype": "default"}},
+                    "5": {"class_type": "VAELoader", "inputs": {"vae_name": "{{relayvsr_x2_vae}}"}},
+                    "10": {"class_type": "SaveVideo", "inputs": {"video": ["2", 0], "filename_prefix": "{{prefix}}", "format": "mp4"}},
+                },
+                "macros": {
+                    "conditional": [{
+                        "param": "upscale_factor",
+                        "cases": {
+                            "x2": {"patch_nodes": {"4": {"inputs": {"unet_name": "{{relayvsr_x2_model}}"}}, "5": {"inputs": {"vae_name": "{{relayvsr_x2_vae}}"}}}},
+                            "x4": {"patch_nodes": {"4": {"inputs": {"unet_name": "{{relayvsr_x4_model}}"}}, "5": {"inputs": {"vae_name": "{{relayvsr_x4_vae}}"}}}},
+                        },
+                    }]
+                },
+            },
+        }
+        g_vsr4 = sr.compile_comfy_graph(vsr_recipe, {"upscale_factor": "x4", "max_seconds": "10"}, seed=14, prefix="vsr4", remote_single_images={"source_video": "clip.mp4"})
+        self.assertEqual(g_vsr4["4"]["inputs"]["unet_name"], "relayvsr_x4_int8_convrot.safetensors")
+        self.assertEqual(g_vsr4["5"]["inputs"]["vae_name"], "relayvsr_flash_vae_x4_fp32.safetensors")
+        self.assertEqual(g_vsr4["2"]["inputs"]["duration"], 10.0)
+        self.assertEqual(g_vsr4["10"]["inputs"]["format.codec"], "h264")
+
+    def test_bailian_video_cmd_and_remote_heartbeat_script(self):
+        bl_vid_recipe = {
+            "id": "bl_video_gen",
+            "name": "百炼 · 云端视频生成",
+            "engine": "bailian_bl",
+            "mediaType": "video",
+            "inputs": [{"key": "model", "default": "auto_default"}, {"key": "ratio", "default": "9:16"}],
+            "bailian": {
+                "command": ["video", "generate"],
+                "arg_map": {"source_image": "--image", "end_image": "--last-frame", "prompt": "--prompt", "model": "--model", "ratio": "--ratio"},
+            },
+        }
+        cmd, meta = sr.build_bailian_cmd({
+            "recipe": bl_vid_recipe,
+            "params": {"prompt": "girl dancing in lantern light", "source_image": "/tmp/first.png", "end_image": "/tmp/last.png"},
+            "channel": {"id": "default", "label": "API 直连", "defaultImageModel": "wan2.6-image"},
+            "out_dir": "/tmp/bl_vid_out",
+            "prefix": "vid_01",
+            "bl_bin": "/usr/local/bin/bl",
+        })
+        self.assertIn("--download", cmd)
+        self.assertIn("/tmp/bl_vid_out/vid_01.mp4", cmd)
+        self.assertNotIn("--out-dir", cmd)
+        self.assertIn("--image", cmd)
+        self.assertIn("--last-frame", cmd)
+        self.assertEqual(meta["mediaType"], "video")
+        self.assertEqual(meta["model"], "channel_default")
+
+        script = sr._generate_remote_prompt_script({"1": {"class_type": "SaveVideo", "inputs": {}}}, 6, max_wait_sec=2400)
+        self.assertIn("PROMPT_HEARTBEAT:", script)
+        self.assertIn('("videos", "gifs", "audio", "images")', script)
+        self.assertIn("2400", script)
+
+    def test_live_hub_video_asset_filenames_resolvable(self):
+        hub_idx = os.path.join(sr.DEFAULT_ASSET_HUB_DIR, "catalog", "index.json")
+        if not os.path.exists(hub_idx):
+            self.skipTest("live comfy-asset-hub index.json not present")
+        idx = sr.load_catalog_index(sr.DEFAULT_ASSET_HUB_DIR)
+        expected = [
+            ("wan2.1_14B_SCAIL_2_int8_convrot.safetensors", "diffusion_models"),
+            ("umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders"),
+            ("wan_2.1_vae.safetensors", "vae"),
+            ("clip_vision_h.safetensors", "clip_vision"),
+            ("sam3.1_multiplex_fp16.safetensors", "checkpoints"),
+            ("wan2.1_SCAIL_2_DPO_lora_bf16.safetensors", "loras"),
+            ("wan2.1_SCAIL_2_relight_lora_bf16.safetensors", "loras"),
+            ("lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors", "loras"),
+            ("relayvsr_x2_lightx2v_int8_convrot.safetensors", "diffusion_models"),
+            ("relayvsr_flash_vae_x2_fp32.safetensors", "vae"),
+            ("relayvsr_x4_int8_convrot.safetensors", "diffusion_models"),
+            ("relayvsr_flash_vae_x4_fp32.safetensors", "vae"),
+            ("minimax_h3_fl2va_pruned_int8_convrot.safetensors", "diffusion_models"),
+            ("minimax_h3_ref2va_pruned_int8_convrot.safetensors", "diffusion_models"),
+            ("qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "text_encoders"),
+            ("minimax_h3_video_vae_int8_convrot.safetensors", "vae"),
+            ("minimax_h3_audio_vae_fp32.safetensors", "vae"),
+            ("minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors", "loras"),
+            ("minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors", "loras"),
+            ("minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors", "loras"),
+            # Curated Inbox + PRISM/TriPRISM/DaSiWa/SolVAE/Upscaler/w4a8/GH assets
+            ("Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors", "diffusion_models"),
+            ("Sulphur3_10ErosMax_SingularityV2_TriPRISM_dmad_pdmd_realism_int8_convrot.safetensors", "diffusion_models"),
+            ("dasiwa_minimax_h3_ref2va_v5xs_pruned_graviton_turbo_int8_row-wise_convrot_runtime_mixed.safetensors", "diffusion_models"),
+            ("minimax_h3_image_pruned_w4a8.safetensors", "diffusion_models"),
+            ("minimax_h3_sol_vae_int8_convrot.safetensors", "vae"),
+            ("minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors", "latent_upscale_models"),
+            ("minimax_h3_taomate_3step_lora_avg_rank_19_bf16.safetensors", "loras"),
+            ("minimax-H3-image-高清放大_GH.safetensors", "loras"),
+        ]
+        for fn, fallback in expected:
+            res = sr.resolve_asset_source(idx, fn, fallback_subdir=fallback)
+            self.assertIsNotNone(res, f"missing video asset {fn} in live hub index.json")
+            self.assertEqual(res["subdir"], fallback)
+            self.assertTrue(res["preferred_source"], f"no source tier for {fn}")
+
+    def test_minimax_h3_video_two_pass_3d_latent_upscale(self):
+        recipe = {
+            "id": "colab_minimax_h3_video",
+            "mediaType": "video",
+            "defaults": {
+                "diffusion_model": "Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_sol_vae_int8_convrot.safetensors",
+                "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+                "latent_upscaler": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+            },
+            "inputs": [
+                {"key": "ratio", "default": "16:9", "options": [{"value": "16:9", "width": 1344, "height": 768}]},
+                {"key": "duration_sec", "default": "5"},
+                {"key": "steps", "default": 4},
+                {"key": "loras", "default": [{"name": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors", "strength": 1.0}]},
+            ],
+            "comfy": {
+                "graph": {
+                    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{diffusion_model}}", "weight_dtype": "default"}},
+                    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{text_encoder}}", "type": "minimax", "device": "default"}},
+                    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+                    "4": {"class_type": "VAELoader", "inputs": {"vae_name": "{{audio_vae}}"}},
+                    "5": {"class_type": "MiniMaxH3ImageToVideo", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "{{prompt}}", "width": "{{width}}", "height": "{{height}}", "length": "{{video_length}}"}},
+                    "6": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["5", 0]}},
+                    "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": "{{seed}}"}},
+                    "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+                    "9": {"class_type": "BasicScheduler", "inputs": {"model": ["1", 0], "scheduler": "simple", "steps": "{{steps}}", "denoise": 1.0}},
+                    "10": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0], "sigmas": ["9", 0], "latent_image": ["5", 1]}},
+                    "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+                    "12": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["10", 0], "vae": ["4", 0]}},
+                    "13": {"class_type": "CreateVideo", "inputs": {"images": ["11", 0], "audio": ["12", 0], "fps": 24.0}},
+                    "14": {"class_type": "SaveVideo", "inputs": {"video": ["13", 0], "filename_prefix": "{{prefix}}", "format": "mp4", "format.codec": "h264"}},
+                },
+                "macros": {"lora_chain": {"param": "loras", "base_ref": ["1", 0], "node_id_start": 100}},
+            },
+        }
+        g = sr.compile_comfy_graph(
+            recipe,
+            {
+                "prompt": "sunlit dancer in courtyard",
+                "two_pass_upscale": True,
+                "upscale_scale": "1.5",
+                "pass2_steps": 4,
+                "pass2_denoise": 0.5,
+            },
+            seed=77,
+            prefix="h3_2pass",
+        )
+        self.assertEqual(g["30"]["class_type"], "LatentUpscaleModelLoader")
+        self.assertEqual(g["30"]["inputs"]["model_name"], "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors")
+        self.assertEqual(g["31"]["class_type"], "MiniMaxH3LatentUpscaleWithModel")
+        self.assertEqual(g["31"]["inputs"]["samples"], ["10", 0])
+        self.assertEqual(g["31"]["inputs"]["width"], 2016)
+        self.assertEqual(g["31"]["inputs"]["height"], 1152)
+        self.assertEqual(g["33"]["class_type"], "BasicScheduler")
+        self.assertEqual(g["33"]["inputs"]["model"], ["100", 0])
+        self.assertEqual(g["33"]["inputs"]["steps"], 4)
+        self.assertAlmostEqual(g["33"]["inputs"]["denoise"], 0.5)
+        self.assertEqual(g["34"]["class_type"], "SamplerCustomAdvanced")
+        self.assertEqual(g["11"]["inputs"]["samples"], ["34", 0])
+        self.assertEqual(g["12"]["inputs"]["samples"], ["34", 0])
+        req = sr.extract_required_assets(g)
+        self.assertIn({"filename": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors", "subdir": "latent_upscale_models"}, req)
+
+    def test_minimax_h3_tiled_upscale_single_and_multi_tile(self):
+        recipe = {
+            "id": "colab_minimax_h3_upscale",
+            "mediaType": "image",
+            "defaults": {
+                "diffusion_model": "minimax_h3_image_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                "vae": "minimax_h3_image_vae_fp16.safetensors",
+                "upscale_lora": "minimax-H3-image-高清放大_GH.safetensors",
+            },
+            "inputs": [
+                {"key": "output_long_edge", "default": "4096"},
+                {"key": "tile_size", "default": "2048"},
+                {"key": "color_match", "default": "wavelet"},
+                {"key": "steps", "default": 6},
+                {"key": "sampler_name", "default": "lcm"},
+            ],
+            "comfy": {"builder": "minimax_h3_tiled_upscale"},
+        }
+        # 1. Single-tile 2K restore
+        g1 = sr.compile_comfy_graph(
+            recipe,
+            {"output_long_edge": "2048", "tile_size": "2048", "color_match": "wavelet", "steps": 6},
+            seed=11,
+            prefix="h3up1",
+            remote_single_images={"source_image": "src.png"},
+            media_meta={"source_image": {"width": 1024, "height": 768}},
+        )
+        self.assertEqual(g1["100"]["class_type"], "LoraLoaderModelOnly")
+        self.assertEqual(g1["100"]["inputs"]["lora_name"], "minimax-H3-image-高清放大_GH.safetensors")
+        self.assertEqual(g1["5"]["inputs"]["resize_type.width"], 2048)
+        self.assertEqual(g1["5"]["inputs"]["resize_type.height"], 1536)
+        self.assertFalse(any(n.get("class_type") == "ImageCrop" for n in g1.values()))
+        self.assertEqual(len([n for n in g1.values() if n.get("class_type") == "MiniMaxH3ImageConditioning"]), 1)
+        self.assertTrue(any(n.get("class_type") == "ColorTransfer" and n["inputs"]["method"] == "wavelet" for n in g1.values()))
+        self.assertEqual(g1["490"]["class_type"], "SaveImage")
+
+        # 2. Multi-tile 4K tiled restore
+        g4 = sr.compile_comfy_graph(
+            recipe,
+            {"output_long_edge": "4096", "tile_size": "2048", "color_match": "wavelet", "steps": 6},
+            seed=22,
+            prefix="h3up4",
+            remote_single_images={"source_image": "src.png"},
+            media_meta={"source_image": {"width": 1024, "height": 1024}},
+        )
+        self.assertEqual(g4["5"]["inputs"]["resize_type.width"], 4096)
+        self.assertEqual(g4["5"]["inputs"]["resize_type.height"], 4096)
+        crops = [n for n in g4.values() if n.get("class_type") == "ImageCrop"]
+        comps = [n for n in g4.values() if n.get("class_type") == "ImageCompositeMasked"]
+        feathers = [n for n in g4.values() if n.get("class_type") == "FeatherMask"]
+        self.assertEqual(len(crops), 9)
+        self.assertEqual(len(comps), 9)
+        self.assertGreaterEqual(len(feathers), 8)
+        self.assertEqual(g4["490"]["class_type"], "SaveImage")
+
+    def test_select_colab_runtime_routing_and_fallbacks(self):
+        h3_recipe = {
+            "id": "colab_minimax_h3",
+            "defaults": {
+                "diffusion_model": "minimax_h3_image_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_image_vae_fp16.safetensors",
+            },
+        }
+        r2v_recipe = {
+            "id": "colab_minimax_h3_r2v",
+            "defaults": {
+                "diffusion_model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+            },
+        }
+        ideo_recipe = {
+            "id": "colab_ideogram46",
+            "defaults": {
+                "diffusion_model": "ideogram_4.6_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_8b_int8_convrot.safetensors",
+                "vae": "flux2-vae.safetensors",
+            },
+        }
+        seed_recipe = {"id": "colab_seedvr2_upscale", "defaults": {}}
+        relay_recipe = {"id": "colab_relayvsr_upscale", "defaults": {}}
+
+        self.assertEqual(sr.select_colab_runtime(h3_recipe, {"runtime_backend": "auto"}, "L4")[0], "tela")
+        self.assertEqual(sr.select_colab_runtime(h3_recipe, {"runtime_backend": "auto"}, "G4")[0], "tela")
+
+        for gpu in ("A100", "H100", "T4"):
+            be, note = sr.select_colab_runtime(h3_recipe, {"runtime_backend": "auto"}, gpu)
+            self.assertEqual(be, "comfyui")
+            self.assertIn(gpu, note)
+
+        with self.assertRaises(ValueError):
+            sr.select_colab_runtime(h3_recipe, {"runtime_backend": "tela"}, "A100")
+
+        # Auto fallbacks for incompatible models / modes
+        be_da, note_da = sr.select_colab_runtime(
+            r2v_recipe,
+            {"runtime_backend": "auto", "diffusion_model": "dasiwa_minimax_h3_ref2va_v5xs.safetensors"},
+            "L4",
+        )
+        self.assertEqual(be_da, "comfyui")
+        self.assertIn("DaSiWa", note_da)
+
+        self.assertEqual(
+            sr.select_colab_runtime(
+                h3_recipe,
+                {"runtime_backend": "auto", "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"},
+                "L4",
+            )[0],
+            "comfyui",
+        )
+        self.assertEqual(
+            sr.select_colab_runtime(
+                h3_recipe,
+                {"runtime_backend": "auto", "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"},
+                "G4",
+            )[0],
+            "tela",
+        )
+        self.assertEqual(
+            sr.select_colab_runtime(
+                r2v_recipe,
+                {"runtime_backend": "auto", "vae": "minimax_h3_sol_vae_int8_convrot.safetensors"},
+                "L4",
+            )[0],
+            "comfyui",
+        )
+        self.assertEqual(
+            sr.select_colab_runtime(
+                seed_recipe,
+                {"runtime_backend": "auto", "upscale_engine": "esrgan"},
+                "L4",
+            )[0],
+            "comfyui",
+        )
+        self.assertEqual(
+            sr.select_colab_runtime(
+                relay_recipe,
+                {"runtime_backend": "auto", "max_seconds": "5"},
+                "L4",
+            )[0],
+            "comfyui",
+        )
+        self.assertEqual(
+            sr.select_colab_runtime(
+                ideo_recipe,
+                {"runtime_backend": "auto", "loras": [{"name": "style.safetensors", "strength": 1.0, "strength_clip": 0.5}]},
+                "L4",
+            )[0],
+            "comfyui",
+        )
+
+        be_id, note_id = sr.select_colab_runtime(ideo_recipe, {"runtime_backend": "auto", "use_magic_prompt": True}, "L4")
+        self.assertEqual(be_id, "tela")
+        self.assertIn("MagicPrompt", note_id)
+
+    def test_extract_tela_required_assets_and_compile_commands(self):
+        # 1. Ideogram 4.6 single-ref snapback + extract_tela_required_assets skips MagicPrompt LoRA
+        ideo_sample_graph = {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ideogram_4.6_int8_convrot.safetensors"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_8b_int8_convrot.safetensors"}},
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
+            "4": {"class_type": "LoraLoader", "inputs": {"lora_name": "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors"}},
+        }
+        ideo_assets = sr.extract_tela_required_assets({"id": "colab_ideogram46"}, {}, ideo_sample_graph)
+        self.assertFalse(any(a["filename"] == "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors" for a in ideo_assets))
+        self.assertEqual(len(ideo_assets), 3)
+
+        ideo_recipe = {
+            "id": "colab_ideogram46",
+            "defaults": {
+                "diffusion_model": "ideogram_4.6_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_8b_int8_convrot.safetensors",
+                "vae": "flux2-vae.safetensors",
+            },
+            "inputs": [{"key": "ratio", "default": "3:4", "options": [{"value": "3:4", "width": 896, "height": 1152}]}],
+        }
+        cmd_snap = sr.compile_tela_command(
+            ideo_recipe,
+            {"prompt": "replace blue jacket", "use_snapback": True, "steps": 12},
+            seed=42,
+            out_path="/content/studio_output/out.png",
+            remote_image_names=["ref1.png"],
+            gpu_type="L4",
+        )
+        self.assertIn("--snapback", cmd_snap)
+        self.assertNotIn("--size", cmd_snap)
+        self.assertIn("--vram-budget", cmd_snap)
+
+        cmd_multi = sr.compile_tela_command(
+            ideo_recipe,
+            {"prompt": "blend outfits", "use_snapback": True, "ratio": "3:4", "steps": 12},
+            seed=42,
+            out_path="/content/studio_output/out.png",
+            remote_image_names=["ref1.png", "ref2.png"],
+            gpu_type="G4",
+        )
+        self.assertEqual(cmd_multi[cmd_multi.index("--snapback") + 1], "off")
+        self.assertEqual(cmd_multi[cmd_multi.index("--size") + 1], "896x1152")
+        self.assertNotIn("--vram-budget", cmd_multi)
+
+        # 2. MiniMax H3 Image: INT8 fold vs W4A8 branch, no --steps
+        h3_recipe = {
+            "id": "colab_minimax_h3",
+            "defaults": {
+                "diffusion_model": "minimax_h3_image_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_image_vae_fp16.safetensors",
+            },
+            "inputs": [{"key": "ratio", "default": "1:1", "options": [{"value": "1:1", "width": 1024, "height": 1024}]}],
+        }
+        cmd_h3_fold = sr.compile_tela_command(
+            h3_recipe,
+            {"prompt": "neon portrait", "loras": [{"name": "minimax-H3-image-高清放大_GH.safetensors", "strength": 0.9}]},
+            seed=99,
+            out_path="/content/studio_output/h3.png",
+            gpu_type="L4",
+        )
+        self.assertNotIn("--steps", cmd_h3_fold)
+        self.assertIn("minimax-H3-image-高清放大_GH.safetensors:0.9:fold", cmd_h3_fold)
+        self.assertIn("--vram-budget", cmd_h3_fold)
+
+        cmd_h3_branch = sr.compile_tela_command(
+            h3_recipe,
+            {"prompt": "neon portrait", "diffusion_model": "minimax_h3_image_pruned_w4a8.safetensors"},
+            seed=100,
+            out_path="/content/studio_output/h3b.png",
+            gpu_type="G4",
+        )
+        self.assertEqual(cmd_h3_branch[cmd_h3_branch.index("--lora") + 1], "none")
+        self.assertIn("dit=w4a8", cmd_h3_branch)
+        self.assertNotIn("--vram-budget", cmd_h3_branch)
+
+        # 3. MiniMax H3 Video: Spark + Spectral vs Two-Pass suppressing Spectral
+        vid_recipe = {
+            "id": "colab_minimax_h3_video",
+            "defaults": {
+                "diffusion_model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+                "latent_upscaler": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+            },
+            "inputs": [{"key": "ratio", "default": "16:9", "options": [{"value": "16:9", "width": 864, "height": 480}]}],
+        }
+        cmd_vid_spec = sr.compile_tela_command(
+            vid_recipe,
+            {"prompt": "ocean wave", "steps": 8, "duration_sec": "5", "tela_spark": True, "tela_spectral": True, "two_pass_upscale": False},
+            seed=7,
+            out_path="/content/studio_output/v1.mp4",
+            remote_single_images={"source_image": "f0.png", "end_image": "f1.png"},
+            gpu_type="L4",
+        )
+        self.assertIn("--first-frame", cmd_vid_spec)
+        self.assertIn("--last-frame", cmd_vid_spec)
+        self.assertIn("--spark", cmd_vid_spec)
+        self.assertIn("--spectral", cmd_vid_spec)
+
+        cmd_vid_2p = sr.compile_tela_command(
+            vid_recipe,
+            {"prompt": "ocean wave", "steps": 8, "pass2_steps": 3, "upscale_scale": "1.5", "tela_spectral": True, "two_pass_upscale": True},
+            seed=8,
+            out_path="/content/studio_output/v2.mp4",
+            gpu_type="L4",
+        )
+        self.assertNotIn("--spectral", cmd_vid_2p)
+        lu_spec = cmd_vid_2p[cmd_vid_2p.index("--latent-upscaler") + 1]
+        self.assertEqual(lu_spec, "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:5+3:x1.5")
+
+        # 4. MiniMax H3 R2V
+        r2v_recipe = {
+            "id": "colab_minimax_h3_r2v",
+            "defaults": {
+                "diffusion_model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+            },
+            "inputs": [{"key": "ratio", "default": "16:9", "options": [{"value": "16:9", "width": 864, "height": 480}]}],
+        }
+        cmd_r2v = sr.compile_tela_command(
+            r2v_recipe,
+            {"prompt": "<Picture 1> walking", "ref_image_size": "max", "steps": 4},
+            seed=9,
+            out_path="/content/studio_output/r2v.mp4",
+            remote_image_names=["c1.png", "c2.png"],
+            gpu_type="L4",
+        )
+        self.assertIn("/content/studio_input/c1.png:max", cmd_r2v)
+        self.assertIn("/content/studio_input/c2.png:max", cmd_r2v)
+
+        # 5. SeedVR2 & RelayVSR
+        cmd_seed = sr.compile_tela_command(
+            {"id": "colab_seedvr2_upscale", "defaults": {"seedvr2_vae": "seedvr2_ema_vae_fp16.safetensors"}},
+            {"seedvr2_model": "seedvr2_7b_int8_convrot.safetensors", "scale": 1.5},
+            seed=12,
+            out_path="/content/studio_output/up.png",
+            remote_single_images={"source_image": "src.png"},
+            gpu_type="L4",
+        )
+        self.assertIn(
+            "/content/studio_models/diffusion_models/seedvr2_7b_int8_convrot.safetensors:x1.5:vae=/content/studio_models/vae/seedvr2_ema_vae_fp16.safetensors:color-fix=adain:seed=12",
+            cmd_seed,
+        )
+
+        cmd_relay = sr.compile_tela_command(
+            {
+                "id": "colab_relayvsr_upscale",
+                "defaults": {
+                    "relayvsr_x4_model": "relayvsr_x4_int8_convrot.safetensors",
+                    "relayvsr_x4_vae": "relayvsr_flash_vae_x4_fp32.safetensors",
+                },
+            },
+            {"upscale_factor": "x4", "detail": 0.8},
+            seed=15,
+            out_path="/content/studio_output/rv.mp4",
+            remote_single_images={"source_video": "vid.mp4"},
+            gpu_type="L4",
+        )
+        self.assertIn(
+            "/content/studio_models/diffusion_models/relayvsr_x4_int8_convrot.safetensors:x4:vae=/content/studio_models/vae/relayvsr_flash_vae_x4_fp32.safetensors:detail=0.8:seed=15",
+            cmd_relay,
+        )
+
+    def test_generated_remote_tela_scripts_valid_python(self):
+        import ast
+        boot_src = sr._generate_remote_tela_bootstrap_script(
+            tier1_assets=[{"filename": "m.safetensors", "subdir": "diffusion_models", "url": "https://example.com/m", "size_bytes": 123, "requires_hf_token": False}],
+            tier3_assets=[],
+            has_gdrive_manifest=False,
+            has_hf_token=False,
+            min_free_gb=30.0,
+            allow_fallback=True,
+        )
+        ast.parse(boot_src)
+        self.assertIn("/content/studio_models", boot_src)
+        self.assertIn("kernel_image_ok", boot_src)
+        self.assertIn("ffprobe", boot_src)
+        self.assertIn("try_crosslink", boot_src)
+
+        comfy_boot_src = sr._generate_remote_bootstrap_script(
+            custom_nodes=[],
+            tier1_assets=[],
+            tier3_assets=[],
+            has_gdrive_manifest=False,
+            has_hf_token=False,
+            unload_before=False,
+            min_free_gb=30.0,
+        )
+        ast.parse(comfy_boot_src)
+        self.assertIn("try_crosslink", comfy_boot_src)
+
+        render_src = sr._generate_remote_tela_render_script(
+            ["~/.local/bin/tela", "render", "-o", "/content/studio_output/a.png"],
+            out_path="/content/studio_output/a.png",
+            max_wait_sec=300,
+        )
+        ast.parse(render_src)
+        self.assertIn("OUTPUT_FILE:", render_src)
+
+    def test_viggle_remake_tela_and_comfy_graphs(self):
+        import ast
+
+        viggle_recipe = {
+            "id": "colab_viggle_remake",
+            "family": "viggle_remake",
+            "defaults": {
+                "diffusion_model": "viggle-remake-swap-int4.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+                "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+                "comfy_swap_model": "viggle_remake_swap_pruned_int8_convrot.safetensors",
+                "comfy_edit_model": "viggle_remake_edit_pruned_int8_convrot.safetensors",
+                "swap_lora": "viggle_remake_swap_comfyui.safetensors",
+                "edit_lora": "viggle_remake_edit_comfyui.safetensors",
+            },
+            "comfy": {
+                "builder": "viggle_remake",
+                "custom_nodes": ["hf_dir:Viggle/Viggle-Remake/comfyui/ComfyUI-Viggle-Remake"],
+            },
+        }
+
+        # 1. Tela swap vs edit commands
+        cmd_swap = sr.compile_tela_command(
+            viggle_recipe,
+            {
+                "mode": "swap",
+                "prompt": "<Video 1> replace man with <Picture 1>",
+                "pins": "12, 184",
+                "frames": "226",
+                "short_edge": "736",
+                "keyframe_until": 0.9,
+            },
+            seed=42,
+            out_path="/content/studio_output/vw.mp4",
+            remote_image_names=["ref1.png", "ref2.png"],
+            remote_single_images={"source_video": "src.mp4"},
+            gpu_type="L4",
+        )
+        self.assertIn("--preset", cmd_swap)
+        self.assertEqual(cmd_swap[cmd_swap.index("--preset") + 1], "viggle-remake")
+        self.assertEqual(cmd_swap[cmd_swap.index("--checkpoint") + 1], "viggle-remake-swap-int4.safetensors")
+        self.assertEqual(cmd_swap[cmd_swap.index("--pins") + 1], "12,184")
+        self.assertEqual(cmd_swap[cmd_swap.index("--frames") + 1], "226")
+        self.assertEqual(cmd_swap[cmd_swap.index("--size") + 1], "1280x736")
+        self.assertNotIn("--spectral", cmd_swap)
+        ref_vals = [cmd_swap[i + 1] for i, tok in enumerate(cmd_swap) if tok == "--ref"]
+        self.assertEqual(ref_vals[0], "/content/studio_input/src.mp4")
+        self.assertEqual(ref_vals[1:], ["/content/studio_input/ref1.png", "/content/studio_input/ref2.png"])
+
+        cmd_edit = sr.compile_tela_command(
+            viggle_recipe,
+            {"mode": "edit", "prompt": "remove turbines", "frames": "120"},
+            seed=7,
+            out_path="/content/studio_output/ve.mp4",
+            remote_image_names=["ref1.png"],
+            remote_single_images={"source_video": "src.mp4"},
+            gpu_type="L4",
+        )
+        self.assertEqual(cmd_edit[cmd_edit.index("--checkpoint") + 1], "viggle-remake-edit-int4.safetensors")
+        self.assertIn("--knots", cmd_edit)
+        self.assertEqual(cmd_edit[cmd_edit.index("--frames") + 1], "124")
+
+        # 2. Tela assets only request standalone weights (4 files)
+        req_t = sr.extract_tela_required_assets(viggle_recipe, {"mode": "edit"}, {})
+        fns_t = [a["filename"] for a in req_t]
+        self.assertIn("viggle-remake-edit-int4.safetensors", fns_t)
+        self.assertNotIn("viggle_remake_edit_comfyui.safetensors", fns_t)
+
+        # 3. Runtime selection L4 NVFP4 auto fallback vs G4 Tela
+        rt_l4, _ = sr.select_colab_runtime(viggle_recipe, {"diffusion_model": "viggle-remake-swap-nvfp4.safetensors"}, "L4")
+        self.assertEqual(rt_l4, "comfyui")
+        rt_g4, _ = sr.select_colab_runtime(viggle_recipe, {"diffusion_model": "viggle-remake-swap-nvfp4.safetensors"}, "G4")
+        self.assertEqual(rt_g4, "tela")
+
+        # 4. ComfyUI graph: INT4 switches to comfy swap int8 (no LoraLoaderBypassModelOnly); FL2VA adds bypass LoRA
+        g_int8 = sr.compile_comfy_graph(
+            viggle_recipe,
+            {"mode": "swap", "prompt": "remake", "diffusion_model": "viggle-remake-swap-int4.safetensors"},
+            seed=5,
+            prefix="vr",
+            remote_images=["r1.png"],
+            remote_single_images={"source_video": "src.mp4"},
+            media_meta={"source_video": {"has_audio": False}},
+        )
+        self.assertEqual(g_int8["1"]["inputs"]["unet_name"], "viggle_remake_swap_pruned_int8_convrot.safetensors")
+        self.assertNotIn("2", g_int8)
+        self.assertEqual(g_int8["3"]["inputs"]["model"], ["1", 0])
+        self.assertNotIn("audio", g_int8["11"]["inputs"])
+
+        g_fl2va = sr.compile_comfy_graph(
+            viggle_recipe,
+            {"mode": "edit", "prompt": "edit", "diffusion_model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors"},
+            seed=6,
+            prefix="vr2",
+            remote_images=["r1.png", "r2.png"],
+            remote_single_images={"source_video": "src.mp4"},
+        )
+        self.assertEqual(g_fl2va["2"]["class_type"], "LoraLoaderBypassModelOnly")
+        self.assertEqual(g_fl2va["2"]["inputs"]["lora_name"], "viggle_remake_edit_comfyui.safetensors")
+        self.assertEqual(g_fl2va["3"]["inputs"]["model"], ["2", 0])
+        self.assertIn("0.983607", g_fl2va["15"]["inputs"]["sigmas"])
+
+        # 5. Bootstrap hf_dir script parses cleanly
+        boot_cn = sr._generate_remote_bootstrap_script(
+            custom_nodes=["hf_dir:Viggle/Viggle-Remake/comfyui/ComfyUI-Viggle-Remake"],
+            tier1_assets=[],
+            tier3_assets=[],
+            has_gdrive_manifest=False,
+            has_hf_token=False,
+            unload_before=False,
+            min_free_gb=25.0,
+        )
+        ast.parse(boot_cn)
+        self.assertIn('startswith("hf_dir:")', boot_cn)
+
+    def test_h3_extend_window_audio_and_dub(self):
+        vid_recipe = {
+            "id": "colab_minimax_h3_video",
+            "defaults": {
+                "diffusion_model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+                "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+                "latent_upscaler": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+            },
+            "inputs": [{"key": "ratio", "default": "16:9", "options": [{"value": "16:9", "width": 864, "height": 480}]}],
+            "comfy": {
+                "graph": {
+                    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{diffusion_model}}"}},
+                    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{text_encoder}}", "type": "minimax"}},
+                    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+                    "4": {"class_type": "VAELoader", "inputs": {"vae_name": "{{audio_vae}}"}},
+                    "5": {"class_type": "MiniMaxH3ImageToVideo", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "{{prompt}}", "width": "{{width}}", "height": "{{height}}", "length": "{{video_length}}"}},
+                    "6": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["5", 0]}},
+                    "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+                    "10": {"class_type": "SamplerCustomAdvanced", "inputs": {}},
+                    "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+                    "12": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["10", 0], "vae": ["4", 0]}},
+                }
+            },
+        }
+        # 15s + extend + two_pass + clone audio -> window-frames 124, --extend :soft, no --spectral, no split --latent-upscaler
+        cmd_ext = sr.compile_tela_command(
+            vid_recipe,
+            {
+                "prompt": "Beat 0 || Beat 1",
+                "duration_sec": "15",
+                "extend_overlap_frames": "39",
+                "two_pass_upscale": True,
+                "tela_spectral": True,
+                "audio_mode": "clone",
+            },
+            seed=11,
+            out_path="/content/studio_output/ext.mp4",
+            remote_single_images={"extend_video": "prev.mp4", "reference_audio": "voice.wav"},
+            gpu_type="L4",
+        )
+        self.assertEqual(cmd_ext[cmd_ext.index("--extend") + 1], "/content/studio_input/prev.mp4:39:soft")
+        self.assertEqual(cmd_ext[cmd_ext.index("--window-frames") + 1], "124")
+        self.assertEqual(cmd_ext[cmd_ext.index("--window-blend") + 1], "warmup:4:5")
+        self.assertIn("/content/studio_input/voice.wav", cmd_ext)
+        self.assertEqual(cmd_ext[cmd_ext.index("--audio") + 1], "generate")
+        self.assertNotIn("--spectral", cmd_ext)
+        self.assertNotIn("--latent-upscaler", cmd_ext)
+        self.assertEqual(cmd_ext[cmd_ext.index("--frames") + 1], "362")
+
+        # Forced audio mode
+        cmd_forced = sr.compile_tela_command(
+            vid_recipe,
+            {"prompt": "talking", "duration_sec": "5", "audio_mode": "forced"},
+            seed=12,
+            out_path="/content/studio_output/f.mp4",
+            remote_single_images={"reference_audio": "song.mp3"},
+            gpu_type="L4",
+        )
+        self.assertEqual(cmd_forced[cmd_forced.index("--audio") + 1], "/content/studio_input/song.mp3")
+
+        # ComfyUI extend_video + forced audio injects MiniMaxH3AddGuide + Video Slice
+        g_ext = sr.compile_comfy_graph(
+            vid_recipe,
+            {"prompt": "continue", "extend_overlap_frames": "22", "audio_mode": "forced"},
+            seed=13,
+            prefix="extc",
+            remote_single_images={"extend_video": "prev.mp4", "reference_audio": "voice.wav"},
+            media_meta={"extend_video": {"duration_sec": 5.0, "has_audio": True}},
+        )
+        self.assertEqual(g_ext["40"]["class_type"], "LoadAudio")
+        self.assertEqual(g_ext["45"]["class_type"], "LoadVideo")
+        self.assertEqual(g_ext["46"]["class_type"], "Video Slice")
+        self.assertEqual(g_ext["48"]["class_type"], "MiniMaxH3AddGuide")
+        self.assertEqual(g_ext["6"]["inputs"]["conditioning"], ["48", 0])
+
+        # MiniMax H3 Dub Tela + ComfyUI
+        dub_recipe = {
+            "id": "colab_minimax_h3_dub",
+            "defaults": {
+                "diffusion_model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+                "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+            },
+            "comfy": {"builder": "minimax_h3_dub"},
+        }
+        cmd_dub = sr.compile_tela_command(
+            dub_recipe,
+            {"prompt": "steady rain and footsteps", "output_format": "wav", "steps": 6},
+            seed=19,
+            out_path="/content/studio_output/dub.wav",
+            remote_single_images={"source_video": "silent.mp4", "reference_audio": "spk.wav"},
+            gpu_type="L4",
+        )
+        self.assertEqual(cmd_dub[cmd_dub.index("--dub") + 1], "/content/studio_input/silent.mp4")
+        self.assertEqual(cmd_dub[cmd_dub.index("--ref") + 1], "/content/studio_input/spk.wav")
+        self.assertEqual(cmd_dub[-1], "/content/studio_output/dub.wav")
+
+        g_dub_wav = sr.compile_comfy_graph(
+            dub_recipe,
+            {"prompt": "dub audio", "output_format": "wav"},
+            seed=20,
+            prefix="dubw",
+            remote_single_images={"source_video": "silent.mp4"},
+            media_meta={"source_video": {"width": 1280, "height": 720, "duration_sec": 4.0}},
+        )
+        self.assertEqual(g_dub_wav["13"]["class_type"], "SaveAudioAdvanced")
+        self.assertEqual(g_dub_wav["13"]["inputs"]["format"], "flac")
+
+    def test_minimax_music3_comfy_graph_and_audio_prompt_extract(self):
+        music_recipe = {
+            "id": "colab_minimax_music3",
+            "defaults": {
+                "diffusion_model": "minimax_music3_dit_int8_convrot.safetensors",
+                "text_encoder": "minimax_music3_text_encoder_pruned_int8_convrot.safetensors",
+                "vae": "minimax_music3_dav.safetensors",
+            },
+            "comfy": {
+                "graph": {
+                    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{diffusion_model}}", "weight_dtype": "default"}},
+                    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{text_encoder}}", "type": "minimax", "device": "default"}},
+                    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+                    "4": {"class_type": "MiniMaxMusic3TextEncode", "inputs": {"clip": ["2", 0], "caption": "{{prompt}}", "lyrics": "{{lyrics}}", "seed": "{{seed}}", "max_duration": "{{max_duration_float}}", "cfg_scale": "{{cfg_float}}", "top_k": "{{top_k_int}}"}},
+                    "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+                    "6": {"class_type": "EmptyMiniMaxMusic3LatentAudio", "inputs": {"seconds": ["4", 1], "batch_size": 1}},
+                    "7": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": "{{seed}}", "steps": "{{steps}}", "cfg": "{{cfg_float}}", "sampler_name": "euler", "scheduler": "simple", "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "denoise": 1.0}},
+                    "8": {"class_type": "VAEDecodeAudioTiled", "inputs": {"samples": ["7", 0], "vae": ["3", 0], "tile_size": 1536, "overlap": 64}},
+                    "9": {"class_type": "SaveAudioAdvanced", "inputs": {"audio": ["8", 0], "filename_prefix": "{{prefix}}", "format": "{{audio_format}}"}},
+                }
+            },
+        }
+        g_mp3 = sr.compile_comfy_graph(
+            music_recipe,
+            {"prompt": "City Pop", "lyrics": "[Verse]\nHello", "max_duration": 90, "audio_format": "mp3", "cfg": 1.7, "top_k": 50, "tiled_decode": True},
+            seed=101,
+            prefix="m3",
+        )
+        self.assertEqual(g_mp3["8"]["class_type"], "VAEDecodeAudioTiled")
+        self.assertEqual(g_mp3["9"]["inputs"]["format"], "mp3")
+        self.assertEqual(g_mp3["9"]["inputs"]["format.quality"], "V0")
+        self.assertEqual(g_mp3["4"]["inputs"]["max_duration"], 90.0)
+
+        g_flac = sr.compile_comfy_graph(
+            music_recipe,
+            {"prompt": "Ambient", "lyrics": "[Instrumental]", "audio_format": "flac", "tiled_decode": False},
+            seed=102,
+            prefix="m3f",
+        )
+        self.assertEqual(g_flac["8"]["class_type"], "VAEDecodeAudio")
+        self.assertEqual(g_flac["9"]["inputs"]["format"], "flac")
+        self.assertNotIn("format.quality", g_flac["9"]["inputs"])
+
+        prompt_js = sr._generate_remote_prompt_script(g_mp3, total_steps=30, max_wait_sec=300)
+        self.assertIn('("videos", "gifs", "audio", "images")', prompt_js)
+
+    def test_local_ffmpeg_trim_split_scene_and_merge(self):
+        import shutil
+        if not (shutil.which("ffmpeg") or os.path.exists("/usr/local/bin/ffmpeg")):
+            self.skipTest("ffmpeg not installed")
+        ffmpeg_bin = shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
+        with tempfile.TemporaryDirectory() as tmpd:
+            clip_a = os.path.join(tmpd, "clip_a.mp4")
+            clip_b = os.path.join(tmpd, "clip_b_scene.mp4")
+            # Clip A: 2.5s solid blue with 440Hz sine audio
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=24:d=2.5",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2.5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clip_a,
+                ],
+                check=True, timeout=30,
+            )
+            # Clip B: 2.4s silent clip with sharp red -> bright green cut at 1.2s for scene detection
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=320x240:r=24:d=1.2",
+                    "-f", "lavfi", "-i", "color=c=white:s=320x240:r=24:d=1.2",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                    "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip_b,
+                ],
+                check=True, timeout=30,
+            )
+
+            def _run_tool(params, out_sub):
+                events = []
+                out_dir = os.path.join(tmpd, out_sub)
+                spec = {
+                    "job_id": f"job_{out_sub}",
+                    "engine": "local_ffmpeg",
+                    "recipe": {"id": "local_video_tool", "name": "本地视频工具", "family": "local_tools"},
+                    "params": params,
+                    "out_dir": out_dir,
+                    "prefix": out_sub,
+                }
+                with mock.patch.object(sr, "emit", side_effect=lambda ev, **kw: events.append((ev, kw))):
+                    sr.run_local_ffmpeg_job(spec)
+                return events
+
+            # 1. trim
+            ev_trim = _run_tool({"op": "trim", "source_video": clip_a, "start_sec": 0.5, "duration_sec": 1.2, "reencode": True}, "trim")
+            outs_trim = [kw for ev, kw in ev_trim if ev == "output_ready"]
+            self.assertEqual(len(outs_trim), 1)
+            self.assertGreater(outs_trim[0]["meta"]["durationSec"], 0.8)
+
+            # 2. split_even
+            ev_split = _run_tool({"op": "split_even", "source_video": clip_a, "segment_sec": 1.2, "reencode": True}, "split")
+            outs_split = [kw for ev, kw in ev_split if ev == "output_ready"]
+            self.assertGreaterEqual(len(outs_split), 2)
+
+            # 3. split_scene (black -> white jump)
+            ev_sc = _run_tool({"op": "split_scene", "source_video": clip_b, "scene_threshold": 0.25, "reencode": True}, "scene")
+            outs_sc = [kw for ev, kw in ev_sc if ev == "output_ready"]
+            self.assertGreaterEqual(len(outs_sc), 2)
+
+            # 4. merge mixed audio + silent clip
+            ev_mg = _run_tool({"op": "merge", "videos": [clip_a, clip_b], "target_fps": "24"}, "merge")
+            outs_mg = [kw for ev, kw in ev_mg if ev == "output_ready"]
+            self.assertEqual(len(outs_mg), 1)
+            self.assertGreater(outs_mg[0]["meta"]["durationSec"], 4.0)
+            self.assertTrue(outs_mg[0]["meta"]["hasAudio"])
 
 
 if __name__ == "__main__":

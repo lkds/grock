@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,14 +29,20 @@ import (
 const (
 	ConfigModel        = "model"
 	ConfigThoughtLevel = "thought_level"
+	ConfigMCP          = "mcp"
 
 	ThoughtAuto = "auto"
 	ThoughtOff  = "off"
+
+	MCPAuto = "auto"
+	MCPOff  = "off"
 
 	maxHistoryMessages = 60
 	maxHistoryChars    = 48000
 	maxResponseBytes   = 64 << 10
 	capsCacheTTL       = 30 * time.Second
+	maxToolRounds      = 12
+	maxToolOutputLen   = 24000
 
 	maxAttachmentImages     = 4
 	maxAttachmentImageBytes = 10 << 20
@@ -64,6 +71,9 @@ type Config struct {
 	// StatePath persists per-session conversation history and model selection.
 	// Empty keeps everything in memory.
 	StatePath string
+	// MCPConfigPath points to mcp_config.json (e.g. ~/.gemini/config/mcp_config.json)
+	// whose MCP tools are exposed to OpenAI-compatible chat models.
+	MCPConfigPath string
 	// Logger receives diagnostics; nil discards.
 	Logger *log.Logger
 	// HTTPClient overrides the client used for streaming chat completions.
@@ -79,6 +89,7 @@ type sessionData struct {
 	Messages []message `json:"messages"`
 	Model    string    `json:"model,omitempty"`
 	Thought  string    `json:"thought,omitempty"`
+	MCP      string    `json:"mcp,omitempty"`
 }
 
 type stateFile struct {
@@ -88,6 +99,7 @@ type stateFile struct {
 // Driver is the direct-chat implementation of driver.AgentDriver.
 type Driver struct {
 	cfg Config
+	mcp *MCPManager
 
 	mu       sync.Mutex
 	targets  func() []Target
@@ -111,12 +123,22 @@ func New(cfg Config) *Driver {
 	if cfg.Logger == nil {
 		cfg.Logger = log.New(io.Discard, "", 0)
 	}
+	var mcpMgr *MCPManager
+	if p := strings.TrimSpace(cfg.MCPConfigPath); p != "" {
+		mcpMgr = NewMCPManager(p, cfg.Logger)
+	}
 	return &Driver{
 		cfg:       cfg,
+		mcp:       mcpMgr,
 		sessions:  make(map[string]*sessionData),
 		cancels:   make(map[string]context.CancelFunc),
 		capsCache: make(map[string]reasoningCaps),
 	}
+}
+
+// MCPManager returns the driver's live MCP client manager (nil if unconfigured).
+func (d *Driver) MCPManager() *MCPManager {
+	return d.mcp
 }
 
 // SetTargetsFunc wires the driver to the current list of ready deployments.
@@ -155,6 +177,9 @@ func (d *Driver) Stop() error {
 		delete(d.cancels, id)
 	}
 	d.mu.Unlock()
+	if d.mcp != nil {
+		_ = d.mcp.Close()
+	}
 	return nil
 }
 
@@ -185,7 +210,7 @@ func (d *Driver) findTarget(id string) (Target, bool) {
 	return Target{}, false
 }
 
-func (d *Driver) buildConfigOptions(currentModel, currentThought string) json.RawMessage {
+func (d *Driver) buildConfigOptions(currentModel, currentThought, currentMCP string) json.RawMessage {
 	targets := d.listTargets()
 	choices := make([]map[string]any, 0, len(targets))
 	validModel := ""
@@ -235,11 +260,62 @@ func (d *Driver) buildConfigOptions(currentModel, currentThought string) json.Ra
 			"options":      thoughtChoices,
 		})
 	}
+	if d.mcp != nil {
+		if srvNames := d.mcp.ServerNames(); len(srvNames) > 0 {
+			mcpVal := normalizeMCPMode(currentMCP, srvNames)
+			mcpChoices := []map[string]any{
+				{
+					"value":       MCPAuto,
+					"name":        fmt.Sprintf("全部 MCP 工具 (%d)", len(srvNames)),
+					"description": "允许模型自动调用所有已启用的 MCP 工具（如 grock-studio 生图）",
+				},
+				{
+					"value":       MCPOff,
+					"name":        "关闭工具 (纯聊天)",
+					"description": "禁用 tools 参数，纯文本多轮对话",
+				},
+			}
+			for _, sn := range srvNames {
+				mcpChoices = append(mcpChoices, map[string]any{
+					"value":       "server:" + sn,
+					"name":        "仅 " + sn,
+					"description": "仅挂载 MCP 服务 " + sn,
+				})
+			}
+			opts = append(opts, map[string]any{
+				"id":           ConfigMCP,
+				"name":         "MCP 工具",
+				"category":     ConfigMCP,
+				"type":         "select",
+				"currentValue": mcpVal,
+				"options":      mcpChoices,
+			})
+		}
+	}
 	raw, err := json.Marshal(opts)
 	if err != nil {
 		return json.RawMessage(`[]`)
 	}
 	return raw
+}
+
+func normalizeMCPMode(raw string, srvNames []string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, MCPAuto) {
+		return MCPAuto
+	}
+	if strings.EqualFold(v, MCPOff) || strings.EqualFold(v, "none") {
+		return MCPOff
+	}
+	if strings.HasPrefix(v, "server:") {
+		target := strings.TrimPrefix(v, "server:")
+		for _, sn := range srvNames {
+			if sn == target {
+				return v
+			}
+		}
+	}
+	return MCPAuto
 }
 
 // thoughtChoicesFor exposes an "auto/off" switch on every deployment and, when
@@ -349,7 +425,7 @@ func (d *Driver) reasoningCaps(target Target) reasoningCaps {
 
 // DefaultConfigOptions implements driver.DefaultConfigProvider.
 func (d *Driver) DefaultConfigOptions(ctx context.Context) (json.RawMessage, error) {
-	return d.buildConfigOptions("", ""), nil
+	return d.buildConfigOptions("", "", MCPAuto), nil
 }
 
 // ConfigOptionsFor implements driver.DynamicConfigProvider so the model picker
@@ -360,7 +436,7 @@ func (d *Driver) ConfigOptionsFor(ctx context.Context, query driver.ConfigOption
 			return nil, err
 		}
 	}
-	return d.buildConfigOptions("", ""), nil
+	return d.buildConfigOptions("", "", MCPAuto), nil
 }
 
 func newNativeID() string {
@@ -381,12 +457,12 @@ func (d *Driver) NewSession(ctx context.Context, cwd string, opts map[string]any
 	}
 	d.mu.Lock()
 	d.loadStateLocked()
-	d.sessions[id] = &sessionData{Model: model}
+	d.sessions[id] = &sessionData{Model: model, MCP: MCPAuto}
 	d.saveStateLocked()
 	d.mu.Unlock()
 	return &driver.SessionInitResult{
 		NativeSessionID: id,
-		ConfigOptions:   d.buildConfigOptions(model, ThoughtAuto),
+		ConfigOptions:   d.buildConfigOptions(model, ThoughtAuto, MCPAuto),
 	}, nil
 }
 
@@ -404,15 +480,15 @@ func (d *Driver) LoadSession(ctx context.Context, nativeSessionID, cwd string) (
 		d.sessions[id] = sess
 		d.saveStateLocked()
 	}
-	model, thought := sess.Model, sess.Thought
+	model, thought, mcpMode := sess.Model, sess.Thought, sess.MCP
 	d.mu.Unlock()
 	return &driver.SessionInitResult{
 		NativeSessionID: id,
-		ConfigOptions:   d.buildConfigOptions(model, thought),
+		ConfigOptions:   d.buildConfigOptions(model, thought, mcpMode),
 	}, nil
 }
 
-// SetConfigOption implements driver.AgentDriver (model + thinking level).
+// SetConfigOption implements driver.AgentDriver (model, thinking level, and MCP tools).
 func (d *Driver) SetConfigOption(ctx context.Context, nativeSessionID, configID, value string) (json.RawMessage, error) {
 	cfgID := strings.ToLower(strings.TrimSpace(configID))
 	val := strings.TrimSpace(value)
@@ -431,10 +507,10 @@ func (d *Driver) SetConfigOption(ctx context.Context, nativeSessionID, configID,
 			d.sessions[nativeSessionID] = sess
 		}
 		sess.Model = val
-		model, thought := sess.Model, sess.Thought
+		model, thought, mcpMode := sess.Model, sess.Thought, sess.MCP
 		d.saveStateLocked()
 		d.mu.Unlock()
-		return d.buildConfigOptions(model, thought), nil
+		return d.buildConfigOptions(model, thought, mcpMode), nil
 	case ConfigThoughtLevel, "reasoning_effort", "thought":
 		d.mu.Lock()
 		d.loadStateLocked()
@@ -444,6 +520,7 @@ func (d *Driver) SetConfigOption(ctx context.Context, nativeSessionID, configID,
 			d.sessions[nativeSessionID] = sess
 		}
 		model := sess.Model
+		mcpMode := sess.MCP
 		d.mu.Unlock()
 		target, ok := d.findTarget(model)
 		if !ok {
@@ -460,9 +537,28 @@ func (d *Driver) SetConfigOption(ctx context.Context, nativeSessionID, configID,
 			d.sessions[nativeSessionID] = sess
 		}
 		sess.Thought = thought
+		mcpMode = sess.MCP
 		d.saveStateLocked()
 		d.mu.Unlock()
-		return d.buildConfigOptions(model, thought), nil
+		return d.buildConfigOptions(model, thought, mcpMode), nil
+	case ConfigMCP, "tools", "mcp_mode":
+		var srvNames []string
+		if d.mcp != nil {
+			srvNames = d.mcp.ServerNames()
+		}
+		mcpMode := normalizeMCPMode(val, srvNames)
+		d.mu.Lock()
+		d.loadStateLocked()
+		sess, ok := d.sessions[nativeSessionID]
+		if !ok {
+			sess = &sessionData{}
+			d.sessions[nativeSessionID] = sess
+		}
+		sess.MCP = mcpMode
+		model, thought := sess.Model, sess.Thought
+		d.saveStateLocked()
+		d.mu.Unlock()
+		return d.buildConfigOptions(model, thought, mcpMode), nil
 	default:
 		return nil, fmt.Errorf("chat: unsupported config option %q", configID)
 	}
@@ -522,6 +618,7 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	}
 	modelID := sess.Model
 	thought := sess.Thought
+	mcpMode := sess.MCP
 	history := append([]message(nil), sess.Messages...)
 	d.mu.Unlock()
 
@@ -541,16 +638,6 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	if cerr != nil {
 		return cerr
 	}
-	history = append(history, message{Role: "user", Content: historyText})
-	trimmed := trimHistory(history)
-	apiMessages := make([]any, 0, len(trimmed))
-	for i, m := range trimmed {
-		if i == len(trimmed)-1 && m.Role == "user" {
-			apiMessages = append(apiMessages, map[string]any{"role": "user", "content": userContent})
-			continue
-		}
-		apiMessages = append(apiMessages, m)
-	}
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	d.mu.Lock()
@@ -563,10 +650,221 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 		d.mu.Unlock()
 	}()
 
+	var oaTools []openAITool
+	var toolBindings map[string]mcpToolBinding
+	if d.mcp != nil && !strings.EqualFold(strings.TrimSpace(mcpMode), MCPOff) {
+		oaTools, toolBindings = d.mcp.OpenAITools(reqCtx, mcpMode)
+	}
+	if len(oaTools) > 0 && len(input.Attachments) > 0 {
+		userContent = appendAttachmentPathsHint(userContent, input.Attachments)
+	}
+
+	history = append(history, message{Role: "user", Content: historyText})
+	trimmed := trimHistory(history)
+	apiMessages := make([]any, 0, len(trimmed)+1)
+	if len(oaTools) > 0 {
+		apiMessages = append(apiMessages, map[string]any{
+			"role": "system",
+			"content": "你已挂载 MCP 工具（包含 Grock AI Studio 生图、修图、看图、放大、抠图及画廊工具）。" +
+				"调用生图前可先用 studio_status / studio_list_recipes / studio_list_assets 确认配方和热卡。" +
+				"出图完成后可调用 studio_view_image 查看成图或批量拼图，据此自行检查构图/细节并决定是否锁 Seed 微调词、调 LoRA 或送去放大/重绘。" +
+				"若工具返回 aiBlocked=true 或 requiresConfirm=true（如 A100/H100、百炼按量计费、冷启动新显卡），" +
+				"严禁未经用户明确点头擅自传入 confirmPaidGpu/confirmPayg/confirmColdStart 重试，须先告知用户等待确认。" +
+				"最终回复时请客观列出配方、关键参数及文件路径，并提示成图已同步入库画廊。",
+		})
+	}
+	for i, m := range trimmed {
+		if i == len(trimmed)-1 && m.Role == "user" {
+			apiMessages = append(apiMessages, map[string]any{"role": "user", "content": userContent})
+			continue
+		}
+		apiMessages = append(apiMessages, m)
+	}
+
+	activeTools := oaTools
+	var injectedImageMsgIdxs []int
+	visionFallbackDone := false
+	var finalReply strings.Builder
+	for round := 0; round < maxToolRounds; round++ {
+		toolsForRound := activeTools
+		if round == maxToolRounds-1 {
+			// Ensure the final safety round synthesizes a user-facing response without looping further.
+			toolsForRound = nil
+		}
+		roundText, toolCalls, statusCode, errBody, cancelled, err := d.runChatCompletionRound(reqCtx, target, thought, apiMessages, toolsForRound, emit)
+		if cancelled {
+			emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "cancelled"}))
+			return nil
+		}
+		if err != nil {
+			if round == 0 && len(activeTools) > 0 && (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && isToolUnsupportedErr(errBody) {
+				d.cfg.Logger.Printf("chat: target %s rejected tools (%d), falling back to plain chat: %s", target.ID, statusCode, errBody)
+				activeTools = nil
+				round--
+				continue
+			}
+			if len(injectedImageMsgIdxs) > 0 && !visionFallbackDone && (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && isVisionUnsupportedErr(errBody) {
+				d.cfg.Logger.Printf("chat: target %s rejected tool-returned images (%d), falling back to text-only hint: %s", target.ID, statusCode, errBody)
+				for _, idx := range injectedImageMsgIdxs {
+					if idx >= 0 && idx < len(apiMessages) {
+						apiMessages[idx] = map[string]any{
+							"role":    "user",
+							"content": "[工具返回了成图，但当前聊天模型不支持直接视觉输入。如需了解画面细节请调用 studio_copilot_prompt(mode='reverse') 转述图片，或直接向用户报告路径与元数据。]",
+						}
+					}
+				}
+				injectedImageMsgIdxs = nil
+				visionFallbackDone = true
+				round--
+				continue
+			}
+			return err
+		}
+		if roundText != "" {
+			if finalReply.Len() > 0 {
+				finalReply.WriteString("\n")
+			}
+			finalReply.WriteString(roundText)
+		}
+		if len(toolCalls) == 0 {
+			break
+		}
+
+		// Record assistant tool_calls message, execute each tool via MCP, and feed tool outputs back.
+		apiMessages = append(apiMessages, map[string]any{
+			"role":       "assistant",
+			"content":    roundText,
+			"tool_calls": toolCalls,
+		})
+		var roundImages []mcpToolImage
+		for idx, tc := range toolCalls {
+			callID := strings.TrimSpace(tc.ID)
+			if callID == "" {
+				callID = fmt.Sprintf("call_%d_%d", round, idx)
+			}
+			fnName := strings.TrimSpace(tc.Function.Name)
+			argsStr := tc.Function.Arguments
+			binding, ok := toolBindings[fnName]
+			displayName := fnName
+			if ok {
+				displayName = binding.Server + "/" + binding.ToolName
+			}
+			emit(driver.Event(driver.KindToolCall, map[string]any{
+				"toolCallId": callID,
+				"name":       displayName,
+				"title":      displayName,
+				"status":     "in_progress",
+				"kind":       "other",
+				"args":       jsonRawArgs(argsStr),
+				"rawInput":   jsonRawArgs(argsStr),
+			}))
+
+			var toolOut string
+			var isToolErr bool
+			if !ok {
+				toolOut = fmt.Sprintf(`{"error": "unknown tool %q"}`, fnName)
+				isToolErr = true
+			} else if d.mcp == nil {
+				toolOut = `{"error": "mcp manager is not configured"}`
+				isToolErr = true
+			} else {
+				res, callErr := d.mcp.CallTool(reqCtx, binding, argsStr)
+				if reqCtx.Err() != nil {
+					emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "cancelled"}))
+					return nil
+				}
+				toolOut = res.Text
+				isToolErr = res.IsError
+				if callErr != nil && toolOut == "" {
+					toolOut = fmt.Sprintf(`{"error": %q}`, callErr.Error())
+					isToolErr = true
+				}
+				for _, im := range res.Images {
+					if len(roundImages) < maxMCPImagesPerCall {
+						roundImages = append(roundImages, im)
+					}
+				}
+			}
+			if len(toolOut) > maxToolOutputLen {
+				toolOut = toolOut[:maxToolOutputLen] + "\n...(truncated)"
+			}
+			updStatus := "completed"
+			if isToolErr {
+				updStatus = "failed"
+			}
+			emit(driver.Event(driver.KindToolUpdate, map[string]any{
+				"toolCallId": callID,
+				"name":       displayName,
+				"title":      displayName,
+				"status":     updStatus,
+				"kind":       "other",
+				"rawOutput":  jsonRawStringOrObject(toolOut),
+			}))
+			apiMessages = append(apiMessages, map[string]any{
+				"role":         "tool",
+				"tool_call_id": callID,
+				"content":      toolOut,
+			})
+		}
+		if len(roundImages) > 0 && !visionFallbackDone {
+			apiMessages = append(apiMessages, map[string]any{
+				"role":    "user",
+				"content": buildMCPToolImageUserContent(roundImages, imageDetail),
+			})
+			injectedImageMsgIdxs = append(injectedImageMsgIdxs, len(apiMessages)-1)
+		}
+	}
+
+	reply := strings.TrimSpace(finalReply.String())
+	if reply != "" || len(trimmed) > 0 {
+		d.mu.Lock()
+		d.loadStateLocked()
+		sess := d.sessions[nativeSessionID]
+		if sess == nil {
+			sess = &sessionData{}
+			d.sessions[nativeSessionID] = sess
+		}
+		sess.Model = target.ID
+		if mcpMode != "" {
+			sess.MCP = mcpMode
+		}
+		msgsToSave := trimmed
+		if reply != "" {
+			msgsToSave = append(msgsToSave, message{Role: "assistant", Content: reply})
+		}
+		sess.Messages = trimHistory(msgsToSave)
+		d.saveStateLocked()
+		d.mu.Unlock()
+	}
+	emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "end_turn"}))
+	return nil
+}
+
+type openAIStreamToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+func (d *Driver) runChatCompletionRound(
+	reqCtx context.Context,
+	target Target,
+	thought string,
+	apiMessages []any,
+	oaTools []openAITool,
+	emit func(driver.UnifiedEvent),
+) (roundText string, toolCalls []openAIStreamToolCall, statusCode int, rawErr string, cancelled bool, err error) {
 	payload := map[string]any{
 		"model":    target.ModelID,
 		"messages": apiMessages,
 		"stream":   true,
+	}
+	if len(oaTools) > 0 {
+		payload["tools"] = oaTools
+		payload["tool_choice"] = "auto"
 	}
 	if target.Source != "external" {
 		switch strings.ToLower(strings.TrimSpace(thought)) {
@@ -580,11 +878,11 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return "", nil, 0, "", false, err
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimRight(target.BaseURL, "/")+"/chat/completions", strings.NewReader(string(body)))
 	if err != nil {
-		return err
+		return "", nil, 0, "", false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key := strings.TrimSpace(target.APIKey); key != "" {
@@ -598,10 +896,9 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 	resp, err := client.Do(req)
 	if err != nil {
 		if reqCtx.Err() != nil {
-			emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "cancelled"}))
-			return nil
+			return "", nil, 0, "", true, nil
 		}
-		return fmt.Errorf("chat: 请求模型失败: %w", err)
+		return "", nil, 0, "", false, fmt.Errorf("chat: 请求模型失败: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -611,10 +908,13 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return fmt.Errorf("chat: 模型返回错误: %s", msg)
+		return "", nil, resp.StatusCode, msg, false, fmt.Errorf("chat: 模型返回错误: %s", msg)
 	}
 
-	var content, reasoning strings.Builder
+	var content strings.Builder
+	tcByIdx := make(map[int]*openAIStreamToolCall)
+	nextSyntheticIdx := 0
+
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for scanner.Scan() {
@@ -632,6 +932,15 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
 					Reasoning        string `json:"reasoning"`
+					ToolCalls        []struct {
+						Index    *int   `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
 				} `json:"delta"`
 			} `json:"choices"`
 		}
@@ -644,43 +953,135 @@ func (d *Driver) Prompt(ctx context.Context, nativeSessionID string, cwd string,
 				reason = ch.Delta.Reasoning
 			}
 			if reason != "" {
-				reasoning.WriteString(reason)
 				emit(driver.Event(driver.KindThoughtDelta, map[string]string{"text": reason}))
 			}
 			if ch.Delta.Content != "" {
 				content.WriteString(ch.Delta.Content)
 				emit(driver.Event(driver.KindTextDelta, map[string]string{"text": ch.Delta.Content}))
 			}
+			for _, tc := range ch.Delta.ToolCalls {
+				idx := 0
+				if tc.Index != nil {
+					idx = *tc.Index
+				} else if tc.ID != "" {
+					idx = nextSyntheticIdx
+					nextSyntheticIdx++
+				}
+				cur := tcByIdx[idx]
+				if cur == nil {
+					cur = &openAIStreamToolCall{Type: "function"}
+					tcByIdx[idx] = cur
+				}
+				if tc.ID != "" {
+					cur.ID = tc.ID
+				}
+				if tc.Type != "" {
+					cur.Type = tc.Type
+				}
+				if tc.Function.Name != "" {
+					cur.Function.Name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					cur.Function.Arguments += tc.Function.Arguments
+				}
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		if reqCtx.Err() != nil {
-			emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "cancelled"}))
-			return nil
+			return "", nil, 0, "", true, nil
 		}
-		return fmt.Errorf("chat: 读取模型响应失败: %w", err)
+		return "", nil, 0, "", false, fmt.Errorf("chat: 读取模型响应失败: %w", err)
 	}
 	if reqCtx.Err() != nil {
-		emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "cancelled"}))
-		return nil
+		return "", nil, 0, "", true, nil
 	}
 
-	reply := strings.TrimSpace(content.String())
-	if reply != "" || len(trimmed) > 0 {
-		d.mu.Lock()
-		d.loadStateLocked()
-		sess := d.sessions[nativeSessionID]
-		if sess == nil {
-			sess = &sessionData{}
-			d.sessions[nativeSessionID] = sess
+	if len(tcByIdx) > 0 {
+		indices := make([]int, 0, len(tcByIdx))
+		for k := range tcByIdx {
+			indices = append(indices, k)
 		}
-		sess.Model = target.ID
-		sess.Messages = trimHistory(append(trimmed, message{Role: "assistant", Content: reply}))
-		d.saveStateLocked()
-		d.mu.Unlock()
+		sort.Ints(indices)
+		for _, k := range indices {
+			tc := *tcByIdx[k]
+			if strings.TrimSpace(tc.Function.Name) == "" {
+				continue
+			}
+			if strings.TrimSpace(tc.Type) == "" {
+				tc.Type = "function"
+			}
+			if strings.TrimSpace(tc.Function.Arguments) == "" {
+				tc.Function.Arguments = "{}"
+			}
+			toolCalls = append(toolCalls, tc)
+		}
 	}
-	emit(driver.Event(driver.KindTurnDone, map[string]any{"stopReason": "end_turn"}))
-	return nil
+	return content.String(), toolCalls, http.StatusOK, "", false, nil
+}
+
+func appendAttachmentPathsHint(userContent any, atts []driver.Attachment) any {
+	var parts []string
+	for _, att := range atts {
+		if p := strings.TrimSpace(att.Path); p != "" {
+			if name := strings.TrimSpace(att.Name); name != "" {
+				parts = append(parts, fmt.Sprintf("%s -> %s", name, p))
+			} else {
+				parts = append(parts, p)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return userContent
+	}
+	hint := "[本地附件文件路径（可直接传给 Studio 等工具的 sourceImage/images/imagePath）: " + strings.Join(parts, "; ") + "]"
+	switch v := userContent.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return hint
+		}
+		return v + "\n\n" + hint
+	case []map[string]any:
+		cp := make([]map[string]any, len(v), len(v)+1)
+		copy(cp, v)
+		return append(cp, map[string]any{"type": "text", "text": hint})
+	default:
+		return userContent
+	}
+}
+
+func isToolUnsupportedErr(body string) bool {
+	low := strings.ToLower(body)
+	for _, kw := range []string{"tool", "function", "schema", "unsupported", "jinja", "choice", "template"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonRawArgs(raw string) json.RawMessage {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return json.RawMessage(`{}`)
+	}
+	if json.Valid([]byte(trimmed)) {
+		return json.RawMessage(trimmed)
+	}
+	b, _ := json.Marshal(map[string]string{"raw": trimmed})
+	return b
+}
+
+func jsonRawStringOrObject(raw string) json.RawMessage {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return json.RawMessage(`""`)
+	}
+	if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)) {
+		return json.RawMessage(trimmed)
+	}
+	b, _ := json.Marshal(raw)
+	return b
 }
 
 // trimHistory caps conversation history so requests stay inside the deployed
@@ -774,6 +1175,42 @@ func attachmentMime(att driver.Attachment) string {
 		return "image/gif"
 	}
 	return ""
+}
+
+func buildMCPToolImageUserContent(images []mcpToolImage, imageDetail string) []map[string]any {
+	parts := make([]map[string]any, 0, len(images)+1)
+	parts = append(parts, map[string]any{
+		"type": "text",
+		"text": fmt.Sprintf("[工具回传 %d 张成图，请查看画面构图与细节后决定是否继续调整、放大/重绘或直接回复用户]", len(images)),
+	})
+	detail := strings.ToLower(strings.TrimSpace(imageDetail))
+	for _, im := range images {
+		mime := strings.TrimSpace(im.MimeType)
+		if mime == "" {
+			mime = "image/jpeg"
+		}
+		imgObj := map[string]any{
+			"url": "data:" + mime + ";base64," + im.Data,
+		}
+		if detail != "" && detail != "auto" {
+			imgObj["detail"] = detail
+		}
+		parts = append(parts, map[string]any{
+			"type":      "image_url",
+			"image_url": imgObj,
+		})
+	}
+	return parts
+}
+
+func isVisionUnsupportedErr(body string) bool {
+	low := strings.ToLower(body)
+	for _, kw := range []string{"image", "vision", "multimodal", "image_url", "content must be", "array", "modality", "not support"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildUserContent renders the user turn as plain text or, when image

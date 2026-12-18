@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,11 +69,51 @@ type StudioCacheStats struct {
 }
 
 type studioSubmitJobRequest struct {
-	RecipeID       string          `json:"recipeId"`
-	ChannelID      string          `json:"channelId,omitempty"`
-	GPUType        string          `json:"gpuType,omitempty"`
-	ConfirmPaidGPU bool            `json:"confirmPaidGpu,omitempty"`
-	Params         json.RawMessage `json:"params"`
+	RecipeID         string          `json:"recipeId"`
+	ChannelID        string          `json:"channelId,omitempty"`
+	GPUType          string          `json:"gpuType,omitempty"`
+	ConfirmPaidGPU   bool            `json:"confirmPaidGpu,omitempty"`
+	ConfirmPayg      bool            `json:"confirmPayg,omitempty"`
+	ConfirmColdStart bool            `json:"confirmColdStart,omitempty"`
+	Caller           string          `json:"caller,omitempty"`
+	Params           json.RawMessage `json:"params"`
+}
+
+type studioForbiddenError struct {
+	Payload map[string]any
+}
+
+func (e *studioForbiddenError) Error() string {
+	if msg, ok := e.Payload["error"].(string); ok {
+		return msg
+	}
+	return "forbidden"
+}
+
+func parsePositiveIntAny(v any, def int) int {
+	switch x := v.(type) {
+	case int:
+		if x > 0 {
+			return x
+		}
+	case int64:
+		if x > 0 {
+			return int(x)
+		}
+	case float64:
+		if x > 0 {
+			return int(x + 0.5)
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
 }
 
 type studioConflictError struct {
@@ -162,12 +203,97 @@ func (c *studioWSConn) writePump() {
 	}
 }
 
-var studioColabGPUTypes = []string{"T4", "L4", "G4", "A100", "H100"}
+const (
+	studioJobQueueCap   = 64
+	studioAssetQueueCap = 128
+)
+
+type studioJobQueue struct {
+	mu     sync.Mutex
+	items  []string
+	maxCap int
+	notify chan struct{}
+}
+
+func newStudioJobQueue(maxCap int) *studioJobQueue {
+	return &studioJobQueue{
+		maxCap: maxCap,
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (q *studioJobQueue) Full() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.maxCap > 0 && len(q.items) >= q.maxCap
+}
+
+func (q *studioJobQueue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items)
+}
+
+func (q *studioJobQueue) Enqueue(id string) bool {
+	q.mu.Lock()
+	if q.maxCap > 0 && len(q.items) >= q.maxCap {
+		q.mu.Unlock()
+		return false
+	}
+	q.items = append(q.items, id)
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (q *studioJobQueue) Remove(id string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, cur := range q.items {
+		if cur == id {
+			copy(q.items[i:], q.items[i+1:])
+			q.items[len(q.items)-1] = ""
+			q.items = q.items[:len(q.items)-1]
+			return true
+		}
+	}
+	return false
+}
+
+func (q *studioJobQueue) Dequeue(stopCh <-chan struct{}) (string, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			id := q.items[0]
+			copy(q.items, q.items[1:])
+			q.items[len(q.items)-1] = ""
+			q.items = q.items[:len(q.items)-1]
+			hasMore := len(q.items) > 0
+			q.mu.Unlock()
+			if hasMore {
+				select {
+				case q.notify <- struct{}{}:
+				default:
+				}
+			}
+			return id, true
+		}
+		q.mu.Unlock()
+		select {
+		case <-stopCh:
+			return "", false
+		case <-q.notify:
+		}
+	}
+}
 
 type colabGPUSlot struct {
 	gpuType     string
 	opMu        sync.Mutex
-	jobCh       chan string
+	queue       *studioJobQueue
 	leaseTimer  *time.Timer
 	leaseEpoch  uint64
 	activeJobID string
@@ -194,8 +320,9 @@ type studioManager struct {
 	reverseCancels          map[string]context.CancelFunc
 	enableMockKernelRestart bool
 
-	bailianJobCh chan string
-	assetJobCh   chan string
+	bailianQueue *studioJobQueue
+	localQueue   *studioJobQueue
+	assetQueue   *studioJobQueue
 	stopOnce     sync.Once
 	stopCh       chan struct{}
 	bgOnce       sync.Once
@@ -229,27 +356,37 @@ func newStudioManager(srv *Server) *studioManager {
 		st, _ = openStudioStore(":memory:")
 	}
 
-	gpuSlots := make(map[string]*colabGPUSlot, len(studioColabGPUTypes))
-	for _, gt := range studioColabGPUTypes {
+	rtCfg := loadStudioRuntimeConfig(dataDir)
+	enabledGPUs := rtCfg.EnabledGPUIDs()
+	gpuSlots := make(map[string]*colabGPUSlot, len(enabledGPUs))
+	for _, gt := range enabledGPUs {
 		gpuSlots[gt] = &colabGPUSlot{
 			gpuType: gt,
-			jobCh:   make(chan string, 32),
+			queue:   newStudioJobQueue(studioJobQueueCap),
 		}
+	}
+	cat := newStudioCatalogCache("")
+	cat.dataDir = dataDir
+	bl := newStudioBailianInspector("", "")
+	bl.dataDir = dataDir
+	st.validGPUsFn = func() []string {
+		return loadStudioRuntimeConfig(dataDir).EnabledGPUIDs()
 	}
 	m := &studioManager{
 		srv:            srv,
 		dataDir:        dataDir,
 		tempRoot:       tempRoot,
 		store:          st,
-		catalog:        newStudioCatalogCache(""),
-		bailian:        newStudioBailianInspector("", ""),
+		catalog:        cat,
+		bailian:        bl,
 		runnerPath:     resolveStudioRunnerPath(),
 		gpuSlots:       gpuSlots,
 		activeCancels:  make(map[string]context.CancelFunc),
 		reverseTasks:   make(map[string]*StudioReverseTask),
 		reverseCancels: make(map[string]context.CancelFunc),
-		bailianJobCh:   make(chan string, 32),
-		assetJobCh:     make(chan string, 64),
+		bailianQueue:   newStudioJobQueue(studioJobQueueCap),
+		localQueue:     newStudioJobQueue(studioJobQueueCap),
+		assetQueue:     newStudioJobQueue(studioAssetQueueCap),
 		stopCh:         make(chan struct{}),
 		wsClients:      make(map[*studioWSConn]struct{}),
 	}
@@ -258,6 +395,8 @@ func newStudioManager(srv *Server) *studioManager {
 		m.bailian.skipQuota = true
 	}
 	_ = ensureSeededStudioRecipes(m.dataDir)
+	_ = ensureSeededCopilotStyles(m.dataDir)
+	_ = ensureSeededRuntimeConfig(m.dataDir)
 	return m
 }
 
@@ -292,7 +431,7 @@ func newStudioID(prefix string) string {
 	return prefix + "_" + hex.EncodeToString(b[:])
 }
 
-func gpuTypeFromLeaseOrSession(gpuType, sessionName string) string {
+func gpuTypeFromLeaseOrSessionWithConfig(rtCfg StudioRuntimeConfig, gpuType, sessionName string) string {
 	gt := strings.ToUpper(strings.TrimSpace(gpuType))
 	if gt != "" {
 		return gt
@@ -301,12 +440,20 @@ func gpuTypeFromLeaseOrSession(gpuType, sessionName string) string {
 		rest := strings.TrimPrefix(sessionName, "studio-")
 		if idx := strings.IndexByte(rest, '-'); idx > 0 {
 			cand := strings.ToUpper(rest[:idx])
-			if slices.Contains(studioColabGPUTypes, cand) {
+			if rtCfg.IsValidGPU(cand) {
 				return cand
 			}
 		}
 	}
 	return "L4"
+}
+
+func (m *studioManager) gpuTypeFromLeaseOrSession(gpuType, sessionName string) string {
+	return gpuTypeFromLeaseOrSessionWithConfig(loadStudioRuntimeConfig(m.dataDir), gpuType, sessionName)
+}
+
+func gpuTypeFromLeaseOrSession(gpuType, sessionName string) string {
+	return gpuTypeFromLeaseOrSessionWithConfig(defaultStudioRuntimeConfig(), gpuType, sessionName)
 }
 
 func (m *studioManager) slotForGPULocked(gpuType string) *colabGPUSlot {
@@ -321,7 +468,7 @@ func (m *studioManager) slotForGPULocked(gpuType string) *colabGPUSlot {
 	if !ok {
 		slot = &colabGPUSlot{
 			gpuType: gt,
-			jobCh:   make(chan string, 32),
+			queue:   newStudioJobQueue(studioJobQueueCap),
 		}
 		m.gpuSlots[gt] = slot
 		if m.bgStarted {
@@ -329,7 +476,7 @@ func (m *studioManager) slotForGPULocked(gpuType string) *colabGPUSlot {
 			case <-m.stopCh:
 			default:
 				m.wg.Add(1)
-				go m.workerLoop(slot.jobCh)
+				go m.workerLoop(slot.queue)
 			}
 		}
 	}
@@ -381,17 +528,19 @@ func (m *studioManager) StartBackground() {
 		}
 		m.mu.Lock()
 		m.bgStarted = true
-		slotChannels := make([]<-chan string, 0, len(m.gpuSlots))
+		slotQueues := make([]*studioJobQueue, 0, len(m.gpuSlots))
 		for _, slot := range m.gpuSlots {
-			slotChannels = append(slotChannels, slot.jobCh)
+			slotQueues = append(slotQueues, slot.queue)
 		}
 		m.mu.Unlock()
 
-		m.wg.Add(4 + len(slotChannels))
-		go m.workerLoop(m.bailianJobCh)
-		go m.workerLoop(m.bailianJobCh)
-		for _, ch := range slotChannels {
-			go m.workerLoop(ch)
+		m.wg.Add(6 + len(slotQueues))
+		go m.workerLoop(m.bailianQueue)
+		go m.workerLoop(m.bailianQueue)
+		go m.workerLoop(m.localQueue)
+		go m.workerLoop(m.localQueue)
+		for _, q := range slotQueues {
+			go m.workerLoop(q)
 		}
 		go m.assetWorkerLoop()
 		go m.assetWorkerLoop()
@@ -594,7 +743,7 @@ func (m *studioManager) armLeaseTimer(gpuType, sessionName string, ttl time.Dura
 	if !strings.HasPrefix(sessionName, "studio-") {
 		return
 	}
-	gt := gpuTypeFromLeaseOrSession(gpuType, sessionName)
+	gt := m.gpuTypeFromLeaseOrSession(gpuType, sessionName)
 	if ttl < time.Second {
 		ttl = time.Second
 	}
@@ -633,7 +782,7 @@ func (m *studioManager) stopStudioSession(ctx context.Context, sessionName, reas
 	if lease != nil {
 		gt = lease.GPUType
 	}
-	m.pauseLeaseTimer(gpuTypeFromLeaseOrSession(gt, name))
+	m.pauseLeaseTimer(m.gpuTypeFromLeaseOrSession(gt, name))
 	if lease != nil && lease.SessionName == name {
 		lease.Status = leaseStatusStopping
 		_ = m.store.UpsertLease(ctx, *lease)
@@ -813,7 +962,7 @@ func (m *studioManager) fetchGPUStatusLive(ctx context.Context) (StudioGPUStatus
 				s := managedByName[name]
 				hw := strings.ToUpper(strings.TrimSpace(s.Hardware))
 				if hw == "" {
-					hw = gpuTypeFromLeaseOrSession("", s.Name)
+					hw = m.gpuTypeFromLeaseOrSession("", s.Name)
 				}
 				newLease := StudioGPULease{
 					ID:           newStudioID("lease"),
@@ -934,30 +1083,42 @@ func (m *studioManager) SubmitJob(ctx context.Context, req studioSubmitJobReques
 		}
 	}
 
-	// Validate required recipe inputs generically
-	for _, inp := range recipe.Inputs {
-		if !inp.Required {
-			continue
+	settings, _ := m.store.LoadSettings(ctx)
+	isAI := strings.EqualFold(strings.TrimSpace(req.Caller), "ai")
+	if isAI && !settings.IsAIAPIEnabled() {
+		return StudioJob{}, &studioForbiddenError{Payload: map[string]any{
+			"error":     "AI 代理调用已在 Studio 设置中关闭",
+			"aiBlocked": true,
+			"rule":      "aiApiEnabled",
+		}}
+	}
+	if isAI {
+		batchKey := "batch"
+		if recipe.Engine == engineBailianBL {
+			batchKey = "n"
 		}
-		v, ok := paramsMap[inp.Key]
-		if !ok || v == nil {
-			return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("请填写「%s」", inp.Label)}
+		reqCount := 1
+		if rawCnt, exists := paramsMap[batchKey]; exists && rawCnt != nil {
+			reqCount = parsePositiveIntAny(rawCnt, 1)
+		} else {
+			for _, inp := range recipe.Inputs {
+				if inp.Key == batchKey && inp.Default != nil {
+					reqCount = parsePositiveIntAny(inp.Default, 1)
+					break
+				}
+			}
 		}
-		switch inp.Type {
-		case "textarea", "text":
-			if strings.TrimSpace(fmt.Sprint(v)) == "" {
-				return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("「%s」不能为空", inp.Label)}
-			}
-		case "image_list":
-			arr, ok := v.([]any)
-			if !ok || len(arr) == 0 {
-				return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("请至少选择 1 张「%s」", inp.Label)}
-			}
+		if reqCount > settings.AIMaxBatchPerJob {
+			return StudioJob{}, &studioConflictError{Payload: map[string]any{
+				"error":     fmt.Sprintf("当前单次提交 %d 张，超出 Studio AI 安全上限（最多 %d 张/次）", reqCount, settings.AIMaxBatchPerJob),
+				"aiBlocked": true,
+				"rule":      "aiMaxBatchPerJob",
+				"requested": reqCount,
+				"maxBatch":  settings.AIMaxBatchPerJob,
+			}}
 		}
 	}
 
-	settings, _ := m.store.LoadSettings(ctx)
-	jobID := newStudioID("sjob")
 	channelID := ""
 	var selectedChannel StudioBailianChannel
 	gpuType := ""
@@ -980,6 +1141,27 @@ func (m *studioManager) SubmitJob(ctx context.Context, req studioSubmitJobReques
 				"capability":            recipe.Capability,
 			}}
 		}
+		if isAI && ch.PayAsYouGo {
+			switch settings.AIAllowPaygBailian {
+			case "deny":
+				return StudioJob{}, &studioForbiddenError{Payload: map[string]any{
+					"error":     fmt.Sprintf("Studio 设置禁止 AI 使用按量计费通道（%s）", ch.Label),
+					"aiBlocked": true,
+					"rule":      "aiAllowPaygBailian",
+					"channelId": ch.ID,
+				}}
+			case "ask":
+				if !req.ConfirmPayg {
+					return StudioJob{}, &studioConflictError{Payload: map[string]any{
+						"error":           fmt.Sprintf("百炼通道「%s」为按量计费直连，需要用户确认后由 AI 提交", ch.Label),
+						"requiresConfirm": true,
+						"confirmFlag":     "confirmPayg",
+						"rule":            "aiAllowPaygBailian",
+						"channelId":       ch.ID,
+					}}
+				}
+			}
+		}
 		selectedChannel = ch
 		channelID = ch.ID
 
@@ -991,19 +1173,226 @@ func (m *studioManager) SubmitJob(ctx context.Context, req studioSubmitJobReques
 		if gpuType == "" {
 			gpuType = "L4"
 		}
-		if !slices.Contains([]string{"T4", "L4", "G4", "A100", "H100"}, gpuType) {
+		rtCfg := loadStudioRuntimeConfig(m.dataDir)
+		if !rtCfg.IsValidGPU(gpuType) {
 			return StudioJob{}, &studioBadRequestError{Msg: "不支持的 Colab GPU 类型: " + gpuType}
 		}
-		if (gpuType == "A100" || gpuType == "H100") && !req.ConfirmPaidGPU {
+		isPaidGPU := rtCfg.IsPaidGPU(gpuType)
+		if isAI {
+			if len(settings.AIAllowedGPUs) > 0 && !slices.Contains(settings.AIAllowedGPUs, gpuType) {
+				return StudioJob{}, &studioForbiddenError{Payload: map[string]any{
+					"error":       fmt.Sprintf("Studio 显卡白名单禁止 AI 使用 %s（允许：%s）", gpuType, strings.Join(settings.AIAllowedGPUs, ", ")),
+					"aiBlocked":   true,
+					"rule":        "aiAllowedGpus",
+					"gpuType":     gpuType,
+					"allowedGpus": settings.AIAllowedGPUs,
+				}}
+			}
+			if isPaidGPU {
+				switch settings.AIAllowPaidGPU {
+				case "deny":
+					return StudioJob{}, &studioForbiddenError{Payload: map[string]any{
+						"error":     fmt.Sprintf("Studio 设置禁止 AI 使用高算力显卡 %s", gpuType),
+						"aiBlocked": true,
+						"rule":      "aiAllowPaidGpu",
+						"gpuType":   gpuType,
+					}}
+				case "ask":
+					if !req.ConfirmPaidGPU {
+						return StudioJob{}, &studioConflictError{Payload: map[string]any{
+							"error":           fmt.Sprintf("选择 %s 高算力卡消耗 CU 较高，需先向用户确认", gpuType),
+							"requiresConfirm": true,
+							"confirmFlag":     "confirmPaidGpu",
+							"rule":            "aiAllowPaidGpu",
+							"gpuType":         gpuType,
+						}}
+					}
+				}
+			}
+			if settings.AIAllowColdStartGPU == "deny" || (settings.AIAllowColdStartGPU == "ask" && !req.ConfirmColdStart) {
+				hotLease, _ := m.store.GetActiveLeaseByGPU(ctx, gpuType)
+				if hotLease == nil {
+					if settings.AIAllowColdStartGPU == "deny" {
+						return StudioJob{}, &studioForbiddenError{Payload: map[string]any{
+							"error":     fmt.Sprintf("当前无 %s 热卡，且 Studio 设置禁止 AI 冷启动新显卡", gpuType),
+							"aiBlocked": true,
+							"rule":      "aiAllowColdStartGpu",
+							"gpuType":   gpuType,
+						}}
+					}
+					return StudioJob{}, &studioConflictError{Payload: map[string]any{
+						"error":           fmt.Sprintf("当前无 %s 热卡，冷启动新 Colab GPU 需先向用户确认", gpuType),
+						"requiresConfirm": true,
+						"confirmFlag":     "confirmColdStart",
+						"rule":            "aiAllowColdStartGpu",
+						"gpuType":         gpuType,
+					}}
+				}
+			}
+		} else if isPaidGPU && !req.ConfirmPaidGPU {
 			return StudioJob{}, &studioConflictError{Payload: map[string]any{
 				"error":           fmt.Sprintf("选择 %s 高算力卡消耗 CU 较高，请确认后继续", gpuType),
 				"requiresConfirm": true,
 				"gpuType":         gpuType,
 			}}
 		}
+	case engineLocalFFmpeg:
+		gpuType = ""
 	default:
 		return StudioJob{}, &studioBadRequestError{Msg: "未知配方引擎: " + recipe.Engine}
 	}
+
+	// Validate required recipe inputs & sanitize all uploaded/output media paths
+	for _, inp := range recipe.Inputs {
+		v, ok := paramsMap[inp.Key]
+		if inp.Required {
+			if !ok || v == nil {
+				return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("请填写「%s」", inp.Label)}
+			}
+			switch inp.Type {
+			case "textarea", "text":
+				if strings.TrimSpace(fmt.Sprint(v)) == "" {
+					return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("「%s」不能为空", inp.Label)}
+				}
+			case "image_list":
+				arr, ok := v.([]any)
+				if !ok || len(arr) == 0 {
+					return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("请至少选择 1 张「%s」", inp.Label)}
+				}
+			case "video_list":
+				arr, ok := v.([]any)
+				if !ok || len(arr) == 0 {
+					return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("请至少选择 1 段「%s」", inp.Label)}
+				}
+			case "image_single", "mask_canvas", "video_single", "audio_single":
+				if strings.TrimSpace(fmt.Sprint(v)) == "" {
+					return StudioJob{}, &studioBadRequestError{Msg: fmt.Sprintf("请先选择或上传「%s」", inp.Label)}
+				}
+			}
+		}
+		if ok && v != nil {
+			switch inp.Type {
+			case "image_single", "mask_canvas":
+				if p := strings.TrimSpace(fmt.Sprint(v)); p != "" {
+					clean, verr := m.validateStudioImagePath(p)
+					if verr != nil {
+						return StudioJob{}, verr
+					}
+					paramsMap[inp.Key] = clean
+				}
+			case "video_single":
+				if p := strings.TrimSpace(fmt.Sprint(v)); p != "" {
+					clean, verr := m.validateStudioVideoPath(p)
+					if verr != nil {
+						return StudioJob{}, verr
+					}
+					paramsMap[inp.Key] = clean
+				}
+			case "audio_single":
+				if p := strings.TrimSpace(fmt.Sprint(v)); p != "" {
+					clean, verr := m.validateStudioAudioPath(p)
+					if verr != nil {
+						return StudioJob{}, verr
+					}
+					paramsMap[inp.Key] = clean
+				}
+			case "image_list":
+				if arr, isArr := v.([]any); isArr && len(arr) > 0 {
+					cleaned := make([]any, 0, len(arr))
+					for _, elem := range arr {
+						if elem == nil {
+							continue
+						}
+						if p := strings.TrimSpace(fmt.Sprint(elem)); p != "" {
+							clean, verr := m.validateStudioImagePath(p)
+							if verr != nil {
+								return StudioJob{}, verr
+							}
+							cleaned = append(cleaned, clean)
+						}
+					}
+					paramsMap[inp.Key] = cleaned
+				}
+			case "video_list":
+				if arr, isArr := v.([]any); isArr && len(arr) > 0 {
+					cleaned := make([]any, 0, len(arr))
+					for _, elem := range arr {
+						if elem == nil {
+							continue
+						}
+						if p := strings.TrimSpace(fmt.Sprint(elem)); p != "" {
+							clean, verr := m.validateStudioVideoPath(p)
+							if verr != nil {
+								return StudioJob{}, verr
+							}
+							cleaned = append(cleaned, clean)
+						}
+					}
+					paramsMap[inp.Key] = cleaned
+				}
+			}
+		}
+	}
+	if recipe.ID == "local_video_tool" {
+		op := strings.ToLower(strings.TrimSpace(fmt.Sprint(paramsMap["op"])))
+		if op == "" || paramsMap["op"] == nil {
+			op = "trim"
+		}
+		if op == "merge" {
+			arr, _ := paramsMap["videos"].([]any)
+			if len(arr) < 2 {
+				return StudioJob{}, &studioBadRequestError{Msg: "视频拼接模式请至少按顺序选择 2 段视频"}
+			}
+		} else {
+			src := ""
+			if rawSrc, ok := paramsMap["source_video"]; ok && rawSrc != nil {
+				src = strings.TrimSpace(fmt.Sprint(rawSrc))
+			}
+			if src == "" {
+				return StudioJob{}, &studioBadRequestError{Msg: "请先选择或上传源视频"}
+			}
+		}
+	}
+	if recipe.MediaType == "video" {
+		if rawB, exists := paramsMap["batch"]; !exists || rawB == nil {
+			paramsMap["batch"] = 1
+		} else if recipe.Engine == engineColabComfy {
+			if n := parsePositiveIntAny(rawB, 1); n > 2 {
+				paramsMap["batch"] = 2
+			}
+		}
+	}
+	if recipe.ID == "colab_inpaint_outpaint" {
+		editMode := ""
+		if rawMode, ok := paramsMap["edit_mode"]; ok && rawMode != nil {
+			editMode = strings.TrimSpace(fmt.Sprint(rawMode))
+		}
+		if editMode == "" {
+			editMode = "hand_mask"
+		}
+		if editMode == "hand_mask" {
+			maskVal := ""
+			if rawMask, ok := paramsMap["mask_image"]; ok && rawMask != nil {
+				maskVal = strings.TrimSpace(fmt.Sprint(rawMask))
+			}
+			if maskVal == "" {
+				return StudioJob{}, &studioBadRequestError{Msg: "手绘遮罩模式请先点击「手绘涂抹遮罩」涂抹需要重绘的区域"}
+			}
+		}
+	}
+
+	targetQueue := m.bailianQueue
+	switch recipe.Engine {
+	case engineColabComfy:
+		targetQueue = m.slotForGPU(gpuType).queue
+	case engineLocalFFmpeg:
+		targetQueue = m.localQueue
+	}
+	if targetQueue.Full() {
+		return StudioJob{}, &studioUnavailableError{Msg: "任务队列已满，请稍后再试"}
+	}
+
+	jobID := newStudioID("sjob")
 
 	jobDir := m.studioSubdir("jobs", jobID)
 	outDir := m.studioSubdir("outputs", jobID)
@@ -1053,10 +1442,14 @@ func (m *studioManager) SubmitJob(ctx context.Context, req studioSubmitJobReques
 	}
 
 	paramsRaw, _ := json.Marshal(paramsMap)
-	metaRaw, _ := json.Marshal(map[string]any{
+	resolvedMeta := map[string]any{
 		"specPath": specPath,
 		"gpuType":  gpuType,
-	})
+	}
+	if isAI {
+		resolvedMeta["caller"] = "ai"
+	}
+	metaRaw, _ := json.Marshal(resolvedMeta)
 	job := StudioJob{
 		ID:           jobID,
 		Engine:       recipe.Engine,
@@ -1077,22 +1470,52 @@ func (m *studioManager) SubmitJob(ctx context.Context, req studioSubmitJobReques
 	}
 	m.broadcast("job_update", job)
 
-	targetCh := m.bailianJobCh
-	if recipe.Engine == engineColabComfy {
-		targetCh = m.slotForGPU(gpuType).jobCh
-	}
-	select {
-	case targetCh <- jobID:
-	default:
-		_, _ = m.store.UpdateJob(ctx, jobID, func(j *StudioJob) error {
+	if !targetQueue.Enqueue(jobID) {
+		failedJob, _ := m.store.UpdateJob(ctx, jobID, func(j *StudioJob) error {
 			j.Status = jobStatusFailed
 			j.Error = "任务队列已满，请稍后再试"
 			j.FinishedAt = studioNowISO()
 			return nil
 		})
+		m.broadcast("job_update", failedJob)
 		return StudioJob{}, &studioUnavailableError{Msg: "任务队列已满"}
 	}
 	return job, nil
+}
+
+func (m *studioManager) removeQueuedJob(job StudioJob) {
+	if job.Engine == engineBailianBL {
+		if m.bailianQueue != nil {
+			m.bailianQueue.Remove(job.ID)
+		}
+		return
+	}
+	if job.Engine == engineLocalFFmpeg {
+		if m.localQueue != nil {
+			m.localQueue.Remove(job.ID)
+		}
+		return
+	}
+	var meta struct {
+		GPUType string `json:"gpuType"`
+	}
+	_ = json.Unmarshal(job.ResolvedMeta, &meta)
+	if gt := strings.ToUpper(strings.TrimSpace(meta.GPUType)); gt != "" {
+		if m.slotForGPU(gt).queue.Remove(job.ID) {
+			return
+		}
+	}
+	m.mu.Lock()
+	slots := make([]*colabGPUSlot, 0, len(m.gpuSlots))
+	for _, s := range m.gpuSlots {
+		slots = append(slots, s)
+	}
+	m.mu.Unlock()
+	for _, s := range slots {
+		if s != nil && s.queue != nil && s.queue.Remove(job.ID) {
+			return
+		}
+	}
 }
 
 func (m *studioManager) CancelJob(ctx context.Context, id string) (StudioJob, error) {
@@ -1102,6 +1525,7 @@ func (m *studioManager) CancelJob(ctx context.Context, id string) (StudioJob, er
 	}
 	switch job.Status {
 	case jobStatusDone, jobStatusFailed, jobStatusCancelled:
+		m.removeQueuedJob(job)
 		return job, nil
 	}
 
@@ -1124,19 +1548,19 @@ func (m *studioManager) CancelJob(ctx context.Context, id string) (StudioJob, er
 	if err != nil {
 		return StudioJob{}, err
 	}
+	m.removeQueuedJob(updated)
 	m.broadcast("job_update", updated)
 	return updated, nil
 }
 
-func (m *studioManager) workerLoop(ch <-chan string) {
+func (m *studioManager) workerLoop(q *studioJobQueue) {
 	defer m.wg.Done()
 	for {
-		select {
-		case <-m.stopCh:
+		jobID, ok := q.Dequeue(m.stopCh)
+		if !ok {
 			return
-		case jobID := <-ch:
-			m.executeJob(jobID)
 		}
+		m.executeJob(jobID)
 	}
 }
 
@@ -1241,10 +1665,14 @@ func (m *studioManager) executeJob(jobID string) {
 		j.StartedAt = studioNowISO()
 		return nil
 	})
+	if startedJob.Status == jobStatusCancelled {
+		return
+	}
 	m.broadcast("job_update", startedJob)
 
 	var lastErrMsg string
 	var createdOutputIDs []string
+	lastOutputKind := ""
 
 	runErr := m.runnerCmd(jobCtx, []string{"run", "--spec", specPath}, func(line string) {
 		var ev struct {
@@ -1319,7 +1747,7 @@ func (m *studioManager) executeJob(jobID string) {
 		case "lease_update":
 			if ev.SessionName != "" {
 				lastLeaseSession = ev.SessionName
-				leaseGPU := gpuTypeFromLeaseOrSession(ev.GPUType, ev.SessionName)
+				leaseGPU := m.gpuTypeFromLeaseOrSession(ev.GPUType, ev.SessionName)
 				if strings.TrimSpace(ev.GPUType) == "" && gpuType != "" {
 					leaseGPU = gpuType
 				}
@@ -1360,6 +1788,9 @@ func (m *studioManager) executeJob(jobID string) {
 				m.broadcastGPUState(ctx)
 			}
 		case "output_ready":
+			if ev.Kind != "" {
+				lastOutputKind = ev.Kind
+			}
 			outID := newStudioID("sout")
 			outRec := StudioOutput{
 				ID:          outID,
@@ -1394,7 +1825,7 @@ func (m *studioManager) executeJob(jobID string) {
 		if (curJob.Status == jobStatusCancelled || jobCtx.Err() == context.Canceled) && lastLeaseSession != "" && strings.HasPrefix(lastLeaseSession, "studio-") {
 			m.restartKernelBestEffort(lastLeaseSession)
 		}
-		hasMoreColab := len(m.slotForGPU(gpuType).jobCh) > 0
+		hasMoreColab := m.slotForGPU(gpuType).queue.Len() > 0
 		var lease *StudioGPULease
 		if lastLeaseSession != "" {
 			lease, _ = m.store.GetLeaseBySession(ctx, lastLeaseSession)
@@ -1455,15 +1886,24 @@ func (m *studioManager) executeJob(jobID string) {
 		return
 	}
 
+	unit := "项"
+	switch lastOutputKind {
+	case "audio":
+		unit = "首"
+	case "video":
+		unit = "段"
+	case "image":
+		unit = "张"
+	}
 	finalJob, _ := m.store.UpdateJob(ctx, jobID, func(j *StudioJob) error {
 		j.Status = jobStatusDone
-		j.StageLabel = fmt.Sprintf("已完成 (%d 张)", len(createdOutputIDs))
+		j.StageLabel = fmt.Sprintf("已完成 (%d %s)", len(createdOutputIDs), unit)
 		j.ProgressPct = 100
 		j.FinishedAt = studioNowISO()
 		return nil
 	})
 	m.broadcast("job_update", finalJob)
-	m.notifyIfIdle("AI 创作完成", fmt.Sprintf("%s 已出图 %d 项", finalJob.RecipeName, len(createdOutputIDs)))
+	m.notifyIfIdle("AI 创作完成", fmt.Sprintf("%s 已生成 %d %s", finalJob.RecipeName, len(createdOutputIDs), unit))
 
 	if settings.AutoArchiveQuark && len(createdOutputIDs) > 0 {
 		idsCopy := append([]string(nil), createdOutputIDs...)
@@ -1522,6 +1962,9 @@ func (m *studioManager) SubmitAssetMigrations(ctx context.Context, assetIDs, fil
 			continue
 		}
 		targetRel := GDriveTargetRelForAsset(asset)
+		if m.assetQueue.Full() {
+			return created, skipped, &studioUnavailableError{Msg: "资产迁移队列已满"}
+		}
 		ajob := StudioAssetJob{
 			ID:               newStudioID("ajob"),
 			AssetID:          asset.ID,
@@ -1542,10 +1985,9 @@ func (m *studioManager) SubmitAssetMigrations(ctx context.Context, assetIDs, fil
 		}
 		m.broadcast("asset_job_update", ajob)
 
-		select {
-		case m.assetJobCh <- ajob.ID:
+		if m.assetQueue.Enqueue(ajob.ID) {
 			created = append(created, ajob)
-		default:
+		} else {
 			failedJob, _ := m.store.UpdateAssetJob(ctx, ajob.ID, func(j *StudioAssetJob) error {
 				j.Status = jobStatusFailed
 				j.StageLabel = "迁移队列已满"
@@ -1567,6 +2009,7 @@ func (m *studioManager) CancelAssetJob(ctx context.Context, id string) (StudioAs
 	}
 	switch job.Status {
 	case jobStatusDone, jobStatusFailed, jobStatusCancelled:
+		m.assetQueue.Remove(id)
 		return job, nil
 	}
 
@@ -1589,6 +2032,7 @@ func (m *studioManager) CancelAssetJob(ctx context.Context, id string) (StudioAs
 	if err != nil {
 		return StudioAssetJob{}, err
 	}
+	m.assetQueue.Remove(id)
 	m.broadcast("asset_job_update", updated)
 	return updated, nil
 }
@@ -1596,12 +2040,11 @@ func (m *studioManager) CancelAssetJob(ctx context.Context, id string) (StudioAs
 func (m *studioManager) assetWorkerLoop() {
 	defer m.wg.Done()
 	for {
-		select {
-		case <-m.stopCh:
+		jobID, ok := m.assetQueue.Dequeue(m.stopCh)
+		if !ok {
 			return
-		case jobID := <-m.assetJobCh:
-			m.executeAssetJob(jobID)
 		}
+		m.executeAssetJob(jobID)
 	}
 }
 
@@ -1914,12 +2357,7 @@ func (m *studioManager) PruneArchivedOutputs(ctx context.Context) (int, int64, e
 var validBailianModelRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
 
 func normalizeReverseStyle(raw string) string {
-	switch strings.TrimSpace(raw) {
-	case "en_natural", "en_tags", "zh_natural":
-		return strings.TrimSpace(raw)
-	default:
-		return "zh_natural"
-	}
+	return resolveCopilotStyle("", copilotKindReverse, raw).ID
 }
 
 func validateBailianModelID(model string) (string, error) {
@@ -1993,10 +2431,10 @@ func (m *studioManager) runBailianCopilotCmd(ctx context.Context, ch StudioBaili
 	return text, nil
 }
 
-func (m *studioManager) validateStudioImagePath(rawPath string) (string, error) {
+func (m *studioManager) validateStudioMediaPath(rawPath, emptyMsg, kindLabel string, allowedExts []string, extErrMsg string, maxBytes int64, sizeErrMsg string) (string, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
-		return "", &studioBadRequestError{Msg: "请先选择要反推的图片"}
+		return "", &studioBadRequestError{Msg: emptyMsg}
 	}
 	clean := filepath.Clean(p)
 	allowed := false
@@ -2009,22 +2447,56 @@ func (m *studioManager) validateStudioImagePath(rawPath string) (string, error) 
 		}
 	}
 	if !allowed {
-		return "", &studioBadRequestError{Msg: "仅支持反推 Studio 上传或画廊生成的图片"}
+		return "", &studioBadRequestError{Msg: fmt.Sprintf("仅支持使用 Studio 上传或画廊生成的%s", kindLabel)}
 	}
 	ext := strings.ToLower(filepath.Ext(clean))
-	switch ext {
-	case ".png", ".jpg", ".jpeg", ".webp":
-	default:
-		return "", &studioBadRequestError{Msg: "仅支持 PNG / JPG / WEBP 图片"}
+	if !slices.Contains(allowedExts, ext) {
+		return "", &studioBadRequestError{Msg: extErrMsg}
 	}
 	fi, err := os.Stat(clean)
 	if err != nil || fi.IsDir() {
-		return "", &studioBadRequestError{Msg: "图片文件不存在或不可读取"}
+		return "", &studioBadRequestError{Msg: fmt.Sprintf("%s文件不存在或不可读取", kindLabel)}
 	}
-	if fi.Size() <= 0 || fi.Size() > 20<<20 {
-		return "", &studioBadRequestError{Msg: "图片大小超出限制 (最大 20MB)"}
+	if fi.Size() <= 0 || fi.Size() > maxBytes {
+		return "", &studioBadRequestError{Msg: sizeErrMsg}
 	}
 	return clean, nil
+}
+
+func (m *studioManager) validateStudioImagePath(rawPath string) (string, error) {
+	return m.validateStudioMediaPath(
+		rawPath,
+		"请先选择或上传图片",
+		"图片",
+		[]string{".png", ".jpg", ".jpeg", ".webp"},
+		"仅支持 PNG / JPG / WEBP 图片",
+		20<<20,
+		"图片大小超出限制 (最大 20MB)",
+	)
+}
+
+func (m *studioManager) validateStudioVideoPath(rawPath string) (string, error) {
+	return m.validateStudioMediaPath(
+		rawPath,
+		"请先选择或上传视频",
+		"视频",
+		[]string{".mp4", ".mov", ".webm", ".mkv", ".m4v"},
+		"仅支持 MP4 / MOV / WEBM / MKV 视频",
+		200<<20,
+		"视频大小超出限制 (最大 200MB)",
+	)
+}
+
+func (m *studioManager) validateStudioAudioPath(rawPath string) (string, error) {
+	return m.validateStudioMediaPath(
+		rawPath,
+		"请先选择或上传音频",
+		"音频",
+		[]string{".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus"},
+		"仅支持 MP3 / WAV / FLAC / OGG / M4A / AAC / OPUS 音频",
+		50<<20,
+		"音频大小超出限制 (最大 50MB)",
+	)
 }
 
 // prepareVisionImage downscales large local images before passing them to `bl vision describe`
@@ -2096,67 +2568,15 @@ func prepareVisionImageMaxEdge(srcPath string, maxEdge int, forceMaxBytes int64)
 }
 
 func buildReversePromptInstruction(style, extra, recipeHint string) string {
-	var b strings.Builder
-	switch style {
-	case "en_natural":
-		b.WriteString("You are an expert AI image prompt engineer. Analyze this image thoroughly and reverse-engineer a high-precision English natural-language image generation prompt (suitable for Flux, Z-Image, Krea2, etc.). Describe: subject appearance, age, expression and pose; clothing fabrics, folds and accessories; foreground/background environment; camera angle, framing, focal length and depth of field; lighting direction, color temperature and shadow quality; photographic or artistic medium texture. Output ONLY the final prompt text with no titles, explanations, markdown code blocks or quotes.")
-	case "en_tags":
-		b.WriteString("You are an expert Danbooru/SDXL image tagger. Analyze this image and output concise comma-separated English prompt tags ordered by importance: subject count and appearance, pose and expression, clothing and accessories, setting/background, lighting and color palette, camera shot/angle, medium/style quality. Output ONLY the comma-separated English tags with no explanations, numbering, markdown or quotes.")
-	default:
-		b.WriteString("你是资深 AI 绘画与摄影提示词反推专家。请仔细分析这张图片的全部视觉要素，反推出一段可直接用于千问 2.1 / MOSS / ZIT / Krea2 / 百炼等模型的详尽中文自然语言生图提示词。需涵盖：主体外貌特征、神态动作与构图视角；服装材质纹理与配饰细节；环境场景、空间层次与背景元素；光线方向、明暗对比、色彩氛围与镜头景深质感。只输出最终提示词正文，不要任何标题、分点序号、解释或引号。")
-	}
-	if rh := strings.TrimSpace(recipeHint); rh != "" {
-		b.WriteString("\n目标生图配方参考：")
-		b.WriteString(rh)
-	}
-	if ex := strings.TrimSpace(extra); ex != "" {
-		b.WriteString("\n用户补充反推要求：")
-		b.WriteString(ex)
-	}
-	return b.String()
+	return buildReversePromptFromStyle(resolveCopilotStyle("", copilotKindReverse, style), extra, recipeHint)
 }
 
 func normalizeEnhanceStyle(style string) string {
-	switch strings.ToLower(strings.TrimSpace(style)) {
-	case "zh_rich", "":
-		return "zh_rich"
-	case "en_natural":
-		return "en_natural"
-	case "detail_light":
-		return "detail_light"
-	case "concise":
-		return "concise"
-	default:
-		return "zh_rich"
-	}
+	return resolveCopilotStyle("", copilotKindEnhance, style).ID
 }
 
 func buildEnhancePromptPrompts(style, rawPrompt, extra, recipeHint string) (string, string) {
-	var sysPrompt string
-	switch normalizeEnhanceStyle(style) {
-	case "en_natural":
-		sysPrompt = "You are an expert AI image prompt engineer. Rewrite, translate (if needed), and enrich the user's description into a vivid, coherent, high-precision English natural-language image generation prompt (suitable for Flux, Z-Image, Krea2, MOSS, etc.), specifying subject details, expression/pose, wardrobe textures, environment depth, lighting direction, color palette, and lens aesthetics. Output ONLY the final prompt text with no titles, markdown, explanations or quotes."
-	case "detail_light":
-		sysPrompt = "你是资深 AI 绘画提示词与摄影灯光师。请严格保留用户原本的画面主体与语言风格，重点补充环境光影方向、冷暖对比、材质肌理细节、构图视角与景深空气感，使画面更有高级摄影/绘画质感。只输出最终提示词正文，不要任何解释、标题或引号。"
-	case "concise":
-		sysPrompt = "你是 AI 生图提示词精炼专家。请在保留核心主体、动作与氛围的前提下，去除冗余修饰、重复词和相互冲突的形容词，重组为结构清晰、权重紧凑的高效生图提示词。只输出最终提示词正文，不要任何解释、标题或引号。"
-	default:
-		sysPrompt = "你是资深 AI 生图提示词专家。请将用户的简短描述润色扩写为画面细节丰富、光影质感明确、镜头语言自然、可直接用于千问 2.1 / MOSS / ZIT / Krea2 / 百炼等模型的中文高质量提示词。只输出最终提示词正文，不要任何解释、标题或引号。"
-	}
-	var ub strings.Builder
-	if rh := strings.TrimSpace(recipeHint); rh != "" {
-		ub.WriteString("目标配方：")
-		ub.WriteString(rh)
-		ub.WriteString("\n")
-	}
-	if ex := strings.TrimSpace(extra); ex != "" {
-		ub.WriteString("额外润色要求：")
-		ub.WriteString(ex)
-		ub.WriteString("\n")
-	}
-	ub.WriteString("原始描述：")
-	ub.WriteString(rawPrompt)
-	return sysPrompt, ub.String()
+	return buildEnhancePromptFromStyle(resolveCopilotStyle("", copilotKindEnhance, style), rawPrompt, extra, recipeHint)
 }
 
 func (m *studioManager) EnhancePrompt(ctx context.Context, prompt, channelID, model, style, extra, recipeHint, gpuType, requestID string) (StudioReversePromptResult, error) {
@@ -2165,10 +2585,12 @@ func (m *studioManager) EnhancePrompt(ctx context.Context, prompt, channelID, mo
 		return StudioReversePromptResult{}, &studioBadRequestError{Msg: "请先输入基础画面想法"}
 	}
 	settings, _ := m.store.LoadSettings(ctx)
-	normStyle := normalizeEnhanceStyle(style)
-	if strings.TrimSpace(style) == "" && strings.TrimSpace(settings.CopilotEnhanceStyle) != "" {
-		normStyle = normalizeEnhanceStyle(settings.CopilotEnhanceStyle)
+	rawStyle := strings.TrimSpace(style)
+	if rawStyle == "" {
+		rawStyle = strings.TrimSpace(settings.CopilotEnhanceStyle)
 	}
+	styleCfg := resolveCopilotStyle(m.dataDir, copilotKindEnhance, rawStyle)
+	normStyle := styleCfg.ID
 
 	// Empty channelID falls back to Bailian even when CopilotProvider=="colab_gpu";
 	// only an explicit "colab_gpu" channel runs locally on Colab GPU.
@@ -2177,7 +2599,7 @@ func (m *studioManager) EnhancePrompt(ctx context.Context, prompt, channelID, mo
 		if err != nil {
 			return StudioReversePromptResult{}, err
 		}
-		return m.runColabEnhanceCore(ctx, rawPrompt, usedModel, normStyle, extra, recipeHint, gpuType, requestID, "", false)
+		return m.runColabEnhanceCore(ctx, rawPrompt, usedModel, styleCfg, extra, recipeHint, gpuType, requestID, "", false)
 	}
 
 	settings, ch, err := m.resolveCopilotChannel(ctx, channelID, "text.chat", "润色")
@@ -2209,7 +2631,7 @@ func (m *studioManager) EnhancePrompt(ctx context.Context, prompt, channelID, mo
 		}, err
 	}
 
-	sysPrompt, userMsg := buildEnhancePromptPrompts(normStyle, rawPrompt, extra, recipeHint)
+	sysPrompt, userMsg := buildEnhancePromptFromStyle(styleCfg, rawPrompt, extra, recipeHint)
 	args := []string{"--config", ch.ID, "text", "chat"}
 	if usedModel != "" {
 		args = append(args, "--model", usedModel)
@@ -2222,7 +2644,7 @@ func (m *studioManager) EnhancePrompt(ctx context.Context, prompt, channelID, mo
 		"--no-stream",
 		"--output", "json",
 	)
-	text, err := m.runBailianCopilotCmd(ctx, ch, args, "提示词润色失败", 45*time.Second)
+	text, err := m.runBailianCopilotCmd(ctx, ch, args, "提示词润色失败", 60*time.Second)
 	if err != nil {
 		return StudioReversePromptResult{}, err
 	}
@@ -2282,17 +2704,19 @@ func (m *studioManager) ReversePrompt(ctx context.Context, imagePath, channelID,
 		return StudioReversePromptResult{}, err
 	}
 	settings, _ := m.store.LoadSettings(ctx)
-	normStyle := normalizeReverseStyle(style)
-	if strings.TrimSpace(style) == "" && strings.TrimSpace(settings.CopilotReverseStyle) != "" {
-		normStyle = normalizeReverseStyle(settings.CopilotReverseStyle)
+	rawStyle := strings.TrimSpace(style)
+	if rawStyle == "" {
+		rawStyle = strings.TrimSpace(settings.CopilotReverseStyle)
 	}
+	styleCfg := resolveCopilotStyle(m.dataDir, copilotKindReverse, rawStyle)
+	normStyle := styleCfg.ID
 
 	effChannel := strings.TrimSpace(channelID)
 	if effChannel == "" && strings.EqualFold(strings.TrimSpace(settings.CopilotProvider), "colab_gpu") {
 		effChannel = "colab_gpu"
 	}
 	if strings.EqualFold(effChannel, "colab_gpu") {
-		return m.reversePromptColab(ctx, cleanPath, model, normStyle, extra, recipeHint, gpuType, requestID)
+		return m.reversePromptColab(ctx, cleanPath, model, styleCfg, extra, recipeHint, gpuType, requestID)
 	}
 
 	settings, ch, err := m.resolveCopilotChannel(ctx, channelID, "vision.describe", "反推提示词")
@@ -2330,7 +2754,7 @@ func (m *studioManager) ReversePrompt(ctx context.Context, imagePath, channelID,
 	}
 	defer cleanup()
 
-	instruction := buildReversePromptInstruction(normStyle, extra, recipeHint)
+	instruction := buildReversePromptFromStyle(styleCfg, extra, recipeHint)
 	args := []string{"--config", ch.ID, "vision", "describe", "--image", sendPath}
 	if usedModel != "" {
 		args = append(args, "--model", usedModel)
@@ -2400,12 +2824,13 @@ func (m *studioManager) StartColabReverseTask(ctx context.Context, imagePath, mo
 		return StudioReverseTask{}, err
 	}
 	settings, _ := m.store.LoadSettings(ctx)
-	normStyle := normalizeReverseStyle(style)
-	if strings.TrimSpace(style) == "" && strings.TrimSpace(settings.CopilotReverseStyle) != "" {
-		normStyle = normalizeReverseStyle(settings.CopilotReverseStyle)
+	rawStyle := strings.TrimSpace(style)
+	if rawStyle == "" {
+		rawStyle = strings.TrimSpace(settings.CopilotReverseStyle)
 	}
+	styleCfg := resolveCopilotStyle(m.dataDir, copilotKindReverse, rawStyle)
 	return m.startColabLlamaTask(ctx, "reverse", usedModel, gpuType, requestID, func(bgCtx context.Context, effGPU, taskID string) (StudioReversePromptResult, error) {
-		return m.runColabReverseCore(bgCtx, cleanPath, usedModel, normStyle, extra, recipeHint, effGPU, requestID, taskID, true)
+		return m.runColabReverseCore(bgCtx, cleanPath, usedModel, styleCfg, extra, recipeHint, effGPU, requestID, taskID, true)
 	})
 }
 
@@ -2419,12 +2844,13 @@ func (m *studioManager) StartColabEnhanceTask(ctx context.Context, prompt, model
 		return StudioReverseTask{}, err
 	}
 	settings, _ := m.store.LoadSettings(ctx)
-	normStyle := normalizeEnhanceStyle(style)
-	if strings.TrimSpace(style) == "" && strings.TrimSpace(settings.CopilotEnhanceStyle) != "" {
-		normStyle = normalizeEnhanceStyle(settings.CopilotEnhanceStyle)
+	rawStyle := strings.TrimSpace(style)
+	if rawStyle == "" {
+		rawStyle = strings.TrimSpace(settings.CopilotEnhanceStyle)
 	}
+	styleCfg := resolveCopilotStyle(m.dataDir, copilotKindEnhance, rawStyle)
 	return m.startColabLlamaTask(ctx, "enhance", usedModel, gpuType, requestID, func(bgCtx context.Context, effGPU, taskID string) (StudioReversePromptResult, error) {
-		return m.runColabEnhanceCore(bgCtx, rawPrompt, usedModel, normStyle, extra, recipeHint, effGPU, requestID, taskID, true)
+		return m.runColabEnhanceCore(bgCtx, rawPrompt, usedModel, styleCfg, extra, recipeHint, effGPU, requestID, taskID, true)
 	})
 }
 
@@ -2665,12 +3091,12 @@ func (m *studioManager) CancelReverseTask(id string) (StudioReverseTask, error) 
 	return snap, nil
 }
 
-func (m *studioManager) reversePromptColab(ctx context.Context, cleanPath, model, normStyle, extra, recipeHint, gpuType, requestID string) (StudioReversePromptResult, error) {
+func (m *studioManager) reversePromptColab(ctx context.Context, cleanPath, model string, styleCfg StudioCopilotStyle, extra, recipeHint, gpuType, requestID string) (StudioReversePromptResult, error) {
 	usedModel, err := m.resolveColabVLMModel(model)
 	if err != nil {
 		return StudioReversePromptResult{}, err
 	}
-	return m.runColabReverseCore(ctx, cleanPath, usedModel, normStyle, extra, recipeHint, gpuType, requestID, "", false)
+	return m.runColabReverseCore(ctx, cleanPath, usedModel, styleCfg, extra, recipeHint, gpuType, requestID, "", false)
 }
 
 type colabLlamaRunSpec struct {
@@ -2689,21 +3115,21 @@ type colabLlamaRunSpec struct {
 	BuildSpec           func() map[string]any
 }
 
-func (m *studioManager) runColabReverseCore(ctx context.Context, cleanPath, usedModel, normStyle, extra, recipeHint, gpuType, requestID, taskID string, alreadyReservedBusy bool) (StudioReversePromptResult, error) {
+func (m *studioManager) runColabReverseCore(ctx context.Context, cleanPath, usedModel string, styleCfg StudioCopilotStyle, extra, recipeHint, gpuType, requestID, taskID string, alreadyReservedBusy bool) (StudioReversePromptResult, error) {
 	sendPath, cleanup, err := prepareVisionImageMaxEdge(cleanPath, 768, 384<<10)
 	if err != nil {
 		return StudioReversePromptResult{}, err
 	}
 	defer cleanup()
 
-	instruction := buildReversePromptInstruction(normStyle, extra, recipeHint)
+	instruction := buildReversePromptFromStyle(styleCfg, extra, recipeHint)
 	return m.runColabLlamaRunner(ctx, colabLlamaRunSpec{
 		RunnerSubcmd:        "reverse-prompt-colab",
 		ProgressEvent:       "reverse_progress",
 		ResultEvent:         "reverse_result",
 		JobPrefix:           "rev",
 		UsedModel:           usedModel,
-		NormStyle:           normStyle,
+		NormStyle:           styleCfg.ID,
 		GPUType:             gpuType,
 		RequestID:           requestID,
 		TaskID:              taskID,
@@ -2711,23 +3137,27 @@ func (m *studioManager) runColabReverseCore(ctx context.Context, cleanPath, used
 		ErrPrefix:           "Colab 本地反推失败",
 		EmptyErr:            "Colab 本地反推未返回有效内容",
 		BuildSpec: func() map[string]any {
-			return map[string]any{
+			sp := map[string]any{
 				"image_path":  sendPath,
 				"instruction": instruction,
 			}
+			if styleCfg.MaxTokens > 0 {
+				sp["max_tokens"] = styleCfg.MaxTokens
+			}
+			return sp
 		},
 	})
 }
 
-func (m *studioManager) runColabEnhanceCore(ctx context.Context, rawPrompt, usedModel, normStyle, extra, recipeHint, gpuType, requestID, taskID string, alreadyReservedBusy bool) (StudioReversePromptResult, error) {
-	sysPrompt, userMsg := buildEnhancePromptPrompts(normStyle, rawPrompt, extra, recipeHint)
+func (m *studioManager) runColabEnhanceCore(ctx context.Context, rawPrompt, usedModel string, styleCfg StudioCopilotStyle, extra, recipeHint, gpuType, requestID, taskID string, alreadyReservedBusy bool) (StudioReversePromptResult, error) {
+	sysPrompt, userMsg := buildEnhancePromptFromStyle(styleCfg, rawPrompt, extra, recipeHint)
 	return m.runColabLlamaRunner(ctx, colabLlamaRunSpec{
 		RunnerSubcmd:        "enhance-prompt-colab",
 		ProgressEvent:       "enhance_progress",
 		ResultEvent:         "enhance_result",
 		JobPrefix:           "enh",
 		UsedModel:           usedModel,
-		NormStyle:           normStyle,
+		NormStyle:           styleCfg.ID,
 		GPUType:             gpuType,
 		RequestID:           requestID,
 		TaskID:              taskID,
@@ -2735,10 +3165,14 @@ func (m *studioManager) runColabEnhanceCore(ctx context.Context, rawPrompt, used
 		ErrPrefix:           "Colab 本地润色失败",
 		EmptyErr:            "Colab 本地润色未返回有效内容",
 		BuildSpec: func() map[string]any {
-			return map[string]any{
+			sp := map[string]any{
 				"system_prompt": sysPrompt,
 				"user_message":  userMsg,
 			}
+			if styleCfg.MaxTokens > 0 {
+				sp["max_tokens"] = styleCfg.MaxTokens
+			}
+			return sp
 		},
 	})
 }
@@ -2960,7 +3394,7 @@ func (m *studioManager) runColabLlamaRunner(ctx context.Context, cfg colabLlamaR
 
 	// Restore idle lease countdown (unless another Colab generation job is already queued on this GPU slot).
 	bgCtx := context.Background()
-	hasMoreColab := len(slot.jobCh) > 0
+	hasMoreColab := slot.queue.Len() > 0
 	var curLease *StudioGPULease
 	if resultSession != "" {
 		curLease, _ = m.store.GetLeaseBySession(bgCtx, resultSession)

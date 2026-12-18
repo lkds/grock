@@ -6,7 +6,9 @@ package web
 import (
 	"embed"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -29,9 +31,19 @@ var contentTypes = map[string]string{
 }
 
 // Handler serves the embedded PWA. It handles exactly the app shell and its
-// four assets; unknown paths return 404 so /api, /ws and /download behaviour
-// is never shadowed (ServeMux also prefers those more specific patterns).
+// allowlisted assets; unknown paths return 404 so /api, /ws and /download
+// behaviour is never shadowed (ServeMux also prefers those more specific patterns).
 func Handler() http.Handler {
+	return HandlerWithDir("")
+}
+
+// HandlerWithDir serves allowlisted PWA assets from dir on disk when set and
+// present, falling back cleanly to the embedded FS on missing files.
+func HandlerWithDir(dir string) http.Handler {
+	cleanDir := ""
+	if strings.TrimSpace(dir) != "" {
+		cleanDir = filepath.Clean(strings.TrimSpace(dir))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := ""
 		switch path.Clean(r.URL.Path) {
@@ -54,7 +66,21 @@ func Handler() http.Handler {
 			return
 		}
 
-		data, err := FS.ReadFile(name)
+		var (
+			data     []byte
+			err      error
+			fromDisk bool
+		)
+		if cleanDir != "" {
+			if diskData, derr := os.ReadFile(filepath.Join(cleanDir, name)); derr == nil {
+				data = diskData
+				fromDisk = true
+			} else {
+				data, err = FS.ReadFile(name)
+			}
+		} else {
+			data, err = FS.ReadFile(name)
+		}
 		if err != nil {
 			http.NotFound(w, r)
 			return
@@ -62,9 +88,13 @@ func Handler() http.Handler {
 		h := w.Header()
 		h.Set("Content-Type", contentTypes[name])
 		h.Set("X-Content-Type-Options", "nosniff")
-		// The gateway ships with the binary: always revalidate so a rebuilt
-		// gateway is picked up immediately by installed PWAs.
-		h.Set("Cache-Control", "no-cache")
+		if fromDisk {
+			h.Set("Cache-Control", "no-store")
+		} else {
+			// The gateway ships with the binary: always revalidate so a rebuilt
+			// gateway is picked up immediately by installed PWAs.
+			h.Set("Cache-Control", "no-cache")
+		}
 		h.Set("Service-Worker-Allowed", "/")
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)

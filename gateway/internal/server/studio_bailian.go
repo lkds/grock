@@ -76,6 +76,7 @@ type rawBailianProfile struct {
 type studioBailianInspector struct {
 	configPath string
 	blPath     string
+	dataDir    string
 
 	mu            sync.Mutex
 	quotaCachedAt time.Time
@@ -237,29 +238,36 @@ func (b *studioBailianInspector) buildChannel(ctx context.Context, id string, pr
 	if prof.Watermark != nil {
 		wm = *prof.Watermark
 	}
+	rtCfg := loadStudioRuntimeConfig(b.dataDir)
+	bm := rtCfg.BailianModels
+
 	defModel := strings.TrimSpace(prof.DefaultImageModel)
 	if defModel == "" {
-		defModel = "qwen-image-3.0"
+		defModel = bm.DefaultImageModel
 	}
 	defTextModel := strings.TrimSpace(prof.DefaultTextModel)
 	if defTextModel == "" {
-		defTextModel = "qwen3.8-max"
+		defTextModel = bm.DefaultTextModel
 	}
 	defVisionModel := strings.TrimSpace(prof.DefaultVisionModel)
 	if defVisionModel == "" {
 		if kind == bailianKindSWAS || kind == bailianKindTokenPlan {
-			defVisionModel = "qwen3.8-max"
+			if len(bm.SubVisionModels) > 0 {
+				defVisionModel = bm.SubVisionModels[0]
+			} else {
+				defVisionModel = bm.DefaultTextModel
+			}
 		} else {
-			defVisionModel = "qwen3-vl-plus"
+			defVisionModel = bm.DefaultVisionModel
 		}
 	}
 	var visionChoices, textChoices []string
 	if kind == bailianKindSWAS || kind == bailianKindTokenPlan {
-		visionChoices = []string{"qwen3.8-max", "qwen3.8-flash", "qwen4-max", "qwen3.7-plus", "qwen3.6-flash", "qwen3.5-plus"}
-		textChoices = []string{"qwen3.8-max", "qwen3.8-flash", "qwen4-max", "qwen3.7-plus", "deepseek-v4.1-flash"}
+		visionChoices = append([]string(nil), bm.SubVisionModels...)
+		textChoices = append([]string(nil), bm.SubTextModels...)
 	} else {
-		visionChoices = []string{"qwen3-vl-plus", "qwen3.8-max", "qwen3.8-flash", "qwen4-max", "qwen3.7-plus", "qwen3.5-plus", "qwen3.5-flash"}
-		textChoices = []string{"qwen3.8-max", "qwen3.8-flash", "qwen4-max", "qwen3.5-plus", "qwen3.5-flash"}
+		visionChoices = append([]string(nil), bm.DirectVisionModels...)
+		textChoices = append([]string(nil), bm.DirectTextModels...)
 	}
 	visionChoices = prependUniqueModel(visionChoices, defVisionModel)
 	textChoices = prependUniqueModel(textChoices, defTextModel)

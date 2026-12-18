@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,6 +19,11 @@ import (
 
 func (s *Server) studioWriteErr(w http.ResponseWriter, err error) {
 	if err == nil {
+		return
+	}
+	var forbErr *studioForbiddenError
+	if errors.As(err, &forbErr) {
+		writeJSON(w, http.StatusForbidden, forbErr.Payload)
 		return
 	}
 	var confErr *studioConflictError
@@ -53,6 +60,8 @@ func (s *Server) handleStudioBootstrap(w http.ResponseWriter, r *http.Request) {
 	outputs, _ := m.store.ListOutputs(ctx, 60, 0, "", "")
 	outputsTotal, _ := m.store.CountOutputs(ctx, "", "")
 	cacheStats := m.GetCacheStats(ctx)
+	enhStyles, revStyles := splitCopilotStyles(loadStudioCopilotStyles(m.dataDir))
+	rtConfig := loadStudioRuntimeConfig(m.dataDir)
 
 	activeJobs := make([]StudioJob, 0)
 	for _, j := range jobs {
@@ -63,8 +72,10 @@ func (s *Server) handleStudioBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"recipes":        recipes,
-		"catalogSummary": cat.Summary,
+		"recipes":            recipes,
+		"copilotStyles":      map[string]any{"enhance": enhStyles, "reverse": revStyles},
+		"runtimeConfig":      rtConfig,
+		"catalogSummary":     cat.Summary,
 		"families":           cat.Families,
 		"assetsByFamily":     cat.AssetsByFamily,
 		"colabVlmModels":     m.catalog.ListColabVLMModels(),
@@ -72,15 +83,15 @@ func (s *Server) handleStudioBootstrap(w http.ResponseWriter, r *http.Request) {
 		"channels":           channels,
 		"gpu":                m.buildGPUStatusSnapshot(ctx),
 		"settings":           settings,
-		"cacheStats":    cacheStats,
-		"activeJobs":    activeJobs,
-		"recentJobs":    jobs,
-		"assetJobs":     assetJobs,
-		"recentOutputs":     outputs,
-		"outputsTotal":      outputsTotal,
-		"activeReverseTask": m.GetActiveReverseTask(),
-		"activeEnhanceTask": m.GetActiveEnhanceTask(),
-		"deployments":       s.deploy.List(ctx),
+		"cacheStats":         cacheStats,
+		"activeJobs":         activeJobs,
+		"recentJobs":         jobs,
+		"assetJobs":          assetJobs,
+		"recentOutputs":      outputs,
+		"outputsTotal":       outputsTotal,
+		"activeReverseTask":  m.GetActiveReverseTask(),
+		"activeEnhanceTask":  m.GetActiveEnhanceTask(),
+		"deployments":        s.deploy.List(ctx),
 	})
 }
 
@@ -98,7 +109,33 @@ func (s *Server) handleStudioListRecipes(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"recipes": recipes})
 }
 
+func isStudioAICaller(r *http.Request, bodyCaller string) bool {
+	if r != nil && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Grock-Caller")), "ai") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(bodyCaller), "ai")
+}
+
+func (s *Server) checkStudioAIMutatingAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if !isStudioAICaller(r, "") {
+		return true
+	}
+	st, err := s.studio.store.LoadSettings(r.Context())
+	if err == nil && !st.IsAIAPIEnabled() {
+		s.studioWriteErr(w, &studioForbiddenError{Payload: map[string]any{
+			"error":     "AI 代理调用已在 Studio 设置中关闭",
+			"aiBlocked": true,
+			"rule":      "aiApiEnabled",
+		}})
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleStudioSaveRecipe(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
 	var req StudioRecipe
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -127,6 +164,218 @@ func (s *Server) handleStudioDeleteRecipe(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
+}
+
+func (s *Server) handleStudioUpdateRecipe(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req StudioRecipe
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := updateStudioRecipe(s.studio.dataDir, id, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recipe": saved})
+}
+
+func (s *Server) handleStudioResetRecipe(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	reset, err := resetBuiltinStudioRecipe(s.studio.dataDir, id)
+	if err != nil {
+		s.studioWriteErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recipe": reset})
+}
+
+func (s *Server) handleStudioUpsertRecipePreset(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var preset StudioRecipePreset
+	if err := decodeJSON(r, &preset); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := upsertStudioRecipePreset(s.studio.dataDir, id, preset)
+	if err != nil {
+		if errors.Is(err, errStudioNotFound) {
+			writeError(w, http.StatusNotFound, "recipe not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recipe": saved})
+}
+
+func (s *Server) handleStudioDeleteRecipePreset(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	presetID := strings.TrimSpace(r.PathValue("presetId"))
+	saved, err := deleteStudioRecipePreset(s.studio.dataDir, id, presetID)
+	if err != nil {
+		s.studioWriteErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recipe": saved})
+}
+
+func (s *Server) handleStudioListCopilotStyles(w http.ResponseWriter, r *http.Request) {
+	all := loadStudioCopilotStyles(s.studio.dataDir)
+	enh, rev := splitCopilotStyles(all)
+	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
+	filtered := all
+	if kind == copilotKindEnhance {
+		filtered = enh
+	} else if kind == copilotKindReverse {
+		filtered = rev
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"styles":  filtered,
+		"enhance": enh,
+		"reverse": rev,
+		"path":    studioCopilotStylesPath(s.studio.dataDir),
+	})
+}
+
+func (s *Server) handleStudioSaveCopilotStyle(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	var req StudioCopilotStyle
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := saveStudioCopilotStyle(s.studio.dataDir, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	enh, rev := splitCopilotStyles(loadStudioCopilotStyles(s.studio.dataDir))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"style":   saved,
+		"enhance": enh,
+		"reverse": rev,
+	})
+}
+
+func (s *Server) handleStudioDeleteCopilotStyle(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	if err := deleteStudioCopilotStyle(s.studio.dataDir, kind, id); err != nil {
+		if errors.Is(err, errStudioNotFound) {
+			writeError(w, http.StatusNotFound, "style not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	enh, rev := splitCopilotStyles(loadStudioCopilotStyles(s.studio.dataDir))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": id,
+		"enhance": enh,
+		"reverse": rev,
+	})
+}
+
+func (s *Server) handleStudioResetCopilotStyle(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	reset, err := resetStudioCopilotStyle(s.studio.dataDir, kind, id)
+	if err != nil {
+		if errors.Is(err, errStudioNotFound) {
+			writeError(w, http.StatusNotFound, "builtin style not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	enh, rev := splitCopilotStyles(loadStudioCopilotStyles(s.studio.dataDir))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"style":   reset,
+		"enhance": enh,
+		"reverse": rev,
+	})
+}
+
+func (s *Server) handleStudioGetRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config": loadStudioRuntimeConfig(s.studio.dataDir),
+		"path":   studioRuntimeConfigPath(s.studio.dataDir),
+	})
+}
+
+func (s *Server) handleStudioPutRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	var req StudioRuntimeConfig
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := saveStudioRuntimeConfig(s.studio.dataDir, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st, _ := s.studio.store.LoadSettings(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":   saved,
+		"settings": st,
+		"path":     studioRuntimeConfigPath(s.studio.dataDir),
+	})
+}
+
+func (s *Server) handleStudioResetRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	reset, err := resetStudioRuntimeConfig(s.studio.dataDir)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st, _ := s.studio.store.LoadSettings(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":   reset,
+		"settings": st,
+		"path":     studioRuntimeConfigPath(s.studio.dataDir),
+	})
+}
+
+func (s *Server) handleStudioInspectWorkflow(w http.ResponseWriter, r *http.Request) {
+	var req studioInspectWorkflowRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.studio.InspectComfyWorkflow(r.Context(), req)
+	if err != nil {
+		s.studioWriteErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleStudioChannels(w http.ResponseWriter, r *http.Request) {
@@ -169,6 +418,9 @@ func (s *Server) handleStudioGPUFree(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStudioGPUStop(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
 	if err := s.studio.StopActiveLease(r.Context(), parseOptionalSessionName(r)); err != nil {
 		s.studioWriteErr(w, err)
 		return
@@ -176,11 +428,115 @@ func (s *Server) handleStudioGPUStop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": true})
 }
 
+func parseFFprobeFrameRate(raw string) float64 {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0/0" {
+		return 0
+	}
+	if numStr, denStr, ok := strings.Cut(s, "/"); ok {
+		num, err1 := strconv.ParseFloat(strings.TrimSpace(numStr), 64)
+		den, err2 := strconv.ParseFloat(strings.TrimSpace(denStr), 64)
+		if err1 == nil && err2 == nil && den > 0 {
+			return mathRound2(num / den)
+		}
+		return 0
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0
+	}
+	return mathRound2(v)
+}
+
+func mathRound2(v float64) float64 {
+	return float64(int(v*100+0.5)) / 100
+}
+
+func probeLocalVideoInfo(ctx context.Context, path string) (width, height int, durationSec, fps float64) {
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pCtx, "ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate", "-of", "json", path)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, 0, 0, 0
+	}
+	var parsed struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+		Streams []struct {
+			CodecType    string `json:"codec_type"`
+			Width        int    `json:"width"`
+			Height       int    `json:"height"`
+			AvgFrameRate string `json:"avg_frame_rate"`
+			RFrameRate   string `json:"r_frame_rate"`
+		} `json:"streams"`
+	}
+	if json.Unmarshal(out, &parsed) != nil {
+		return 0, 0, 0, 0
+	}
+	if d, err := strconv.ParseFloat(strings.TrimSpace(parsed.Format.Duration), 64); err == nil && d > 0 {
+		durationSec = mathRound2(d)
+	}
+	for _, st := range parsed.Streams {
+		if st.CodecType == "video" {
+			width = st.Width
+			height = st.Height
+			fps = parseFFprobeFrameRate(st.AvgFrameRate)
+			if fps <= 0 {
+				fps = parseFFprobeFrameRate(st.RFrameRate)
+			}
+			break
+		}
+	}
+	return width, height, durationSec, fps
+}
+
+func probeLocalAudioInfo(ctx context.Context, path string) (durationSec float64, sampleRate, channels int, codec string) {
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pCtx, "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,sample_rate,channels:format=duration", "-of", "json", path)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, 0, 0, ""
+	}
+	var parsed struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+		Streams []struct {
+			CodecName  string `json:"codec_name"`
+			SampleRate string `json:"sample_rate"`
+			Channels   int    `json:"channels"`
+		} `json:"streams"`
+	}
+	if json.Unmarshal(out, &parsed) != nil {
+		return 0, 0, 0, ""
+	}
+	if d, err := strconv.ParseFloat(strings.TrimSpace(parsed.Format.Duration), 64); err == nil && d > 0 {
+		durationSec = mathRound2(d)
+	}
+	if len(parsed.Streams) > 0 {
+		st := parsed.Streams[0]
+		codec = strings.TrimSpace(st.CodecName)
+		channels = st.Channels
+		if sr, err := strconv.Atoi(strings.TrimSpace(st.SampleRate)); err == nil && sr > 0 {
+			sampleRate = sr
+		}
+	}
+	return durationSec, sampleRate, channels, codec
+}
+
 func (s *Server) handleStudioUpload(w http.ResponseWriter, r *http.Request) {
-	const maxUpload = 20 << 20
-	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+64*1024)
-	if err := r.ParseMultipartForm(maxUpload); err != nil {
-		writeError(w, http.StatusBadRequest, "上传图片超过 20MB 限制或表单无效")
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
+	const maxImageUpload = 20 << 20
+	const maxAudioUpload = 50 << 20
+	const maxVideoUpload = 200 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxVideoUpload+256*1024)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "上传文件超过 200MB 限制或表单无效")
 		return
 	}
 	file, hdr, err := r.FormFile("file")
@@ -191,10 +547,24 @@ func (s *Server) handleStudioUpload(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 
 	ext := strings.ToLower(filepath.Ext(hdr.Filename))
+	mediaType := ""
+	idPrefix := "ref"
+	var maxBytes int64
 	switch ext {
 	case ".png", ".jpg", ".jpeg", ".webp":
+		mediaType = "image"
+		idPrefix = "ref"
+		maxBytes = maxImageUpload
+	case ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus":
+		mediaType = "audio"
+		idPrefix = "aud"
+		maxBytes = maxAudioUpload
+	case ".mp4", ".mov", ".webm", ".mkv", ".m4v":
+		mediaType = "video"
+		idPrefix = "vid"
+		maxBytes = maxVideoUpload
 	default:
-		writeError(w, http.StatusBadRequest, "仅支持 PNG / JPG / WEBP 图片")
+		writeError(w, http.StatusBadRequest, "仅支持 PNG / JPG / WEBP 图片、MP4 / MOV / WEBM / MKV 视频或 MP3 / WAV / FLAC / OGG / M4A / AAC / OPUS 音频")
 		return
 	}
 
@@ -203,32 +573,61 @@ func (s *Server) handleStudioUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	fname := newStudioID("ref") + ext
+	fname := newStudioID(idPrefix) + ext
 	dstPath := filepath.Join(uploadDir, fname)
 	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	written, copyErr := io.Copy(dst, io.LimitReader(file, maxUpload+1))
+	written, copyErr := io.Copy(dst, io.LimitReader(file, maxBytes+1))
 	closeErr := dst.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(dstPath)
-		writeError(w, http.StatusInternalServerError, "写入参考图失败")
+		writeError(w, http.StatusInternalServerError, "写入上传文件失败")
 		return
 	}
-	if written > maxUpload {
+	if written > maxBytes {
 		_ = os.Remove(dstPath)
-		writeError(w, http.StatusBadRequest, "图片不能超过 20MB")
+		switch mediaType {
+		case "video":
+			writeError(w, http.StatusBadRequest, "视频文件不能超过 200MB")
+		case "audio":
+			writeError(w, http.StatusBadRequest, "音频文件不能超过 50MB")
+		default:
+			writeError(w, http.StatusBadRequest, "图片不能超过 20MB")
+		}
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"path":     dstPath,
-		"filename": hdr.Filename,
-		"size":     written,
-		"thumbUrl": "/api/files/thumb?path=" + url.QueryEscape(dstPath) + "&w=360",
-	})
+	resp := map[string]any{
+		"path":      dstPath,
+		"filename":  hdr.Filename,
+		"size":      written,
+		"mediaType": mediaType,
+		"rawUrl":    "/api/files/raw?path=" + url.QueryEscape(dstPath),
+	}
+	if mediaType != "audio" {
+		resp["thumbUrl"] = "/api/files/thumb?path=" + url.QueryEscape(dstPath) + "&w=360"
+	}
+	if mediaType == "video" {
+		if vw, vh, vdur, vfps := probeLocalVideoInfo(r.Context(), dstPath); vw > 0 || vdur > 0 {
+			resp["width"] = vw
+			resp["height"] = vh
+			resp["durationSec"] = vdur
+			resp["fps"] = vfps
+		}
+	} else if mediaType == "audio" {
+		if adur, asr, ach, acodec := probeLocalAudioInfo(r.Context(), dstPath); adur > 0 || asr > 0 || acodec != "" {
+			resp["durationSec"] = adur
+			resp["sampleRate"] = asr
+			resp["channels"] = ach
+			if acodec != "" {
+				resp["codec"] = acodec
+			}
+		}
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (s *Server) handleStudioListJobs(w http.ResponseWriter, r *http.Request) {
@@ -252,6 +651,9 @@ func (s *Server) handleStudioCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if isStudioAICaller(r, req.Caller) {
+		req.Caller = "ai"
+	}
 	job, err := s.studio.SubmitJob(r.Context(), req)
 	if err != nil {
 		s.studioWriteErr(w, err)
@@ -267,7 +669,14 @@ func (s *Server) handleStudioGetJob(w http.ResponseWriter, r *http.Request) {
 		s.studioWriteErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"job": job})
+	outs, _ := s.studio.store.ListOutputsByJob(r.Context(), id)
+	if outs == nil {
+		outs = []StudioOutput{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job":     job,
+		"outputs": outs,
+	})
 }
 
 func (s *Server) handleStudioCancelJob(w http.ResponseWriter, r *http.Request) {
@@ -290,6 +699,33 @@ func (s *Server) handleStudioListOutputs(w http.ResponseWriter, r *http.Request)
 	}
 	if v, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && v >= 0 {
 		offset = v
+	}
+	if jobID := strings.TrimSpace(r.URL.Query().Get("jobId")); jobID != "" {
+		outs, err := s.studio.store.ListOutputsByJob(r.Context(), jobID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if outs == nil {
+			outs = []StudioOutput{}
+		}
+		total := len(outs)
+		if offset > len(outs) {
+			offset = len(outs)
+		}
+		end := offset + limit
+		if end > len(outs) {
+			end = len(outs)
+		}
+		sliceOuts := outs[offset:end]
+		writeJSON(w, http.StatusOK, map[string]any{
+			"outputs": sliceOuts,
+			"total":   total,
+			"offset":  offset,
+			"limit":   limit,
+			"hasMore": end < total,
+		})
+		return
 	}
 	engine := strings.TrimSpace(r.URL.Query().Get("engine"))
 	recipeID := strings.TrimSpace(r.URL.Query().Get("recipeId"))
@@ -590,6 +1026,9 @@ func (s *Server) handleStudioCachePrune(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleStudioEnhancePrompt(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
 	var req struct {
 		Prompt     string `json:"prompt"`
 		ChannelID  string `json:"channelId"`
@@ -639,6 +1078,9 @@ func (s *Server) handleStudioEnhancePrompt(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleStudioReversePrompt(w http.ResponseWriter, r *http.Request) {
+	if !s.checkStudioAIMutatingAllowed(w, r) {
+		return
+	}
 	var req struct {
 		ImagePath  string `json:"imagePath"`
 		ChannelID  string `json:"channelId"`

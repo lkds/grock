@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -1143,5 +1145,52 @@ func TestStudioFrontendAssets(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Fatalf("index.html missing %q", want)
 		}
+	}
+}
+
+func TestHandlerWithDirLiveOverride(t *testing.T) {
+	dir := t.TempDir()
+	customJS := []byte("/* live disk override */\nwindow.__grockStudioLiveTest = true;\n")
+	if err := os.WriteFile(filepath.Join(dir, "studio.js"), customJS, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Non-allowlisted file must still return 404 even if present in dir.
+	if err := os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := HandlerWithDir(dir)
+
+	// 1. Allowlisted file served from disk with no-store cache control.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/studio.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /studio.js = %d", rec.Code)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store from disk, got %q", rec.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(rec.Body.String(), "__grockStudioLiveTest") {
+		t.Fatalf("expected disk override body, got %q", rec.Body.String())
+	}
+
+	// 2. Absent file in dir falls back to embedded FS with no-cache.
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/studio.css", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /studio.css fallback = %d", rec2.Code)
+	}
+	if rec2.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("expected Cache-Control=no-cache for embedded fallback, got %q", rec2.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(rec2.Body.String(), ".studio-view") {
+		t.Fatalf("expected embedded studio.css fallback content")
+	}
+
+	// 3. Non-allowlisted path returns 404.
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/secret.txt", nil))
+	if rec3.Code != http.StatusNotFound {
+		t.Fatalf("GET /secret.txt = %d, want 404", rec3.Code)
 	}
 }

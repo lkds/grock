@@ -58,6 +58,9 @@ type StudioFamilyAssets struct {
 	Loras           []StudioAssetItem `json:"loras"`
 	TextEncoders    []StudioAssetItem `json:"text_encoders"`
 	VAEs            []StudioAssetItem `json:"vaes"`
+	Upscalers       []StudioAssetItem `json:"upscalers"`
+	ControlNets     []StudioAssetItem `json:"controlnets"`
+	AuxModels       []StudioAssetItem `json:"aux_models"`
 }
 
 // StudioCatalogSummary gives lightweight counts for UI status headers.
@@ -86,6 +89,7 @@ type rawCatalogIndex struct {
 type studioCatalogCache struct {
 	mu          sync.Mutex
 	hubDir      string
+	dataDir     string
 	lastModTime time.Time
 	hasSnapshot bool
 	snapshot    StudioCatalogResponse
@@ -152,6 +156,68 @@ func sortAssetItems(items []StudioAssetItem) {
 	})
 }
 
+type hubLoraMeta struct {
+	TrainedWords []string
+	Notes        string
+}
+
+func loadHubLoraMetadata(hubDir string) map[string]hubLoraMeta {
+	out := make(map[string]hubLoraMeta)
+	if strings.TrimSpace(hubDir) == "" {
+		return out
+	}
+	dir := filepath.Join(hubDir, "workflows", "raw", "quark_ai_pool", "02_Workflows")
+	if _, err := os.Stat(dir); err != nil {
+		return out
+	}
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".metadata.json") {
+			return nil
+		}
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return nil
+		}
+		var doc struct {
+			FileName  string `json:"file_name"`
+			ModelName string `json:"model_name"`
+			Notes     string `json:"notes"`
+			Civitai   struct {
+				TrainedWords []string `json:"trainedWords"`
+			} `json:"civitai"`
+		}
+		if json.Unmarshal(raw, &doc) != nil {
+			return nil
+		}
+		stem := strings.TrimSpace(doc.FileName)
+		if stem == "" {
+			stem = strings.TrimSuffix(d.Name(), ".metadata.json")
+		}
+		if stem == "" {
+			return nil
+		}
+		words := make([]string, 0, len(doc.Civitai.TrainedWords))
+		seen := make(map[string]bool)
+		for _, w := range doc.Civitai.TrainedWords {
+			tw := strings.TrimSpace(w)
+			if tw != "" && !seen[tw] {
+				seen[tw] = true
+				words = append(words, tw)
+			}
+		}
+		notes := strings.TrimSpace(doc.Notes)
+		if notes == "" {
+			notes = strings.TrimSpace(doc.ModelName)
+		}
+		out[strings.ToLower(stem)] = hubLoraMeta{
+			TrainedWords: words,
+			Notes:        notes,
+		}
+		return nil
+	})
+	return out
+}
+
 // Get returns the cached catalog snapshot, automatically reloading when catalog/index.json changes.
 func (c *studioCatalogCache) Get(forceRefresh bool) StudioCatalogResponse {
 	c.mu.Lock()
@@ -181,12 +247,24 @@ func (c *studioCatalogCache) Get(forceRefresh bool) StudioCatalogResponse {
 	if parsed.Families == nil {
 		parsed.Families = map[string]StudioFamilyInfo{}
 	}
+	metaByStem := loadHubLoraMetadata(c.hubDir)
 	assetsByFam := make(map[string]StudioFamilyAssets)
 	byIDMap := make(map[string]StudioAssetItem, len(parsed.Models))
 	exactMap := make(map[string]StudioAssetItem, len(parsed.Models)*2)
 	lowerMap := make(map[string]StudioAssetItem, len(parsed.Models)*2)
 
 	for _, m := range parsed.Models {
+		if m.CanonicalFilename != "" && len(metaByStem) > 0 {
+			stem := strings.ToLower(strings.TrimSuffix(filepath.Base(m.CanonicalFilename), filepath.Ext(m.CanonicalFilename)))
+			if meta, ok := metaByStem[stem]; ok {
+				if len(m.TriggerWords) == 0 && len(meta.TrainedWords) > 0 {
+					m.TriggerWords = append([]string(nil), meta.TrainedWords...)
+				}
+				if strings.TrimSpace(m.Notes) == "" && meta.Notes != "" {
+					m.Notes = meta.Notes
+				}
+			}
+		}
 		if m.ID != "" {
 			byIDMap[m.ID] = m
 		}
@@ -216,7 +294,25 @@ func (c *studioCatalogCache) Get(forceRefresh bool) StudioCatalogResponse {
 		switch m.Role {
 		case "diffusion_model", "checkpoint":
 			group.DiffusionModels = append(group.DiffusionModels, m)
+		case "upscaler_diffusion":
+			group.DiffusionModels = append(group.DiffusionModels, m)
+			group.Upscalers = append(group.Upscalers, m)
+		case "upscaler", "latent_upscaler":
+			group.Upscalers = append(group.Upscalers, m)
+		case "adapter_or_aux":
+			lowFn := strings.ToLower(m.CanonicalFilename)
+			if strings.Contains(lowFn, "controlnet") || strings.Contains(lowFn, "t2i-adapter") || strings.Contains(lowFn, "openpose") {
+				group.ControlNets = append(group.ControlNets, m)
+			} else {
+				group.AuxModels = append(group.AuxModels, m)
+			}
 		case "model_other":
+			lowFn := strings.ToLower(m.CanonicalFilename)
+			if strings.Contains(lowFn, "control_") || strings.Contains(lowFn, "t2i-adapter") {
+				group.ControlNets = append(group.ControlNets, m)
+			} else if strings.Contains(lowFn, "gfpgan") || strings.Contains(lowFn, "codeformer") || strings.Contains(lowFn, "ben2") {
+				group.AuxModels = append(group.AuxModels, m)
+			}
 			if m.Family == "z_image" {
 				for _, gd := range m.Sources.GDrive {
 					if strings.HasPrefix(gd, "zit_bases/") {
@@ -240,6 +336,9 @@ func (c *studioCatalogCache) Get(forceRefresh bool) StudioCatalogResponse {
 		sortAssetItems(grp.Loras)
 		sortAssetItems(grp.TextEncoders)
 		sortAssetItems(grp.VAEs)
+		sortAssetItems(grp.Upscalers)
+		sortAssetItems(grp.ControlNets)
+		sortAssetItems(grp.AuxModels)
 		if grp.DiffusionModels == nil {
 			grp.DiffusionModels = []StudioAssetItem{}
 		}
@@ -251,6 +350,15 @@ func (c *studioCatalogCache) Get(forceRefresh bool) StudioCatalogResponse {
 		}
 		if grp.VAEs == nil {
 			grp.VAEs = []StudioAssetItem{}
+		}
+		if grp.Upscalers == nil {
+			grp.Upscalers = []StudioAssetItem{}
+		}
+		if grp.ControlNets == nil {
+			grp.ControlNets = []StudioAssetItem{}
+		}
+		if grp.AuxModels == nil {
+			grp.AuxModels = []StudioAssetItem{}
 		}
 		assetsByFam[fam] = grp
 	}
@@ -366,6 +474,8 @@ func GDriveTargetRelForAsset(m StudioAssetItem) string {
 		return "vae/" + fn
 	case "upscaler", "upscaler_diffusion":
 		return "upscale_models/" + fn
+	case "latent_upscaler":
+		return "latent_upscale_models/" + fn
 	default:
 		if fam != "" && fam != "unknown" {
 			return fam + "/" + fn
@@ -414,6 +524,10 @@ func pairColabVLMMmproj(filename string, all []StudioAssetItem) string {
 		} else if mm := pickFirst("DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.mmproj-Q8_0.gguf", "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.mmproj-f16.gguf"); mm != "" {
 			return mm
 		}
+	case strings.Contains(low, "qwen-image-2.1-pe-i2i"):
+		if mm := pickFirst("Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf"); mm != "" {
+			return mm
+		}
 	case strings.Contains(low, "hauhaucs") || strings.Contains(low, "heretic-v2"):
 		if mm := pickFirst("mmproj-Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-BF16.gguf", "mmproj-Qwen3.5-9B-BF16.gguf"); mm != "" {
 			return mm
@@ -452,38 +566,31 @@ func pairColabVLMMmproj(filename string, all []StudioAssetItem) string {
 }
 
 func formatColabVLMLabel(fn string) (string, bool, int) {
-	low := strings.ToLower(fn)
-	switch {
-	case low == "qwen3.5-9b-uncensored-hauhaucs-aggressive-q4_k_m.gguf":
-		return "Qwen3.5-9B Uncensored Q4 (推荐)", true, 0
-	case low == "deepseek-v4-pro-qwen3.5-9b-uncensored-heretic.q4_k_m.gguf":
-		return "DeepSeek-V4-Pro Qwen3.5-9B Q4 (Uncensored)", false, 1
-	case low == "qwen3.5-9b-uncensored-hauhaucs-aggressive-q6_k.gguf":
-		return "Qwen3.5-9B Uncensored Q6", false, 2
-	case low == "deepseek-v4-pro-qwen3.5-9b-uncensored-heretic.q5_k_m.gguf":
-		return "DeepSeek-V4-Pro Qwen3.5-9B Q5", false, 3
-	case low == "deepseek-v4-pro-qwen3.5-9b-uncensored-heretic.q6_k.gguf":
-		return "DeepSeek-V4-Pro Qwen3.5-9B Q6", false, 4
-	case low == "qwen3.5-9b-uncensored-hauhaucs-aggressive-q8_0.gguf":
-		return "Qwen3.5-9B Uncensored Q8", false, 5
-	case low == "qwen3.5-9b-heretic-v2-q8_0.gguf":
-		return "Qwen3.5-9B Heretic V2 Q8", false, 6
-	case low == "qwen3.5-9b-ud-q4_k_xl.gguf":
-		return "Qwen3.5-9B Official Q4", false, 7
-	case low == "qwen3.5-9b-ud-q6_k_xl.gguf":
-		return "Qwen3.5-9B Official Q6", false, 8
-	case low == "qwen3.5-4b-ud-q4_k_xl.gguf":
-		return "Qwen3.5-4B 轻量 Q4", false, 9
-	case low == "qwen3.5-4b-ud-q6_k_xl.gguf":
-		return "Qwen3.5-4B 轻量 Q6", false, 10
-	default:
-		base := strings.TrimSuffix(fn, filepath.Ext(fn))
-		return base, false, 50
+	return formatColabVLMLabelWithRules(fn, defaultStudioRuntimeConfig().LocalModelRules)
+}
+
+func formatColabVLMLabelWithRules(fn string, rules []StudioLocalModelRule) (string, bool, int) {
+	low := strings.ToLower(strings.TrimSpace(fn))
+	for i, r := range rules {
+		if strings.ToLower(strings.TrimSpace(r.Filename)) == low {
+			prio := r.Priority
+			if prio == 0 && i > 0 {
+				prio = i
+			}
+			lbl := strings.TrimSpace(r.Label)
+			if lbl == "" {
+				lbl = strings.TrimSuffix(fn, filepath.Ext(fn))
+			}
+			return lbl, r.Recommended, prio
+		}
 	}
+	base := strings.TrimSuffix(fn, filepath.Ext(fn))
+	return base, false, 50
 }
 
 // ListColabVLMModels returns runnable GGUF local VLM candidates paired with their mmproj files.
 func (c *studioCatalogCache) ListColabVLMModels() []StudioColabVLMOption {
+	rtCfg := loadStudioRuntimeConfig(c.dataDir)
 	cat := c.Get(false)
 	var vlmPool []StudioAssetItem
 	if grp, ok := cat.AssetsByFamily["utility_vlm_tagger"]; ok {
@@ -517,7 +624,7 @@ func (c *studioCatalogCache) ListColabVLMModels() []StudioColabVLMOption {
 		if mm == "" {
 			continue
 		}
-		lbl, rec, prio := formatColabVLMLabel(fn)
+		lbl, rec, prio := formatColabVLMLabelWithRules(fn, rtCfg.LocalModelRules)
 		if item.PreferredSource != "tier1_url" {
 			prio += 100
 		}
@@ -548,8 +655,10 @@ func (c *studioCatalogCache) ListColabVLMModels() []StudioColabVLMOption {
 }
 
 // ListColabEnhanceModels returns selectable local GGUF models for prompt enhancement
-// (all runnable VLM models for hot reuse plus dedicated text-only prompt enhancers like PE-T2I/I2I).
+// (all runnable VLM models for hot reuse plus dedicated text-only prompt enhancers from runtime config).
 func (c *studioCatalogCache) ListColabEnhanceModels() []StudioColabVLMOption {
+	rtCfg := loadStudioRuntimeConfig(c.dataDir)
+	enhSubs := rtCfg.LocalEnhanceSubstrings
 	base := c.ListColabVLMModels()
 	seen := make(map[string]struct{}, len(base)+4)
 	for _, opt := range base {
@@ -567,18 +676,28 @@ func (c *studioCatalogCache) ListColabEnhanceModels() []StudioColabVLMOption {
 		if !strings.HasSuffix(low, ".gguf") || strings.Contains(low, "mmproj") {
 			continue
 		}
-		if !strings.Contains(low, "-pe-t2i") && !strings.Contains(low, "-pe-i2i") {
+		matched := false
+		for _, sub := range enhSubs {
+			subLow := strings.ToLower(strings.TrimSpace(sub))
+			if subLow != "" && strings.Contains(low, subLow) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			continue
 		}
 		if _, exists := seen[low]; exists {
 			continue
 		}
 		seen[low] = struct{}{}
-		lbl := strings.TrimSuffix(cf, filepath.Ext(cf))
-		if strings.Contains(low, "-pe-t2i") {
-			lbl = "Qwen-Image-2.1 专用文生图扩写 PE-T2I Q5"
-		} else if strings.Contains(low, "-pe-i2i") {
-			lbl = "Qwen-Image-2.1 专用改图扩写 PE-I2I Q5"
+		lbl, rec, _ := formatColabVLMLabelWithRules(cf, rtCfg.LocalModelRules)
+		if lbl == strings.TrimSuffix(cf, filepath.Ext(cf)) {
+			if strings.Contains(low, "-pe-t2i") {
+				lbl = "Qwen-Image-2.1 专用文生图扩写 PE-T2I Q5"
+			} else if strings.Contains(low, "-pe-i2i") {
+				lbl = "Qwen-Image-2.1 专用改图扩写 PE-I2I Q5"
+			}
 		}
 		extras = append(extras, StudioColabVLMOption{
 			ID:              item.ID,
@@ -587,6 +706,7 @@ func (c *studioCatalogCache) ListColabEnhanceModels() []StudioColabVLMOption {
 			MmprojFilename:  "",
 			SizeHuman:       item.SizeHuman,
 			PreferredSource: item.PreferredSource,
+			Recommended:     rec,
 		})
 	}
 	c.mu.Unlock()

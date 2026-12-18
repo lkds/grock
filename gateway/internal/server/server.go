@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"grock/gateway/internal/driver"
+	"grock/gateway/internal/driver/chat"
 	"grock/gateway/internal/permission"
 	"grock/gateway/internal/store"
 	"grock/gateway/web"
@@ -34,6 +35,7 @@ type Config struct {
 	Token       string
 	AllowedRoot string
 	APKPath     string
+	WebDir      string
 	DataDir     string
 	Registry    *driver.Registry
 	Store       store.Store
@@ -43,6 +45,8 @@ type Config struct {
 	PermissionTimeout time.Duration
 	// PermissionScanInterval is how often expired approvals are swept.
 	PermissionScanInterval time.Duration
+	// MCPManager optionally exposes live MCP server config & tool status for Chat/API.
+	MCPManager *chat.MCPManager
 }
 
 // Server is the gateway HTTP/WebSocket front end.
@@ -97,6 +101,7 @@ type Server struct {
 
 	studio *studioManager
 	deploy *deployManager
+	mcpMgr *chat.MCPManager
 
 	startedAt  time.Time
 	closing    atomic.Bool
@@ -147,6 +152,7 @@ func New(cfg Config) *Server {
 	})
 	s.studio = newStudioManager(s)
 	s.deploy = newDeployManager(s)
+	s.mcpMgr = cfg.MCPManager
 	s.routes()
 	s.bindUnsolicitedEventSinks()
 	return s
@@ -278,7 +284,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/studio/catalog", s.handleStudioCatalog)
 	s.mux.HandleFunc("GET /api/studio/recipes", s.handleStudioListRecipes)
 	s.mux.HandleFunc("POST /api/studio/recipes", s.handleStudioSaveRecipe)
+	s.mux.HandleFunc("PUT /api/studio/recipes/{id}", s.handleStudioUpdateRecipe)
+	s.mux.HandleFunc("POST /api/studio/recipes/{id}/reset", s.handleStudioResetRecipe)
+	s.mux.HandleFunc("POST /api/studio/recipes/{id}/presets", s.handleStudioUpsertRecipePreset)
+	s.mux.HandleFunc("DELETE /api/studio/recipes/{id}/presets/{presetId}", s.handleStudioDeleteRecipePreset)
 	s.mux.HandleFunc("DELETE /api/studio/recipes/{id}", s.handleStudioDeleteRecipe)
+	s.mux.HandleFunc("POST /api/studio/workflows/inspect", s.handleStudioInspectWorkflow)
 	s.mux.HandleFunc("GET /api/studio/channels", s.handleStudioChannels)
 	s.mux.HandleFunc("GET /api/studio/gpu", s.handleStudioGPUStatus)
 	s.mux.HandleFunc("POST /api/studio/gpu/extend", s.handleStudioGPUExtend)
@@ -304,6 +315,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/studio/copilot/reverse-prompt", s.handleStudioReversePrompt)
 	s.mux.HandleFunc("GET /api/studio/copilot/reverse-prompt/{id}", s.handleStudioGetReverseTask)
 	s.mux.HandleFunc("POST /api/studio/copilot/reverse-prompt/{id}/cancel", s.handleStudioCancelReverseTask)
+	s.mux.HandleFunc("GET /api/studio/copilot/styles", s.handleStudioListCopilotStyles)
+	s.mux.HandleFunc("POST /api/studio/copilot/styles", s.handleStudioSaveCopilotStyle)
+	s.mux.HandleFunc("DELETE /api/studio/copilot/styles/{id}", s.handleStudioDeleteCopilotStyle)
+	s.mux.HandleFunc("POST /api/studio/copilot/styles/{id}/reset", s.handleStudioResetCopilotStyle)
+	s.mux.HandleFunc("GET /api/studio/config", s.handleStudioGetRuntimeConfig)
+	s.mux.HandleFunc("PUT /api/studio/config", s.handleStudioPutRuntimeConfig)
+	s.mux.HandleFunc("POST /api/studio/config/reset", s.handleStudioResetRuntimeConfig)
 	s.mux.HandleFunc("GET /api/studio/asset-jobs", s.handleStudioListAssetJobs)
 	s.mux.HandleFunc("POST /api/studio/asset-jobs/migrate", s.handleStudioMigrateAssets)
 	s.mux.HandleFunc("POST /api/studio/asset-jobs/{id}/cancel", s.handleStudioCancelAssetJob)
@@ -320,9 +338,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/llm-providers/{id}", s.handleExternalProviderUpdate)
 	s.mux.HandleFunc("DELETE /api/llm-providers/{id}", s.handleExternalProviderDelete)
 	s.mux.HandleFunc("POST /api/llm-providers/{id}/models", s.handleExternalProviderModels)
-	// The embedded mobile-first PWA. ServeMux prefers the more specific
-	// /api, /ws and /download patterns above, so this only sees static paths.
-	s.mux.Handle("/", web.Handler())
+	// MCP tool servers (shared with Chat OpenAI tool-calling & AGY)
+	s.mux.HandleFunc("GET /api/mcp/servers", s.handleMCPListServers)
+	s.mux.HandleFunc("POST /api/mcp/servers", s.handleMCPSaveServer)
+	s.mux.HandleFunc("DELETE /api/mcp/servers/{name}", s.handleMCPDeleteServer)
+	// The embedded (or live-dir overridden) mobile-first PWA. ServeMux prefers the more
+	// specific /api, /ws and /download patterns above, so this only sees static paths.
+	s.mux.Handle("/", web.HandlerWithDir(s.cfg.WebDir))
 }
 
 // Handler returns the fully wrapped HTTP handler (CORS + optional auth).
